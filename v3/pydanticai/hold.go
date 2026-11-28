@@ -107,7 +107,7 @@ type requestHold struct {
 	grace time.Duration
 
 	mu sync.Mutex
-	// done is set once fasthttp is done with the response: the connection is left alone.
+	// done is set by finish: the connection is left alone.
 	done  bool
 	check *time.Timer
 
@@ -197,8 +197,9 @@ func (h *requestHold) cut() {
 	h.check.Reset(next)
 }
 
-// finish is called once fasthttp is done with the response: nothing is left to
-// cut, and the run lets go of its timers.
+// finish is called once nothing of the stream is written any more: fasthttp is done
+// with the response, or the stream never started. Nothing is left to cut, and the
+// run lets go of its timers.
 func (h *requestHold) finish() {
 	h.stopExpiry()
 	h.mu.Lock()
@@ -243,8 +244,9 @@ func (h *requestHold) SendStream(stream io.Reader, size ...int) error {
 	}
 	body := &holdingBody{ReadCloser: inner, hold: h}
 	err := h.Ctx.SendStream(body, size...)
-	// The same for a request that a middleware gave up on while the stream was set up:
-	// the stream is taken back, and as it never started, there is no end of it to report.
+	// A middleware gave up on the request while the stream was set up: it is answered as
+	// in serveStream. The stream is taken back, and as it never started, there is no end
+	// of it to report.
 	if cause := context.Cause(h.Ctx.Context()); err == nil && cause != nil {
 		body.discard()
 		h.Ctx.Response().ResetBody()
