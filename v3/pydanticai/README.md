@@ -207,7 +207,7 @@ $ curl localhost:3000/weather -H 'Content-Type: application/json' \
 {"output":{"city":"Paris","temp_c":21},"run_id":"52bdcf0873a4f6b3","conversation_id":"trip-planning"}
 ```
 
-`conversation_id` is optional. `Prompt` reads the prompt from somewhere other than the JSON body, and `Respond` writes another response:
+`conversation_id` is optional, and `new` asks for a fresh ID, as `ai.WithConversationID` does. `Prompt` reads the prompt from somewhere other than the JSON body, and `Respond` writes another response:
 
 ```go
 app.Post("/weather-of-city", pydanticai.Run(agent, pydanticai.RunConfig[struct{}, Weather]{
@@ -343,7 +343,7 @@ app.Post("/mcp", pydanticai.MCP(agent, pydanticai.MCPConfig[Deps]{
 ```
 
 - **The tool.** The client sees one tool, `ask`, with the argument `question`. Its result is the output of the agent as text, and as structured content too when the output is a JSON object. `Tool` and `Description` name the tool and tell the model of the client what it is for.
-- **Callers.** Derive `Deps` from the authenticated request, never from the arguments of the tool. `Deps` is called for every message of a client, also for those that only list the tool, so keep it cheap.
+- **Callers.** Derive `Deps` from the authenticated request, never from the arguments of the tool. `Deps` and `RunOptions` are called for every message of a client, also for those that only list the tool, so keep them cheap.
 - **Browsers.** A request with an `Origin` header gets `403` unless `AllowedOrigins` lists that origin. A client that is not a browser sends none.
 - **Messages.** The server keeps no session and answers every message with one JSON response, so it cannot send progress, sampling or elicitation requests. A JSON-RPC batch gets `400`, and a message of more than 4 MiB `413`.
 - **Errors.** A failed run is an error of the tool, with the text described under [Errors, logging and usage](#errors-logging-and-usage).
@@ -409,7 +409,7 @@ Both are forms of one type, `StreamConfig`, whose `Adapter` is an `agui.Config` 
 |:------------------|:------------------------------------------|:----------------------------------------------------------------------------------------------------------------------------------------------|:-------------------------------------------------------|
 | Next              | `func(fiber.Ctx) bool`                    | Skips the handler when it returns `true`.                                                                                                     | `nil`                                                  |
 | Deps              | `func(fiber.Ctx) (Deps, error)`           | Returns the dependencies of the agent for one request. Called for every message of a client.                                                  | zero value of `Deps`                                   |
-| RunOptions        | `func(fiber.Ctx) ([]ai.RunOption, error)` | Returns extra run options for one request.                                                                                                    | `nil`                                                  |
+| RunOptions        | `func(fiber.Ctx) ([]ai.RunOption, error)` | Returns extra run options for one request. Called for every message of a client.                                                              | `nil`                                                  |
 | AllowedOrigins    | `[]string`                                | The origins of the browser pages that may call the handler, such as `https://app.example.com`. `MCP` panics on one that is not an origin.     | `nil` (no page)                                        |
 | Name, Version     | `string`                                  | Identify the server to its clients.                                                                                                           | the name of the agent or `pydantic-ai-go`, and `1.0.0` |
 | Tool, Description | `string`                                  | The name of the tool that runs the agent (letters, digits, `_`, `.` and `-`), and what it is for.                                             | `ask`, `Ask the agent a question`                      |

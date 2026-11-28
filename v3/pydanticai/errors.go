@@ -17,10 +17,10 @@ var errDeferred = fiber.NewError(
 	"pydanticai: the run ended with deferred tool calls, which Run cannot resume; serve the agent with AGUI or Vercel",
 )
 
-// Error is returned by Run when the agent run fails. Its message is the reason
-// phrase of Code, so provider details do not reach the client; errors.Is and
-// errors.As see the agent error, and errors.Is matches fiber.Error values by
-// status code.
+// Error is returned by Run when the agent run fails, and by every handler for a
+// request whose context ended before the run. Its message is the reason phrase
+// of Code, so provider details do not reach the client; errors.Is and errors.As
+// see the agent error, and errors.Is matches fiber.Error values by status code.
 type Error struct {
 	// Err is the error that failed the run, left out when an Error is encoded as JSON.
 	Err error `json:"-"`

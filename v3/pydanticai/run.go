@@ -36,7 +36,8 @@ type RunConfig[Deps, Output any] struct {
 	// own protection against cross-site requests and GET, which would run the agent.
 	//
 	// Optional. Default: the "prompt" field of a POST application/json body; the
-	// optional "conversation_id" field becomes the conversation ID of the run.
+	// optional "conversation_id" field becomes the conversation ID of the run, where
+	// "new" asks for a fresh one, as for ai.WithConversationID.
 	Prompt func(c fiber.Ctx) (string, error)
 
 	// Respond writes the response for a completed run, also one with deferred tool

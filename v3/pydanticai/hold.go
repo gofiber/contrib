@@ -28,9 +28,10 @@ func serveStream[Deps, A any](
 	options []ai.RunOption,
 	serve func(ctx context.Context, run *agentrun.Run[Deps], options []ai.RunOption, send func(data []byte) error) error,
 ) error {
-	// A request that a middleware gave up on is never answered, so run nothing.
+	// A request that a middleware gave up on is never answered, so run nothing. Whoever
+	// still answers it reads the status of the context error, as from Run.
 	if err := context.Cause(c.Context()); err != nil {
-		return err
+		return newError(err)
 	}
 
 	// The run outlives the handler: keep the request values, not its cancellation.
@@ -53,10 +54,14 @@ func serveStream[Deps, A any](
 		DisableHeartbeat:  opts.DisableHeartbeat,
 		Handler: func(_ fiber.Ctx, stream *sse.Stream) error {
 			hold.started.Store(true)
-			return serve(stream.Context(), run, options, func(data []byte) error {
+			err := serve(stream.Context(), run, options, func(data []byte) error {
 				// Safe: Event writes the string before it returns.
 				return stream.Event(sse.Event{Data: utils.UnsafeString(data)})
 			})
+			// The verdict of serve is the end of the stream: the sse middleware would report
+			// a heartbeat that failed after the last event of a run that completed.
+			hold.streamEnded(err)
+			return err
 		},
 		OnClose: func(_ fiber.Ctx, err error) { hold.streamEnded(err) },
 	}
@@ -238,7 +243,7 @@ func (h *requestHold) SendStream(stream io.Reader, size ...int) error {
 	}
 	if err := h.gaveUp(); err != nil {
 		_ = body.Close()
-		return err
+		return newError(err)
 	}
 	return h.install(&holdingBody{ReadCloser: body, hold: h}, size...)
 }
@@ -246,10 +251,12 @@ func (h *requestHold) SendStream(stream io.Reader, size ...int) error {
 func (h *requestHold) install(body *holdingBody, size ...int) error {
 	err := h.Ctx.SendStream(body, size...)
 	// A middleware that gave up while the stream was set up never answers the request
-	// either, and fasthttp would not close the body of a response that it drops.
-	if err == nil && context.Cause(h.Ctx.Context()) != nil {
+	// either, and fasthttp would not close the body of a response that it drops. Whoever
+	// still answers it reads the status of the context error, not a stream that is over.
+	if cause := context.Cause(h.Ctx.Context()); err == nil && cause != nil {
 		_ = body.Close()
 		h.finish()
+		return newError(cause)
 	}
 	return err
 }
