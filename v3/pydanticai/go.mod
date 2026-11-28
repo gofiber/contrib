@@ -3,7 +3,7 @@ module github.com/gofiber/contrib/v3/pydanticai
 go 1.26.0
 
 require (
-	github.com/Kludex/pydantic-ai-go v0.7.1
+	github.com/Kludex/pydantic-ai-go v0.8.0
 	github.com/gofiber/fiber/v3 v3.7.0
 	github.com/gofiber/utils/v2 v2.6.4
 	github.com/modelcontextprotocol/go-sdk v1.7.0
