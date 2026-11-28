@@ -37,7 +37,8 @@ type RunConfig[Deps, Output any] struct {
 	//
 	// Optional. Default: the "prompt" field of a POST application/json body; the
 	// optional "conversation_id" field becomes the conversation ID of the run, where
-	// "new" asks for a fresh one, as for ai.WithConversationID.
+	// "new" asks for a fresh one, as for ai.WithConversationID. A blank prompt or
+	// conversation ID is answered with 400.
 	Prompt func(c fiber.Ctx) (string, error)
 
 	// Respond writes the response for a completed run, also one with deferred tool
@@ -123,6 +124,9 @@ func Run[Deps, Output any](agent *ai.Agent[Deps, Output], config ...RunConfig[De
 			}
 			prompt, deps, options = request.input.Prompt, request.deps, request.options
 			if id := request.input.ConversationID; id != "" {
+				if utils.TrimSpace(id) == "" {
+					return fiber.NewError(fiber.StatusBadRequest, "conversation_id must not be blank")
+				}
 				options = append([]ai.RunOption{ai.WithConversationID(id)}, options...)
 			}
 		}
