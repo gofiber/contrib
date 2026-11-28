@@ -255,7 +255,6 @@ func (h *requestHold) install(body *holdingBody, size ...int) error {
 	// still answers it reads the status of the context error, not a stream that is over.
 	if cause := context.Cause(h.Ctx.Context()); err == nil && cause != nil {
 		_ = body.Close()
-		h.finish()
 		return newError(cause)
 	}
 	return err
@@ -287,8 +286,14 @@ func (b *holdingBody) Close() error {
 		b.hold.writing.Store(0)
 		b.closeErr = b.ReadCloser.Close()
 		if !b.hold.started.Load() {
-			// Closing waited for a stream that started: this one never will.
+			// Closing waited for a stream that started: this one never will, and nothing of
+			// it is written. So nothing is left to look after, and what replaced the response
+			// may never be done with it: fasthttp abandons a request that a middleware
+			// answered for, as timeout does.
 			b.hold.streamEnded(errStreamFailed)
+			b.hold.release()
+			b.hold.finish()
+			return
 		}
 		b.hold.release()
 		// fasthttp calls Close when it has read the stream or cannot write it, and a

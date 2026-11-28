@@ -1,6 +1,7 @@
 package pydanticai_test
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -1497,6 +1498,64 @@ func talkativeAgent() *ai.Agent[struct{}, string] {
 	) (*ai.ModelResponse, error) {
 		return &ai.ModelResponse{Parts: parts}, nil
 	}))
+}
+
+// fasthttp abandons a request that a middleware answers for with TimeoutErrorWithResponse, as
+// the timeout middleware does at its deadline, and so never reports that it is done with it.
+func Test_ARewrittenResponseOfAnAbandonedRequestLeavesItsConnectionAlone(t *testing.T) {
+	t.Parallel()
+
+	const timeout, grace = 100 * time.Millisecond, 20 * time.Millisecond
+	model, called := unreachableModel()
+	closed := make(chan error, 1)
+	stream := pydanticai.AGUI(ai.NewAgent[struct{}, string](model), pydanticai.WithStreamEndGrace(pydanticai.AGUIConfig[struct{}]{
+		Timeout: timeout,
+		OnClose: func(_ struct{}, err error) { closed <- err },
+	}, grace))
+	app := fiber.New()
+	// What maps errors to responses rewrites that of the request, which closes its stream unread.
+	app.Use(func(c fiber.Ctx) error {
+		if err := c.Next(); err != nil {
+			return c.Status(fiber.StatusBadGateway).SendString(err.Error())
+		}
+		return nil
+	})
+	app.Get("/ping", func(c fiber.Ctx) error { return c.SendString("pong") })
+	app.Post("/agui", func(c fiber.Ctx) error {
+		if err := stream(c); err != nil {
+			return err
+		}
+		var answer fasthttp.Response
+		answer.SetStatusCode(fiber.StatusServiceUnavailable)
+		c.RequestCtx().TimeoutErrorWithResponse(&answer)
+		return fiber.ErrServiceUnavailable
+	})
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(listen(t, app), "http://"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(observeTimeout)))
+	responses := bufio.NewReader(conn)
+	status := func(request string) int {
+		t.Helper()
+		_, err := io.WriteString(conn, request)
+		require.NoError(t, err)
+		response, err := http.ReadResponse(responses, nil)
+		require.NoError(t, err, "the connection was closed")
+		_, err = io.Copy(io.Discard, response.Body)
+		require.NoError(t, err)
+		return response.StatusCode
+	}
+
+	require.Equal(t, fiber.StatusServiceUnavailable, status(fmt.Sprintf(
+		"POST /agui HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		len(aguiBody), aguiBody)))
+	require.ErrorIs(t, agenttest.Receive(t, closed, "OnClose"), ai.ErrRunCancelled)
+
+	// Timeout ends the run now, and nothing of its stream is written to a client that could have stopped reading.
+	time.Sleep(timeout + 10*grace)
+	require.Equal(t, fiber.StatusOK, status("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n"), "the connection serves the next request")
+	require.False(t, called.Load(), "the agent ran for a response that was rewritten")
 }
 
 func Test_TimeoutEndsAStreamWhoseClientStoppedReading(t *testing.T) {
