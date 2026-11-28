@@ -179,9 +179,9 @@ func (h *requestHold) cut() {
 	}
 	if !h.taken.Load() {
 		// A grace after the server ended the run, fasthttp has neither read nor closed the
-		// body: it dropped the response, as for a request that a middleware gave up on once
-		// the stream was set up, and is never done with it. Nothing is written, so no check
-		// follows, and the run lets go of its timers.
+		// body, and may never do: it drops the response of a request that a middleware
+		// answered for, as timeout does. Nothing is written, so the run lets go of its
+		// timers, and no check follows unless fasthttp reads the body after all: see resume.
 		h.run.Cancel()
 		return
 	}
@@ -208,6 +208,16 @@ func (h *requestHold) finish() {
 	}
 	h.mu.Unlock()
 	h.run.Cancel()
+}
+
+// resume takes up the check that cut gave up for a body that fasthttp had not taken:
+// it reads the body now, so a client that stops reading is cut after all.
+func (h *requestHold) resume() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.check != nil {
+		h.check.Reset(h.grace)
+	}
 }
 
 type responseDoneKey struct{}
@@ -259,7 +269,9 @@ func (b *holdingBody) discard() {
 }
 
 func (b *holdingBody) Read(p []byte) (int, error) {
-	b.hold.taken.Store(true)
+	if !b.hold.taken.Swap(true) {
+		b.hold.resume()
+	}
 	b.hold.writing.Store(0)
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 {

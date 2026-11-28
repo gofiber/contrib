@@ -567,6 +567,22 @@ func Test_requestHold_cut(t *testing.T) {
 		require.Empty(t, h.ended, "no end is reported for a stream that was dropped")
 	})
 
+	t.Run("a body that fasthttp reads after the check gave up", func(t *testing.T) {
+		t.Parallel()
+
+		h, run, conn := newTestHold(10 * time.Millisecond)
+		t.Cleanup(h.finish)
+		h.expire()
+		require.Eventually(t, func() bool { return run.recorded() == "cancel" }, agenttest.ObserveTimeout, time.Millisecond)
+
+		// The client stops reading what fasthttp then reads of the stream.
+		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: h}
+		_, err := body.Read(make([]byte, 16))
+		require.NoError(t, err)
+		require.Eventually(t, conn.closed.Load, agenttest.ObserveTimeout, time.Millisecond,
+			"the connection of a client that stopped reading is closed after all")
+	})
+
 	t.Run("a body that fasthttp is done with", func(t *testing.T) {
 		t.Parallel()
 
