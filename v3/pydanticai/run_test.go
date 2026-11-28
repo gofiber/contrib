@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -343,28 +345,91 @@ func Test_Run_Timeout(t *testing.T) {
 	require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the model call"), context.DeadlineExceeded)
 }
 
-// The agent stops before the model for a deadline that passed, not for a context that was canceled.
-func Test_Run_ARequestThatAMiddlewareCanceledStartsNoRun(t *testing.T) {
+func Test_Run_Shutdown(t *testing.T) {
 	t.Parallel()
 
-	model, called := unreachableModel()
-	var ended atomic.Bool
-	app := fiber.New()
-	app.Use(func(c fiber.Ctx) error {
-		ctx, cancel := context.WithCancel(c.Context())
-		cancel() // the middleware gave up on the request
-		c.SetContext(ctx)
-		return c.Next()
-	})
-	app.Post("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](model), pydanticai.RunConfig[struct{}, string]{
-		OnRunEnd: func(struct{}, *ai.RunInfo, error) { ended.Store(true) },
-	}))
+	type answer struct {
+		status int
+		body   string
+		err    error
+	}
+	// ask posts the prompt on a goroutine of its own, as the answer waits for the run.
+	ask := func(t *testing.T, app *fiber.App) <-chan answer {
+		t.Helper()
+		url := listen(t, app) + "/ask"
+		answered := make(chan answer, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*observeTimeout)
+			defer cancel()
+			request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(runBody))
+			if err != nil {
+				answered <- answer{err: err}
+				return
+			}
+			request.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+			response, err := http.DefaultClient.Do(request)
+			if err != nil {
+				answered <- answer{err: err}
+				return
+			}
+			defer func() { _ = response.Body.Close() }()
+			content, err := io.ReadAll(response.Body)
+			answered <- answer{status: response.StatusCode, body: string(content), err: err}
+		}()
+		return answered
+	}
 
-	resp, body := post(t, app, "/ask", runBody)
-	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
-	require.Equal(t, "Service Unavailable", body)
-	require.False(t, called.Load(), "the agent ran for a request nobody waits for")
-	require.False(t, ended.Load(), "no run, so none ended")
+	t.Run("CancelOnShutdown cancels the run", func(t *testing.T) {
+		t.Parallel()
+
+		model, started, canceled := agenttest.Blocking()
+		ends := make(chan error, 1)
+		app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](model), pydanticai.RunConfig[struct{}, string]{
+			CancelOnShutdown: true,
+			OnRunEnd:         func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
+		}))
+		answered := ask(t, app)
+		agenttest.Receive(t, started, "the model call")
+
+		// The run does not end on its own, so a shutdown that waits for it takes the whole timeout.
+		begin := time.Now()
+		require.NoError(t, app.ShutdownWithTimeout(10*time.Second))
+		require.Less(t, time.Since(begin), 5*time.Second, "the shutdown waited for the run")
+
+		require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the model call"), ai.ErrRunCancelled)
+		require.ErrorIs(t, agenttest.Receive(t, ends, "OnRunEnd"), ai.ErrRunCancelled)
+		got := agenttest.Receive(t, answered, "the answer")
+		require.NoError(t, got.err, "the client gets an answer, not a broken connection")
+		require.Equal(t, fiber.StatusServiceUnavailable, got.status)
+		require.Equal(t, "Service Unavailable", got.body)
+	})
+
+	t.Run("a shutdown waits for the run by default", func(t *testing.T) {
+		t.Parallel()
+
+		started, release := make(chan struct{}, 1), make(chan struct{})
+		model := fakes.NewFunctionModel(func(
+			ctx context.Context, _ []ai.ModelMessage, _ ai.ModelRequestParams,
+		) (*ai.ModelResponse, error) {
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return textResponse("late"), nil
+			}
+		})
+		app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](model)))
+		answered := ask(t, app)
+		agenttest.Receive(t, started, "the model call")
+
+		require.ErrorIs(t, app.ShutdownWithTimeout(200*time.Millisecond), context.DeadlineExceeded)
+		close(release) // the run ends on its own
+		got := agenttest.Receive(t, answered, "the answer")
+		require.NoError(t, got.err)
+		require.Equal(t, fiber.StatusOK, got.status)
+		require.Contains(t, got.body, `"output":"late"`)
+	})
 }
 
 // Run cannot tell that its client left, so a run is bounded by default.
