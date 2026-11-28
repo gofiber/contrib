@@ -166,6 +166,49 @@ func Test_Stream_ARejectedRequestGetsNoCallbacks(t *testing.T) {
 	}
 }
 
+func Test_Stream_AReplacedResponseGetsBothCallbacks(t *testing.T) {
+	t.Parallel()
+
+	// What runs after the handler replaces its response before the stream starts.
+	replacements := map[string]struct {
+		after  func(c fiber.Ctx) error
+		status int
+	}{
+		"a middleware":      {func(c fiber.Ctx) error { return c.SendString("replaced") }, fiber.StatusOK},
+		"the error handler": {func(fiber.Ctx) error { return fiber.ErrForbidden }, fiber.StatusForbidden},
+	}
+	for name, replacement := range replacements {
+		for _, protocol := range streamProtocols[struct{}]() {
+			t.Run(protocol.name+": "+name, func(t *testing.T) {
+				t.Parallel()
+
+				model, called := unreachableModel()
+				ends, closed := make(chan runEnd, 1), make(chan error, 1)
+				app := fiber.New()
+				app.Use(func(c fiber.Ctx) error {
+					if err := c.Next(); err != nil {
+						return err
+					}
+					return replacement.after(c)
+				})
+				app.Post(protocol.path, protocol.handler(ai.NewAgent[struct{}, string](model), streamConfig[struct{}]{
+					OnRunEnd: func(_ struct{}, run *ai.RunInfo, err error) { ends <- runEnd{run: run, err: err} },
+					OnClose:  func(_ struct{}, err error) { closed <- err },
+				}))
+
+				resp, body := post(t, app, protocol.path, protocol.body)
+				require.Equal(t, replacement.status, resp.StatusCode)
+				require.NotContains(t, body, "data:", "the stream was not sent")
+				end := agenttest.Receive(t, ends, "OnRunEnd")
+				require.Nil(t, end.run, "the run never started")
+				require.ErrorIs(t, end.err, ai.ErrRunCancelled)
+				require.ErrorIs(t, agenttest.Receive(t, closed, "OnClose"), ai.ErrRunCancelled)
+				require.False(t, called.Load(), "the agent ran for a response that was replaced")
+			})
+		}
+	}
+}
+
 func Test_Stream_RunOptionsAndContext(t *testing.T) {
 	t.Parallel()
 

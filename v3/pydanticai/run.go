@@ -1,6 +1,7 @@
 package pydanticai
 
 import (
+	"context"
 	"time"
 
 	ai "github.com/Kludex/pydantic-ai-go/ai"
@@ -123,6 +124,12 @@ func Run[Deps, Output any](agent *ai.Agent[Deps, Output], config ...RunConfig[De
 			if id := request.input.ConversationID; id != "" {
 				options = append([]ai.RunOption{ai.WithConversationID(id)}, options...)
 			}
+		}
+
+		// A request that a middleware gave up on is never answered, so run nothing: the
+		// agent itself only stops before the model for a deadline that passed.
+		if err := context.Cause(c.Context()); err != nil {
+			return newError(err)
 		}
 
 		// A panic of the model or a callback goes on, after OnRunEnd.

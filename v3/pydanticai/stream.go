@@ -52,8 +52,10 @@ type StreamConfig[Deps, A any] struct {
 	// run. err is nil for a normal end, otherwise the agent error, the context error
 	// of Timeout or the write error of a client that left. The end of the response
 	// waits for it, so keep it short. A panic in it is logged and recovered. A request
-	// that the handler or a middleware rejects before its stream starts gets neither
-	// OnClose nor OnRunEnd.
+	// that the handler rejects gets neither OnClose nor OnRunEnd, and one that a
+	// middleware gave up on before its stream started may get neither. A response that
+	// is replaced before its stream starts, as by a middleware that runs after the
+	// handler, gets both, with a nil run and an error that matches ai.ErrRunCancelled.
 	//
 	// Optional. Default: nil
 	OnClose func(deps Deps, err error)

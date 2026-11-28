@@ -240,7 +240,7 @@ func mcpOrigins(allowed []string) []string {
 	origins := make([]string, len(allowed))
 	for i, origin := range allowed {
 		parsed, err := url.Parse(origin)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" ||
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" ||
 			parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil ||
 			strings.HasSuffix(parsed.Host, ":") || strings.ContainsFunc(parsed.Host, func(r rune) bool { return r > unicode.MaxASCII }) {
 			panic(fmt.Sprintf("pydanticai: invalid MCP origin %q, want a scheme, a host and an optional port", origin))
