@@ -683,6 +683,7 @@ func Test_holdingBody_Close(t *testing.T) {
 			closedDuring = conn.closed.Load()
 			run.record("close " + text(err))
 		})
+		hold.started.Store(true) // the handler ran, and reported its end
 		hold.streamEnded(nil)
 		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
 
@@ -720,6 +721,7 @@ func Test_holdingBody_Close(t *testing.T) {
 		t.Parallel()
 
 		hold, run, _ := newTestHold(time.Hour)
+		hold.started.Store(true)
 		hold.streamEnded(nil)
 		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
 
@@ -742,7 +744,7 @@ func Test_holdingBody_Close(t *testing.T) {
 	t.Run("a body that is closed unread", func(t *testing.T) {
 		t.Parallel()
 
-		hold, run, _ := newTestHold(time.Hour)
+		hold, run, conn := newTestHold(time.Millisecond)
 		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
 
 		// Nothing will report the end of a stream that never starts.
@@ -751,7 +753,14 @@ func Test_holdingBody_Close(t *testing.T) {
 			go func() { closed <- body.Close() }()
 			return closed
 		}(), "Close"))
-		require.Equal(t, "end "+text(errStreamFailed)+", close "+text(errStreamFailed), run.recorded())
+		// Nor may fasthttp report that it is done with a response that was replaced: it
+		// abandons a request that the timeout middleware answered.
+		require.Equal(t, "end "+text(errStreamFailed)+", close "+text(errStreamFailed)+", cancel", run.recorded(),
+			"the run lets go of its timers")
+		require.True(t, run.stopped.Load(), "the server can end the run, and nothing is left to look for")
+		hold.expire()
+		require.Nil(t, hold.check, "no check of the connection, which serves other requests by now")
+		require.False(t, conn.closed.Load())
 	})
 
 	t.Run("a body that was read", func(t *testing.T) {
@@ -879,7 +888,7 @@ func Test_requestHold_SendStream(t *testing.T) {
 		closed := make(chan error, 1)
 		go func() { closed <- c.RequestCtx().Response.CloseBodyStream() }()
 		require.NoError(t, agenttest.Receive(t, closed, "the body to be closed"))
-		require.Equal(t, "end "+text(errStreamFailed)+", close "+text(errStreamFailed), run.recorded())
+		require.Equal(t, "end "+text(errStreamFailed)+", close "+text(errStreamFailed)+", cancel", run.recorded())
 	})
 
 	t.Run("a middleware gave up before the stream is sent", func(t *testing.T) {
