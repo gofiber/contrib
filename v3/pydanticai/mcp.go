@@ -60,7 +60,9 @@ type MCPConfig[Deps any] struct {
 	// Optional. Default: the zero value of Deps
 	Deps func(c fiber.Ctx) (Deps, error)
 
-	// RunOptions returns additional agent run options for one request.
+	// RunOptions returns additional agent run options for one request. Like Deps it
+	// runs for every message of the route, also for those that run no agent, and an
+	// error is returned as it is: keep it cheap.
 	//
 	// Optional. Default: nil
 	RunOptions func(c fiber.Ctx) ([]ai.RunOption, error)
@@ -169,7 +171,7 @@ func MCP[Deps, Output any](agent *ai.Agent[Deps, Output], config ...MCPConfig[De
 		}
 		// A request that a middleware gave up on is never answered, so run nothing.
 		if err = context.Cause(c.Context()); err != nil {
-			return err
+			return newError(err)
 		}
 
 		// With StreamRequestBody the body is still on the connection and the BodyLimit of the

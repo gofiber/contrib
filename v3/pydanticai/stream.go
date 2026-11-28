@@ -202,12 +202,17 @@ func stream[Deps, A, In, E any](
 	if p.header != "" {
 		c.Set(p.header, p.headerValue)
 	}
-	return serveStream(c, cfg, request.deps, request.options,
+	err := serveStream(c, cfg, request.deps, request.options,
 		func(ctx context.Context, run *agentrun.Run[Deps], options []ai.RunOption, send func([]byte) error) error {
 			return relay(ctx, p, func(ctx context.Context, options ...ai.RunOption) iter.Seq2[E, error] {
 				return runStream(ctx, request.input, request.deps, options...)
 			}, options, run, messageFor(cfg.ErrorMessage), send)
 		})
+	if err != nil && p.header != "" {
+		// No stream was started, so the response of the error handler is not one.
+		c.Response().Header.Del(p.header)
+	}
+	return err
 }
 
 // rejection returns the 400 for a request whose messages or tools the adapter
@@ -293,11 +298,12 @@ func relay[E, Deps any](
 		}
 	}
 	switch {
+	case completed:
+		// A deadline or a shutdown after the run completed does not fail it, nor does a
+		// write that fails once the client was told so, as that of what closes the stream.
+		return nil
 	case failed != nil:
 		return failed
-	case completed:
-		// A deadline or a shutdown after the run completed does not fail it.
-		return nil
 	default:
 		// A canceled run ends without an error, so report why the server canceled it,
 		// if it did: a run that a tool canceled has no such reason. Not the cause of

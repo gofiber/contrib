@@ -235,18 +235,36 @@ func Test_MCP_ToolsActOnBehalfOfTheUser(t *testing.T) {
 		},
 	}))
 
-	var wg sync.WaitGroup
-	for _, user := range []string{"alice", "bob", "alice", "bob"} {
+	// The goroutines report what they got, and the test checks it: a failed require ends
+	// only the goroutine that it is called on.
+	users := []string{"alice", "bob", "alice", "bob"}
+	var (
+		wg       sync.WaitGroup
+		statuses = make([]int, len(users))
+		bodies   = make([]string, len(users))
+		errs     = make([]error, len(users))
+	)
+	for i, user := range users {
 		wg.Go(func() {
 			request := newRequest(fiber.MethodPost, "/chat", fiber.MIMEApplicationJSON, vercelBody)
 			request.Header.Set("X-User", user)
-			response, body := send(t, app, request)
-			require.Equal(t, fiber.StatusOK, response.StatusCode)
-			_, done := vercelChunks(t, body)
-			require.True(t, done)
+			response, err := app.Test(request, testConfig)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			defer func() { _ = response.Body.Close() }()
+			content, err := io.ReadAll(response.Body)
+			statuses[i], bodies[i], errs[i] = response.StatusCode, string(content), err
 		})
 	}
 	wg.Wait()
+	for i := range users {
+		require.NoError(t, errs[i])
+		require.Equal(t, fiber.StatusOK, statuses[i])
+		_, done := vercelChunks(t, bodies[i])
+		require.True(t, done)
+	}
 
 	var seen []string
 	for _, call := range catalog.called() {
@@ -562,6 +580,14 @@ func (h mcpHeader) RoundTrip(r *http.Request) (*http.Response, error) {
 func mcpConnect(t *testing.T, endpoint, authorization string, options ...*mcpsdk.ClientOptions) *mcpsdk.ClientSession {
 	t.Helper()
 
+	session, err := mcpDial(t, endpoint, authorization, options...)
+	require.NoError(t, err)
+	return session
+}
+
+// mcpDial is mcpConnect for a goroutine that is not the one of the test: it returns
+// the error, and the test closes the session when it is over.
+func mcpDial(t *testing.T, endpoint, authorization string, options ...*mcpsdk.ClientOptions) (*mcpsdk.ClientSession, error) {
 	var clientOptions *mcpsdk.ClientOptions
 	if len(options) > 0 {
 		clientOptions = options[0]
@@ -574,21 +600,53 @@ func mcpConnect(t *testing.T, endpoint, authorization string, options ...*mcpsdk
 	t.Cleanup(cancel)
 	session, err := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "client", Version: "1.0.0"}, clientOptions).
 		Connect(ctx, transport, nil)
-	require.NoError(t, err)
+	if err != nil {
+		return nil, err
+	}
 	t.Cleanup(func() { _ = session.Close() })
-	return session
+	return session, nil
 }
 
 func mcpAsk(t *testing.T, session *mcpsdk.ClientSession, question string) *mcpsdk.CallToolResult {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*observeTimeout)
-	defer cancel()
-	result, err := session.CallTool(ctx, &mcpsdk.CallToolParams{
-		Name: "ask", Arguments: map[string]any{"question": question},
-	})
+	result, err := mcpCallTool(session, question)
 	require.NoError(t, err)
 	return result
+}
+
+func mcpCallTool(session *mcpsdk.ClientSession, question string) (*mcpsdk.CallToolResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*observeTimeout)
+	defer cancel()
+	return session.CallTool(ctx, &mcpsdk.CallToolParams{
+		Name: "ask", Arguments: map[string]any{"question": question},
+	})
+}
+
+// mcpAnswers connects as authorization and returns the text that the tool answers each
+// question with. It reports a failure as an error, for a goroutine that is not the
+// one of the test.
+func mcpAnswers(t *testing.T, endpoint, authorization string, questions ...string) ([]string, error) {
+	session, err := mcpDial(t, endpoint, authorization)
+	if err != nil {
+		return nil, err
+	}
+	answers := make([]string, 0, len(questions))
+	for _, question := range questions {
+		result, err := mcpCallTool(session, question)
+		if err != nil {
+			return answers, err
+		}
+		if result.IsError || len(result.Content) == 0 {
+			return answers, fmt.Errorf("the tool failed to answer %q: %v", question, result.Content)
+		}
+		content, ok := result.Content[0].(*mcpsdk.TextContent)
+		if !ok {
+			return answers, fmt.Errorf("the answer to %q is a %T, want text", question, result.Content[0])
+		}
+		answers = append(answers, content.Text)
+	}
+	return answers, nil
 }
 
 func mcpResultText(t *testing.T, result *mcpsdk.CallToolResult) string {
@@ -813,14 +871,18 @@ func Test_MCPHandler_DepsAreThoseOfTheRequest(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err, "Unauthorized")
 
-	var wg sync.WaitGroup
-	for _, authorization := range []string{"Bearer alice-token", "Bearer bob-token", "Bearer alice-token", "Bearer bob-token"} {
-		wg.Go(func() {
-			result := mcpAsk(t, mcpConnect(t, endpoint, authorization), "Hello")
-			require.False(t, result.IsError)
-		})
+	authorizations := []string{"Bearer alice-token", "Bearer bob-token", "Bearer alice-token", "Bearer bob-token"}
+	var (
+		wg   sync.WaitGroup
+		errs = make([]error, len(authorizations))
+	)
+	for i, authorization := range authorizations {
+		wg.Go(func() { _, errs[i] = mcpAnswers(t, endpoint, authorization, "Hello") })
 	}
 	wg.Wait()
+	for i := range authorizations {
+		require.NoError(t, errs[i])
+	}
 
 	for name, want := range map[string]int32{"alice": 2, "bob": 2} {
 		count, ok := seen.Load(name)
@@ -842,19 +904,24 @@ func Test_MCPHandler_ToolsActOnBehalfOfTheUser(t *testing.T) {
 	}))
 	endpoint := mcpServe(t, app)
 
-	var wg sync.WaitGroup
-	for i := range 16 {
-		name := "user-" + string(rune('a'+i))
+	const users = 16
+	var (
+		wg      sync.WaitGroup
+		answers = make([][]string, users)
+		errs    = make([]error, users)
+	)
+	name := func(i int) string { return "user-" + string(rune('a'+i)) }
+	for i := range users {
 		wg.Go(func() {
-			session := mcpConnect(t, endpoint, "Bearer "+name)
-			for range 3 {
-				result := mcpAsk(t, session, "Who am I?")
-				require.False(t, result.IsError)
-				require.Equal(t, "user "+name, mcpResultText(t, result), "the tool saw the dependencies of the request")
-			}
+			answers[i], errs[i] = mcpAnswers(t, endpoint, "Bearer "+name(i), "Who am I?", "Who am I?", "Who am I?")
 		})
 	}
 	wg.Wait()
+	for i := range users {
+		require.NoError(t, errs[i])
+		want := "user " + name(i)
+		require.Equal(t, []string{want, want, want}, answers[i], "the tool saw the dependencies of the request")
+	}
 }
 
 type traceKey struct{}

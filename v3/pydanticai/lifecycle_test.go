@@ -338,6 +338,92 @@ func Test_ARequestThatATimeoutMiddlewareGaveUpOnStartsNoRun(t *testing.T) {
 	}
 }
 
+// A request whose context has ended is not run. Whoever still answers it, as a middleware
+// that set a deadline of its own, tells the client the kind of failure, as Run does.
+func Test_ARequestWhoseContextEndedIsAnsweredWithItsStatus(t *testing.T) {
+	t.Parallel()
+
+	ended := map[string]struct {
+		end    func(ctx context.Context) (context.Context, context.CancelFunc)
+		status int
+		reason string
+	}{
+		"canceled": {
+			end: func(ctx context.Context) (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(ctx)
+				cancel()
+				return ctx, cancel
+			},
+			status: fiber.StatusServiceUnavailable, reason: "Service Unavailable",
+		},
+		"past its deadline": {
+			end: func(ctx context.Context) (context.Context, context.CancelFunc) {
+				return context.WithDeadline(ctx, time.Now().Add(-time.Second))
+			},
+			status: fiber.StatusGatewayTimeout, reason: "Gateway Timeout",
+		},
+	}
+	handlers := map[string]struct {
+		body   string
+		handle func(agent *ai.Agent[struct{}, string]) fiber.Handler
+	}{
+		"AG-UI":  {aguiBody, func(agent *ai.Agent[struct{}, string]) fiber.Handler { return pydanticai.AGUI(agent) }},
+		"Vercel": {vercelBody, func(agent *ai.Agent[struct{}, string]) fiber.Handler { return pydanticai.Vercel(agent) }},
+		"MCP":    {callMessage, func(agent *ai.Agent[struct{}, string]) fiber.Handler { return pydanticai.MCP(agent) }},
+	}
+	for name, handler := range handlers {
+		for how, test := range ended {
+			t.Run(name+": "+how, func(t *testing.T) {
+				t.Parallel()
+
+				model, called := unreachableModel()
+				app := fiber.New()
+				app.Use(func(c fiber.Ctx) error {
+					ctx, cancel := test.end(c.Context())
+					defer cancel()
+					c.SetContext(ctx)
+					return c.Next()
+				})
+				app.Post("/", handler.handle(ai.NewAgent[struct{}, string](model)))
+
+				resp, body := post(t, app, "/", handler.body)
+				require.Equal(t, test.status, resp.StatusCode)
+				require.Equal(t, test.reason, body, "the kind of failure, not the error of the context")
+				require.NotContains(t, resp.Header.Get(fiber.HeaderContentType), "event-stream")
+				require.Empty(t, resp.Header.Get("x-vercel-ai-ui-message-stream"), "no stream was started")
+				require.False(t, called.Load(), "the agent ran for a request whose context had ended")
+			})
+		}
+	}
+}
+
+// The sse middleware reports a write that failed when the handler of the stream returns
+// no error: for a run that completed, a heartbeat that its client no longer took.
+func Test_AWriteThatFailsAfterTheRunCompletedDoesNotFailTheStream(t *testing.T) {
+	t.Parallel()
+
+	closed := make(chan error, 1)
+	cfg := &pydanticai.StreamConfig[struct{}, struct{}]{
+		HeartbeatInterval: 20 * time.Millisecond,
+		OnClose:           func(_ struct{}, err error) { closed <- err },
+	}
+	app := newApp("/", func(c fiber.Ctx) error {
+		return pydanticai.ServeStream(c, cfg, func(ctx context.Context, send func(data []byte) error) error {
+			if err := send([]byte("the run completed")); err != nil {
+				return err
+			}
+			<-ctx.Done() // a heartbeat failed: the client left
+			return nil
+		})
+	})
+
+	response, closeConnection := openStream(t, listen(t, app)+"/", "")
+	_, ok := pydanticaitest.NewReader(response.Body).NextData()
+	require.True(t, ok)
+	closeConnection()
+	require.NoError(t, agenttest.Receive(t, closed, "OnClose"))
+}
+
 func Test_AFailedRunTellsTheClientItsKind(t *testing.T) {
 	t.Parallel()
 

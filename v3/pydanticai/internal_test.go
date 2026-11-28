@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"iter"
 	"mime"
 	"net"
 	"slices"
@@ -15,6 +16,8 @@ import (
 
 	ai "github.com/Kludex/pydantic-ai-go/ai"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
+	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
+	"github.com/gofiber/contrib/v3/pydanticai/internal/agentrun"
 	"github.com/gofiber/contrib/v3/pydanticai/internal/agenttest"
 	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
@@ -337,6 +340,39 @@ func Test_heartbeatInterval(t *testing.T) {
 	require.Equal(t, defaultHeartbeatInterval, heartbeatInterval(0))
 	require.Equal(t, defaultHeartbeatInterval, heartbeatInterval(-time.Second))
 	require.Equal(t, 2*time.Second, heartbeatInterval(2*time.Second))
+}
+
+// The Vercel AI adapter closes its stream with [DONE] after the chunk that completes the
+// run: a client that left in between has read that the run completed.
+func Test_relay_AWriteThatFailsAfterTheRunCompletedDoesNotFailIt(t *testing.T) {
+	t.Parallel()
+
+	chunks := func(context.Context, ...ai.RunOption) iter.Seq2[vercel.Chunk, error] {
+		return func(yield func(vercel.Chunk, error) bool) {
+			for _, kind := range []vercel.ChunkType{vercel.ChunkStart, vercel.ChunkFinish, vercel.ChunkDone} {
+				if !yield(vercel.Chunk{Type: kind}, nil) {
+					return
+				}
+			}
+		}
+	}
+	gone := errors.New("the client left")
+	failing := func(record string) func(data []byte) error {
+		return func(data []byte) error {
+			if strings.Contains(string(data), record) {
+				return gone
+			}
+			return nil
+		}
+	}
+	relayed := func(send func(data []byte) error) error {
+		run, options := agentrun.New(context.Background(), agentrun.Config[struct{}]{}, nil)
+		defer run.Cancel()
+		return relay(context.Background(), &vercelProtocol, chunks, options, run, statusText, send)
+	}
+
+	require.NoError(t, relayed(failing("[DONE]")), "the client was told that the run completed")
+	require.ErrorIs(t, relayed(failing(`"finish"`)), gone, "the client was not told")
 }
 
 func Test_messageFor(t *testing.T) {
@@ -687,11 +723,17 @@ func Test_holdingBody_Close(t *testing.T) {
 		hold.streamEnded(nil)
 		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
 
-		var wg sync.WaitGroup
-		for range 3 {
-			wg.Go(func() { require.NoError(t, body.Close()) })
+		var (
+			wg   sync.WaitGroup
+			errs [3]error
+		)
+		for i := range errs {
+			wg.Go(func() { errs[i] = body.Close() })
 		}
 		wg.Wait()
+		for _, err := range errs {
+			require.NoError(t, err)
+		}
 		require.NoError(t, body.Close())
 		require.Equal(t, "end ok, close ok", run.recorded())
 	})
@@ -850,7 +892,10 @@ func Test_requestHold_SendStream(t *testing.T) {
 		cancel(gaveUp)
 		stream := &closedRecorder{Reader: strings.NewReader("")}
 
-		require.ErrorIs(t, hold.SendStream(stream), gaveUp)
+		err := hold.SendStream(stream)
+		require.ErrorIs(t, err, gaveUp)
+		_, ok := errors.AsType[*Error](err)
+		require.True(t, ok, "whoever still answers the request reads its status, as from Run")
 		require.False(t, c.RequestCtx().Response.IsBodyStream(), "nothing is sent")
 		require.True(t, stream.closed.Load(), "the stream of the middleware is closed")
 		require.Equal(t, "cancel", run.recorded(), "the run lets go of its timers, and no run was reported")
@@ -863,16 +908,31 @@ func Test_requestHold_SendStream(t *testing.T) {
 		run, conn := newFakeRun(), new(closeRecorder)
 		hold := newRequestHold(c, conn, run, time.Millisecond, func(err error) { run.record("close " + text(err)) })
 		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
-		cancel(errors.New("the middleware gave up"))
+		gaveUp := errors.New("the middleware gave up")
+		cancel(gaveUp)
 
 		// fasthttp does not close the body of a response that it drops: the hold does.
-		require.NoError(t, hold.install(body))
+		err := hold.install(body)
+		require.ErrorIs(t, err, gaveUp)
+		_, ok := errors.AsType[*Error](err)
+		require.True(t, ok, "whoever still answers the request reads its status, as from Run")
 		require.Equal(t, "end "+text(errStreamFailed)+", close "+text(errStreamFailed)+", cancel", run.recorded())
 		hold.stampWrite(time.Hour)
 		hold.expire()
 		time.Sleep(20 * time.Millisecond)
 		require.False(t, conn.closed.Load(), "the connection of the next request is left alone")
 	})
+}
+
+// ServeStream answers c with the stream that serve writes, as AGUI and Vercel do with
+// that of a run.
+func ServeStream(
+	c fiber.Ctx, cfg *StreamConfig[struct{}, struct{}], serve func(ctx context.Context, send func(data []byte) error) error,
+) error {
+	return serveStream(c, cfg, struct{}{}, nil,
+		func(ctx context.Context, _ *agentrun.Run[struct{}], _ []ai.RunOption, send func(data []byte) error) error {
+			return serve(ctx, send)
+		})
 }
 
 // WithStreamEndGrace returns cfg with grace as the time that a write to a stalled client may block.
