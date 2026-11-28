@@ -95,6 +95,9 @@ type requestHold struct {
 	// writing is when fasthttp started the write it is in, in ns since base plus one;
 	// 0 if none.
 	writing atomic.Int64
+	// taken is set once fasthttp reads or closes the body, which it never does for a
+	// response that it drops.
+	taken atomic.Bool
 
 	grace time.Duration
 
@@ -167,6 +170,14 @@ func (h *requestHold) cut() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.done {
+		return
+	}
+	if !h.taken.Load() {
+		// A grace after the server ended the run, fasthttp has neither read nor closed the
+		// body: it dropped the response, as for a request that a middleware gave up on once
+		// the stream was set up, and is never done with it. Nothing is written, so no check
+		// follows, and the run lets go of its timers.
+		h.run.Cancel()
 		return
 	}
 	next := h.grace
@@ -252,6 +263,7 @@ type holdingBody struct {
 }
 
 func (b *holdingBody) Read(p []byte) (int, error) {
+	b.hold.taken.Store(true)
 	b.hold.writing.Store(0)
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 {
@@ -263,6 +275,7 @@ func (b *holdingBody) Read(p []byte) (int, error) {
 // Close ends the stream. It does not return before the run has ended.
 func (b *holdingBody) Close() error {
 	b.closing.Do(func() {
+		b.hold.taken.Store(true)
 		// The callbacks of release are not a write to the client.
 		b.hold.writing.Store(0)
 		b.closeErr = b.ReadCloser.Close()

@@ -1294,13 +1294,15 @@ func Test_MCPHandler_AllowedOriginsMustBeOrigins(t *testing.T) {
 	for _, origin := range []string{
 		"", "*", "app.example.com", "https://", "ftp://app.example.com", "https://app.example.com/",
 		"https://app.example.com/path", "https://app.example.com?x=1", "https://user@app.example.com",
-		"https://app.example.com:", "https://bücher.example",
+		"https://app.example.com:", "https://bücher.example", "https://:443", "https://:8443",
 	} {
 		require.Panics(t, func() {
 			pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{AllowedOrigins: []string{"https://ok.example", origin}})
 		}, "%q", origin)
 	}
-	for _, origin := range []string{"https://app.example.com", "http://localhost:3000", "https://[::1]:8443", "http://app.example.com:80"} {
+	for _, origin := range []string{
+		"https://app.example.com", "http://localhost:3000", "https://[::1]:8443", "http://[::1]", "http://app.example.com:80",
+	} {
 		require.NotPanics(t, func() {
 			pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{AllowedOrigins: []string{origin}})
 		}, "%q", origin)

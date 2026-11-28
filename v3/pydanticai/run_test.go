@@ -340,6 +340,30 @@ func Test_Run_Timeout(t *testing.T) {
 	require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the model call"), context.DeadlineExceeded)
 }
 
+// The agent stops before the model for a deadline that passed, not for a context that was canceled.
+func Test_Run_ARequestThatAMiddlewareCanceledStartsNoRun(t *testing.T) {
+	t.Parallel()
+
+	model, called := unreachableModel()
+	var ended atomic.Bool
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		ctx, cancel := context.WithCancel(c.Context())
+		cancel() // the middleware gave up on the request
+		c.SetContext(ctx)
+		return c.Next()
+	})
+	app.Post("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](model), pydanticai.RunConfig[struct{}, string]{
+		OnRunEnd: func(struct{}, *ai.RunInfo, error) { ended.Store(true) },
+	}))
+
+	resp, body := post(t, app, "/ask", runBody)
+	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+	require.Equal(t, "Service Unavailable", body)
+	require.False(t, called.Load(), "the agent ran for a request nobody waits for")
+	require.False(t, ended.Load(), "no run, so none ended")
+}
+
 // Run cannot tell that its client left, so a run is bounded by default.
 func Test_Run_TimeoutDefaults(t *testing.T) {
 	t.Parallel()

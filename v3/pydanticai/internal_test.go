@@ -433,6 +433,7 @@ func newTestHold(grace time.Duration) (*requestHold, *fakeRun, *closeRecorder) {
 
 // stampWrite records that fasthttp started a write ago, as holdingBody.Read does.
 func (h *requestHold) stampWrite(ago time.Duration) {
+	h.taken.Store(true)
 	h.writing.Store(int64(time.Since(h.base)-ago) + 1)
 }
 
@@ -476,6 +477,7 @@ func Test_requestHold_cut(t *testing.T) {
 	armed := func(t *testing.T, grace, blocked time.Duration) (*requestHold, *closeRecorder) {
 		t.Helper()
 		h, _, conn := newTestHold(grace)
+		h.taken.Store(true) // fasthttp read the body
 		if blocked > 0 {
 			h.stampWrite(blocked)
 		}
@@ -509,6 +511,24 @@ func Test_requestHold_cut(t *testing.T) {
 		require.False(t, conn.closed.Load())
 		// The next check comes when the write was blocked for the grace, not a grace later.
 		require.Eventually(t, conn.closed.Load, grace/2, time.Millisecond)
+	})
+
+	// fasthttp drops the response of a request that the timeout middleware gave up on, also
+	// one whose stream was set up a moment before: it neither reads nor closes the body, and
+	// never resets the request.
+	t.Run("a body that fasthttp neither read nor closed", func(t *testing.T) {
+		t.Parallel()
+
+		h, run, conn := newTestHold(10 * time.Millisecond)
+		h.expire()
+		require.Eventually(t, func() bool { return run.recorded() == "cancel" }, agenttest.ObserveTimeout, time.Millisecond,
+			"the run lets go of its timers")
+		h.mu.Lock()
+		rearmed := h.check.Stop()
+		h.mu.Unlock()
+		require.False(t, rearmed, "no check follows: nothing will ever be done with the response")
+		require.False(t, conn.closed.Load())
+		require.Empty(t, h.ended, "no end is reported for a stream that was dropped")
 	})
 
 	t.Run("a body that fasthttp is done with", func(t *testing.T) {
