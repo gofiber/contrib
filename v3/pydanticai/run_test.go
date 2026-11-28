@@ -13,6 +13,8 @@ import (
 
 	ai "github.com/Kludex/pydantic-ai-go/ai"
 	"github.com/Kludex/pydantic-ai-go/ai/models/fakes"
+	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
+	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
 	"github.com/gofiber/contrib/v3/pydanticai"
 	"github.com/gofiber/contrib/v3/pydanticai/internal/agenttest"
 	"github.com/gofiber/contrib/v3/pydanticai/pydanticaitest"
@@ -463,6 +465,8 @@ func Test_StatusCode(t *testing.T) {
 		{"fiber error with code zero", fiber.NewError(0), fiber.StatusInternalServerError},
 		{"fiber error above 599", fiber.NewError(1000), fiber.StatusInternalServerError},
 		{"fiber redirect is no error status", fiber.NewError(fiber.StatusFound), fiber.StatusInternalServerError},
+		{"invalid AG-UI input", fmt.Errorf("%w: no user message", agui.ErrInvalidInput), fiber.StatusBadRequest},
+		{"invalid Vercel AI input", fmt.Errorf("%w: no chat id", vercel.ErrInvalidInput), fiber.StatusBadRequest},
 		{"usage limit", fmt.Errorf("%w: too many requests", ai.ErrUsageLimitExceeded), fiber.StatusTooManyRequests},
 		{"deadline", context.DeadlineExceeded, fiber.StatusGatewayTimeout},
 		{"canceled", context.Canceled, fiber.StatusServiceUnavailable},

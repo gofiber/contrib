@@ -2,6 +2,7 @@ package pydanticai
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"slices"
@@ -154,7 +155,12 @@ func (g streamGuard) WrapRunEventStream(_ context.Context, _ *ai.RunInfo, stream
 // protocol describes a streaming protocol for relay: how an event is encoded,
 // which events fail or complete a run, and which close the stream after one.
 type protocol[E any] struct {
-	what        string
+	what string
+	// invalid matches the error of a request that the adapter rejects before the run.
+	invalid error
+	// header announces the stream of the protocol with headerValue, if it has one.
+	header      string
+	headerValue string
 	encode      func(event *E) ([]byte, error)
 	failed      func(event E) bool
 	withMessage func(event E, message string) E
@@ -190,12 +196,40 @@ func stream[Deps, A, In, E any](
 	p *protocol[E],
 	runStream func(ctx context.Context, input In, deps Deps, options ...ai.RunOption) iter.Seq2[E, error],
 ) error {
+	if err := rejection(c.Context(), p, request, runStream); err != nil {
+		return err
+	}
+	if p.header != "" {
+		c.Set(p.header, p.headerValue)
+	}
 	return serveStream(c, cfg, request.deps, request.options,
 		func(ctx context.Context, run *agentrun.Run[Deps], options []ai.RunOption, send func([]byte) error) error {
 			return relay(ctx, p, func(ctx context.Context, options ...ai.RunOption) iter.Seq2[E, error] {
 				return runStream(ctx, request.input, request.deps, options...)
 			}, options, run, messageFor(cfg.ErrorMessage), send)
 		})
+}
+
+// rejection returns the 400 for a request whose messages or tools the adapter
+// rejects, with its reason. The adapter reports that with the first item of its
+// stream, before it runs the agent, and the net/http handlers of pydantic-ai-go
+// answer it with 400 too. Taking that item prepares the input and no more, as the
+// agent starts with the next one. The stream then prepares the input again, and
+// recovers a panic of that where nothing else would: so one is dropped here.
+func rejection[Deps, In, E any](
+	ctx context.Context,
+	p *protocol[E],
+	request *admission[Deps, In],
+	runStream func(ctx context.Context, input In, deps Deps, options ...ai.RunOption) iter.Seq2[E, error],
+) (rejected error) {
+	defer func() { _ = recover() }()
+	for _, err := range runStream(ctx, request.input, request.deps, request.options...) {
+		if err != nil && errors.Is(err, p.invalid) {
+			rejected = fiber.NewError(fiber.StatusBadRequest, err.Error())
+		}
+		break
+	}
+	return rejected
 }
 
 // relay sends the events of a run and returns why the stream ended: nil when the

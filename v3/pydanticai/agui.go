@@ -17,7 +17,11 @@ type AGUIConfig[Deps any] = StreamConfig[Deps, agui.Config]
 
 // AGUI returns a handler that serves agent over the AG-UI protocol: a POST with a
 // RunAgentInput body is answered with the events of the run as server-sent
-// events. It panics when agent is nil or the adapter config is invalid.
+// events. A request whose messages or tools the adapter rejects, such as a tool
+// without a name, is answered with 400 and the reason of the adapter. Checking that
+// gives deps that implement agui.RunInputReceiver the input a first time, before
+// the run gives it to them. AGUI panics when agent is nil or the adapter config is
+// invalid.
 func AGUI[Deps, Output any](agent *ai.Agent[Deps, Output], config ...AGUIConfig[Deps]) fiber.Handler {
 	var cfg AGUIConfig[Deps]
 	if len(config) > 0 {
@@ -41,9 +45,10 @@ func AGUI[Deps, Output any](agent *ai.Agent[Deps, Output], config ...AGUIConfig[
 }
 
 var aguiProtocol = protocol[agui.Event]{
-	what:   "AG-UI event",
-	encode: func(event *agui.Event) ([]byte, error) { return json.Marshal(event) },
-	failed: func(event agui.Event) bool { return event.Type == agui.EventRunError },
+	what:    "AG-UI event",
+	invalid: agui.ErrInvalidInput,
+	encode:  func(event *agui.Event) ([]byte, error) { return json.Marshal(event) },
+	failed:  func(event agui.Event) bool { return event.Type == agui.EventRunError },
 	withMessage: func(event agui.Event, message string) agui.Event {
 		event.Message = message
 		return event

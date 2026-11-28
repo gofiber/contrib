@@ -342,7 +342,7 @@ func withAdapter[Deps, A any](c streamConfig[Deps], adapter A) pydanticai.Stream
 // streamProtocol is the streaming handler of one protocol, and how its stream reads.
 type streamProtocol[Deps any] struct {
 	name, path, body string
-	emptyBody        string // a request that the adapter rejects before the agent runs
+	rejected         map[string]string // requests that the adapter rejects, by what is wrong with them
 	encodeError      string
 	startRecord      string
 	endRecord        string
@@ -362,7 +362,10 @@ func streamProtocols[Deps any]() []streamProtocol[Deps] {
 	return []streamProtocol[Deps]{
 		{
 			name: "AG-UI", path: "/agui", body: aguiBody,
-			emptyBody:   `{"threadId":"thread-1","runId":"run-1","messages":[]}`,
+			rejected: map[string]string{
+				"no user message":       `{"threadId":"thread-1","runId":"run-1","messages":[]}`,
+				"a tool without a name": `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"user-1","role":"user","content":"Hello"}],"tools":[{"name":""}]}`,
+			},
 			encodeError: "encode AG-UI event", startRecord: `"type":"RUN_STARTED"`,
 			endRecord: `"type":"RUN_FINISHED"`, errorRecord: `"type":"RUN_ERROR"`, records: 5,
 			handler: func(agent *ai.Agent[Deps, string], c streamConfig[Deps]) fiber.Handler {
@@ -385,7 +388,12 @@ func streamProtocols[Deps any]() []streamProtocol[Deps] {
 		},
 		{
 			name: "Vercel", path: "/chat", body: vercelBody,
-			emptyBody:   `{"trigger":"submit-message","id":"chat-1","messages":[]}`,
+			rejected: map[string]string{
+				"no user message":      `{"trigger":"submit-message","id":"chat-1","messages":[]}`,
+				"no chat id":           `{"trigger":"submit-message","messages":[{"id":"user-1","role":"user","parts":[{"type":"text","text":"Hello"}]}]}`,
+				"an empty chat id":     `{"trigger":"submit-message","id":"","messages":[{"id":"user-1","role":"user","parts":[{"type":"text","text":"Hello"}]}]}`,
+				"a file without a URL": `{"trigger":"submit-message","id":"chat-1","messages":[{"id":"user-1","role":"user","parts":[{"type":"file","mediaType":"image/png","url":""}]}]}`,
+			},
 			encodeError: "encode Vercel AI chunk", startRecord: `"type":"start"`,
 			endRecord: "[DONE]", errorRecord: `"type":"error"`, records: 8,
 			uiMessageStream: "v1", timeoutReason: "The agent run timed out.",
