@@ -891,13 +891,13 @@ func Test_requestHold_SendStream(t *testing.T) {
 		require.Equal(t, "end "+text(errStreamFailed)+", close "+text(errStreamFailed)+", cancel", run.recorded())
 	})
 
-	t.Run("a middleware gave up before the stream is sent", func(t *testing.T) {
+	t.Run("a middleware gave up on the request", func(t *testing.T) {
 		t.Parallel()
 
 		gaveUp := errors.New("the middleware gave up")
 		c, cancel := newCtx(t)
-		run, conn := newFakeRun(), new(closeRecorder)
-		hold := newRequestHold(c, conn, run, time.Hour, func(err error) { run.record("close " + text(err)) })
+		run := newFakeRun()
+		hold := newRequestHold(c, new(closeRecorder), run, time.Hour, func(err error) { run.record("close " + text(err)) })
 		cancel(gaveUp)
 		stream := &closedRecorder{Reader: strings.NewReader("")}
 
@@ -905,31 +905,12 @@ func Test_requestHold_SendStream(t *testing.T) {
 		require.ErrorIs(t, err, gaveUp)
 		_, ok := errors.AsType[*Error](err)
 		require.True(t, ok, "whoever still answers the request reads its status, as from Run")
-		require.False(t, c.RequestCtx().Response.IsBodyStream(), "nothing is sent")
+		response := &c.RequestCtx().Response
+		require.False(t, response.IsBodyStream(), "nothing is sent")
+		require.Empty(t, response.Body())
 		require.True(t, stream.closed.Load(), "the stream of the middleware is closed")
-		require.Equal(t, "cancel", run.recorded(), "the run lets go of its timers, and no run was reported")
-	})
-
-	t.Run("a middleware gave up while the stream was sent", func(t *testing.T) {
-		t.Parallel()
-
-		c, cancel := newCtx(t)
-		run, conn := newFakeRun(), new(closeRecorder)
-		hold := newRequestHold(c, conn, run, time.Millisecond, func(err error) { run.record("close " + text(err)) })
-		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
-		gaveUp := errors.New("the middleware gave up")
-		cancel(gaveUp)
-
-		// fasthttp does not close the body of a response that it drops: the hold does.
-		err := hold.install(body)
-		require.ErrorIs(t, err, gaveUp)
-		_, ok := errors.AsType[*Error](err)
-		require.True(t, ok, "whoever still answers the request reads its status, as from Run")
-		require.Equal(t, "end "+text(errStreamFailed)+", close "+text(errStreamFailed)+", cancel", run.recorded())
-		hold.stampWrite(time.Hour)
-		hold.expire()
-		time.Sleep(20 * time.Millisecond)
-		require.False(t, conn.closed.Load(), "the connection of the next request is left alone")
+		require.Equal(t, "cancel", run.recorded(), "the run lets go of its timers, and neither a run nor a stream ended")
+		require.True(t, run.stopped.Load(), "the server can end the run, and nothing is left to look for")
 	})
 }
 

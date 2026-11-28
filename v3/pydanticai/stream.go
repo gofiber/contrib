@@ -29,8 +29,9 @@ type StreamConfig[Deps, A any] struct {
 	// Deps resolves the dependencies of the agent for one request, for example from
 	// c.Locals. It runs before the body is read, and an error aborts the request
 	// through the Fiber error handler: return fiber.ErrUnauthorized to turn away a
-	// caller. c is valid until the run ends; do not keep it for longer. The request
-	// can still be rejected after Deps, for its body for example, without OnClose.
+	// caller. c is valid until the run ends; do not keep it for longer. The handler
+	// can still turn the request away after Deps, for its body for example: OnClose
+	// is not called then.
 	//
 	// Optional. Default: the zero value of Deps
 	Deps func(c fiber.Ctx) (Deps, error)
@@ -52,11 +53,14 @@ type StreamConfig[Deps, A any] struct {
 	// OnClose is called once when the stream is over, with the dependencies of the
 	// run. err is nil for a normal end, otherwise the agent error, the context error
 	// of Timeout or the write error of a client that left. The end of the response
-	// waits for it, so keep it short. A panic in it is logged and recovered. A request
-	// that the handler rejects gets neither OnClose nor OnRunEnd, and one that a
-	// middleware gave up on before its stream started may get neither. A response that
-	// is replaced before its stream starts, as by a middleware that runs after the
-	// handler, gets both, with a nil run and an error that matches ai.ErrRunCancelled.
+	// waits for it, so keep it short. A panic in it is logged and recovered.
+	//
+	// A request that the handler turns away, which it answers with an error status
+	// instead of a stream, gets neither OnClose nor OnRunEnd. Every stream that it set
+	// up gets both, also one that is never sent because a middleware or the error
+	// handler replaces the response: the run is nil then, and the error matches
+	// ai.ErrRunCancelled. The exception is a response that is dropped because the
+	// timeout middleware answered just as the stream was set up: it may get neither.
 	//
 	// Optional. Default: nil
 	OnClose func(deps Deps, err error)

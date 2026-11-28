@@ -224,37 +224,21 @@ func (d responseDone) Close() error {
 // Context is the context of the run, which sse derives the stream context from.
 func (h *requestHold) Context() context.Context { return h.run.Context() }
 
-// gaveUp returns why a middleware gave up on the request, if it did, and lets go
-// of the run: nothing reads what the hold would send.
-func (h *requestHold) gaveUp() error {
-	err := context.Cause(h.Ctx.Context())
-	if err != nil {
-		h.finish()
-	}
-	return err
-}
-
 // SendStream is how the sse middleware sends its stream, which starts with the
 // first read of the body: the response is the hold's from here on.
 func (h *requestHold) SendStream(stream io.Reader, size ...int) error {
-	body, ok := stream.(io.ReadCloser)
+	inner, ok := stream.(io.ReadCloser)
 	if !ok {
-		body = io.NopCloser(stream)
+		inner = io.NopCloser(stream)
 	}
-	if err := h.gaveUp(); err != nil {
-		_ = body.Close()
-		return newError(err)
-	}
-	return h.install(&holdingBody{ReadCloser: body, hold: h}, size...)
-}
-
-func (h *requestHold) install(body *holdingBody, size ...int) error {
+	body := &holdingBody{ReadCloser: inner, hold: h}
 	err := h.Ctx.SendStream(body, size...)
-	// A middleware that gave up while the stream was set up never answers the request
-	// either, and fasthttp would not close the body of a response that it drops. Whoever
-	// still answers it reads the status of the context error, not a stream that is over.
+	// The same for a request that a middleware gave up on while the stream was set up:
+	// the stream is taken back, and as it never started, there is no end of it to report.
 	if cause := context.Cause(h.Ctx.Context()); err == nil && cause != nil {
-		_ = body.Close()
+		body.discard()
+		h.Ctx.Response().ResetBody()
+		h.finish()
 		return newError(cause)
 	}
 	return err
@@ -266,6 +250,12 @@ type holdingBody struct {
 
 	closing  sync.Once
 	closeErr error
+}
+
+// discard closes the stream of a response that is not sent after all, without an end
+// of it to report. Whatever closes the body later finds it closed.
+func (b *holdingBody) discard() {
+	b.closing.Do(func() { b.closeErr = b.ReadCloser.Close() })
 }
 
 func (b *holdingBody) Read(p []byte) (int, error) {

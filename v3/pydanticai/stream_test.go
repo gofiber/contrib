@@ -220,6 +220,51 @@ func Test_Stream_ARequestStartsOneRun(t *testing.T) {
 	}
 }
 
+// endsLate is a request whose context ends as its stream is set up, as when the timeout
+// middleware gives up on the request at that moment.
+type endsLate struct {
+	fiber.Ctx
+	end context.CancelCauseFunc
+}
+
+func (c endsLate) SendStream(stream io.Reader, size ...int) error {
+	err := c.Ctx.SendStream(stream, size...)
+	c.end(context.DeadlineExceeded)
+	return err
+}
+
+// The handler answers with an error status, so no stream ended, as for a context that ended before.
+func Test_Stream_ARequestThatIsGivenUpOnWhileItsStreamIsSetUpGetsNeitherCallback(t *testing.T) {
+	t.Parallel()
+
+	for _, protocol := range streamProtocols[struct{}]() {
+		t.Run(protocol.name, func(t *testing.T) {
+			t.Parallel()
+
+			model, called := unreachableModel()
+			var callbacks atomic.Int32
+			handler := protocol.handler(ai.NewAgent[struct{}, string](model), streamConfig[struct{}]{
+				OnRunEnd: func(struct{}, *ai.RunInfo, error) { callbacks.Add(1) },
+				OnClose:  func(struct{}, error) { callbacks.Add(1) },
+			})
+			app := newApp(protocol.path, func(c fiber.Ctx) error {
+				ctx, end := context.WithCancelCause(c.Context())
+				defer end(nil)
+				c.SetContext(ctx)
+				return handler(endsLate{Ctx: c, end: end})
+			})
+
+			resp, body := post(t, app, protocol.path, protocol.body)
+			require.Equal(t, fiber.StatusGatewayTimeout, resp.StatusCode)
+			require.Equal(t, "Gateway Timeout", body, "the kind of failure, and nothing of a stream")
+			require.NotContains(t, resp.Header.Get(fiber.HeaderContentType), "event-stream")
+			require.Empty(t, resp.Header.Get("x-vercel-ai-ui-message-stream"), "no stream was started")
+			require.False(t, called.Load(), "the agent ran for a request that was given up on")
+			require.Zero(t, callbacks.Load(), "no run and no stream, so none ended")
+		})
+	}
+}
+
 func Test_Stream_AReplacedResponseGetsBothCallbacks(t *testing.T) {
 	t.Parallel()
 
