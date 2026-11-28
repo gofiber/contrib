@@ -461,13 +461,6 @@ func Test_OnRunEnd_StreamingHandlers(t *testing.T) {
 				require.NotNil(t, end.run, "a run that failed was still started")
 			})
 
-			t.Run("a request that the agent never saw", func(t *testing.T) {
-				t.Parallel()
-				end := run(t, ai.NewAgent[userDeps, string](fakes.NewTestModel()), protocol.emptyBody)
-				require.Error(t, end.err)
-				require.Nil(t, end.run, "there is no run to report")
-			})
-
 			t.Run("before OnClose", func(t *testing.T) {
 				t.Parallel()
 				order := make(chan string, 2)

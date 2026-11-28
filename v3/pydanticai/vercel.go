@@ -14,8 +14,10 @@ var doneRecord = []byte("[DONE]")
 type VercelConfig[Deps any] = StreamConfig[Deps, vercel.Config]
 
 // Vercel returns a handler that serves agent over the Vercel AI SDK UI message
-// stream protocol, which the useChat hook consumes. The body must carry the chat
-// id. It panics when agent is nil or the adapter config is invalid.
+// stream protocol, which the useChat hook consumes. A request whose messages the
+// adapter rejects, such as one without a chat id, is answered with 400 and the
+// reason of the adapter. Vercel panics when agent is nil or the adapter config is
+// invalid.
 func Vercel[Deps, Output any](agent *ai.Agent[Deps, Output], config ...VercelConfig[Deps]) fiber.Handler {
 	var cfg VercelConfig[Deps]
 	if len(config) > 0 {
@@ -34,12 +36,6 @@ func Vercel[Deps, Output any](agent *ai.Agent[Deps, Output], config ...VercelCon
 		if err != nil {
 			return err
 		}
-		// The adapter takes the id as the conversation ID and panics when it is empty.
-		if request.input.ID == "" {
-			return fiber.NewError(fiber.StatusBadRequest, "invalid Vercel AI request")
-		}
-
-		c.Set("x-vercel-ai-ui-message-stream", "v1")
 		return stream(c, &cfg, request, &vercelProtocol, adapter.RunStream)
 	}
 }
@@ -52,9 +48,12 @@ func encodeChunk(chunk *vercel.Chunk) ([]byte, error) {
 }
 
 var vercelProtocol = protocol[vercel.Chunk]{
-	what:   "Vercel AI chunk",
-	encode: encodeChunk,
-	failed: func(chunk vercel.Chunk) bool { return chunk.Type == vercel.ChunkError },
+	what:        "Vercel AI chunk",
+	invalid:     vercel.ErrInvalidInput,
+	header:      "x-vercel-ai-ui-message-stream",
+	headerValue: "v1",
+	encode:      encodeChunk,
+	failed:      func(chunk vercel.Chunk) bool { return chunk.Type == vercel.ChunkError },
 	withMessage: func(chunk vercel.Chunk, message string) vercel.Chunk {
 		chunk.ErrorText = message
 		return chunk

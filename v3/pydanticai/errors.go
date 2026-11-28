@@ -5,6 +5,8 @@ import (
 	"errors"
 
 	ai "github.com/Kludex/pydantic-ai-go/ai"
+	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
+	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
 )
@@ -51,9 +53,10 @@ func (e *Error) Is(target error) bool {
 }
 
 // StatusCode returns the HTTP status code that describes err best: that of a
-// *fiber.Error in the chain, else 429 for a usage limit, 504 for a deadline, 503
-// for a cancellation, 422 for a content filter, 502 for a failing model and 500;
-// 200 for nil.
+// *fiber.Error in the chain, else 400 for input that the AG-UI or the Vercel AI
+// adapter rejects, 429 for a usage limit, 504 for a deadline, 503 for a
+// cancellation, 422 for a content filter, 502 for a failing model and 500; 200
+// for nil.
 func StatusCode(err error) int {
 	if err == nil {
 		return fiber.StatusOK
@@ -62,6 +65,8 @@ func StatusCode(err error) int {
 		return fiberErr.Code
 	}
 	switch {
+	case errors.Is(err, agui.ErrInvalidInput), errors.Is(err, vercel.ErrInvalidInput):
+		return fiber.StatusBadRequest
 	case errors.Is(err, ai.ErrUsageLimitExceeded):
 		return fiber.StatusTooManyRequests
 	case errors.Is(err, context.DeadlineExceeded):

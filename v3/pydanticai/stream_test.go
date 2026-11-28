@@ -141,27 +141,81 @@ func Test_Stream_DepsError(t *testing.T) {
 	}
 }
 
-func Test_Stream_ARejectedRequestGetsNoCallbacks(t *testing.T) {
+// The handlers answer a request that they or the adapter reject as the net/http handler
+// of pydantic-ai-go does: with 400 and what is wrong. Deps ran for it, and nothing else.
+func Test_Stream_ARejectedRequestStartsNothing(t *testing.T) {
+	t.Parallel()
+
+	for _, protocol := range streamProtocols[struct{}]() {
+		bodies := maps.Clone(protocol.rejected)
+		bodies["a body that does not decode"] = "{"
+		for name, body := range bodies {
+			t.Run(protocol.name+": "+name, func(t *testing.T) {
+				t.Parallel()
+
+				model, called := unreachableModel()
+				var resolved, started, callbacks atomic.Int32
+				agent := ai.NewAgent[struct{}, string](model, ai.WithCapabilities(ai.BeforeRunFunc(
+					func(context.Context, *ai.RunInfo) error {
+						started.Add(1)
+						return nil
+					},
+				)))
+				recorder := httptest.NewRecorder()
+				request := newRequest(fiber.MethodPost, "/", fiber.MIMEApplicationJSON, body)
+				protocol.reference(agent, adapterLimits{}).ServeHTTP(recorder, request)
+				require.Equal(t, fiber.StatusBadRequest, recorder.Code, "the net/http handler of pydantic-ai-go")
+
+				app := newApp(protocol.path, protocol.handler(agent, streamConfig[struct{}]{
+					Deps: func(fiber.Ctx) (struct{}, error) {
+						resolved.Add(1)
+						return struct{}{}, nil
+					},
+					OnRunEnd: func(struct{}, *ai.RunInfo, error) { callbacks.Add(1) },
+					OnClose:  func(struct{}, error) { callbacks.Add(1) },
+				}))
+				resp, reason := post(t, app, protocol.path, body)
+				require.Equal(t, fiber.StatusBadRequest, resp.StatusCode)
+				require.Equal(t, strings.TrimSpace(recorder.Body.String()), reason, "what is wrong with the request")
+				require.NotContains(t, resp.Header.Get(fiber.HeaderContentType), "event-stream")
+				require.Empty(t, resp.Header.Get("x-vercel-ai-ui-message-stream"), "no stream was started")
+				require.EqualValues(t, 1, resolved.Load(), "Deps ran")
+				require.Zero(t, callbacks.Load(), "neither OnRunEnd nor OnClose")
+				require.Zero(t, started.Load(), "no run was started")
+				require.False(t, called.Load(), "the agent must not run for a rejected request")
+			})
+		}
+	}
+}
+
+// Checking a request takes the first item of a stream of the adapter and drops the
+// stream, which must not start a run of its own.
+func Test_Stream_ARequestStartsOneRun(t *testing.T) {
 	t.Parallel()
 
 	for _, protocol := range streamProtocols[struct{}]() {
 		t.Run(protocol.name, func(t *testing.T) {
 			t.Parallel()
 
-			var resolved, callbacks atomic.Int32
-			app := newApp(protocol.path, protocol.handler(ai.NewAgent[struct{}, string](fakes.NewTestModel()), streamConfig[struct{}]{
-				Deps: func(fiber.Ctx) (struct{}, error) {
-					resolved.Add(1)
-					return struct{}{}, nil
+			var started, requests atomic.Int32
+			model := fakes.NewFunctionModel(func(
+				context.Context, []ai.ModelMessage, ai.ModelRequestParams,
+			) (*ai.ModelResponse, error) {
+				requests.Add(1)
+				return textResponse("done"), nil
+			})
+			agent := ai.NewAgent[struct{}, string](model, ai.WithCapabilities(ai.BeforeRunFunc(
+				func(context.Context, *ai.RunInfo) error {
+					started.Add(1)
+					return nil
 				},
-				OnRunEnd: func(struct{}, *ai.RunInfo, error) { callbacks.Add(1) },
-				OnClose:  func(struct{}, error) { callbacks.Add(1) },
-			}))
+			)))
+			app := newApp(protocol.path, protocol.handler(agent, streamConfig[struct{}]{}))
 
-			resp, _ := post(t, app, protocol.path, "{")
-			require.Equal(t, fiber.StatusBadRequest, resp.StatusCode)
-			require.EqualValues(t, 1, resolved.Load(), "Deps ran")
-			require.Zero(t, callbacks.Load(), "neither OnRunEnd nor OnClose")
+			_, body := post(t, app, protocol.path, protocol.body)
+			require.Equal(t, "done", protocol.text(t, body))
+			require.EqualValues(t, 1, started.Load(), "runs")
+			require.EqualValues(t, 1, requests.Load(), "model requests")
 		})
 	}
 }
@@ -402,6 +456,14 @@ func Test_Stream_Panics(t *testing.T) {
 	require.Panics(t, func() {
 		pydanticai.Vercel(agent, pydanticai.VercelConfig[struct{}]{Adapter: vercel.Config{SDKVersion: 4}})
 	})
+	// An invalid sanitization fails here, and no longer every request.
+	sanitization := ai.MessageSanitizationOptions{AllowedFileURLSchemes: []string{"not a scheme"}}
+	require.Panics(t, func() {
+		pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{Adapter: agui.Config{Sanitization: sanitization}})
+	})
+	require.Panics(t, func() {
+		pydanticai.Vercel(agent, pydanticai.VercelConfig[struct{}]{Adapter: vercel.Config{Sanitization: sanitization}})
+	})
 }
 
 func Test_AGUI_ToolsSeeTheRequestContextAndItsCancellation(t *testing.T) {
@@ -436,6 +498,100 @@ func Test_AGUI_ToolsSeeTheRequestContextAndItsCancellation(t *testing.T) {
 
 	require.Equal(t, "trace-1", agenttest.Receive(t, seen, "the context value in the tool"))
 	require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the tool call"), context.Canceled)
+}
+
+// receiverDeps are given the state of an AG-UI request, as agui.RunInputReceiver has it.
+type receiverDeps struct {
+	inputs *[]agui.ForwardedInput
+	err    error
+}
+
+func (d receiverDeps) SetAGUIRunInput(input agui.ForwardedInput) error {
+	*d.inputs = append(*d.inputs, input)
+	return d.err
+}
+
+func Test_AGUI_DepsThatReceiveTheInput(t *testing.T) {
+	t.Parallel()
+
+	const body = `{"threadId":"thread-1","runId":"run-1","state":{"count":1},"messages":[{"id":"user-1","role":"user","content":"Hello"}]}`
+
+	t.Run("receive it when the request is checked, and again for the run", func(t *testing.T) {
+		t.Parallel()
+
+		var inputs []agui.ForwardedInput
+		agent := ai.NewAgent[receiverDeps, string](agenttest.ToolCalls("report"))
+		ai.AddTool(agent, "report", func(_ context.Context, rc *ai.RunContext[receiverDeps], _ struct{}) (string, error) {
+			last := (*rc.Deps.inputs)[len(*rc.Deps.inputs)-1]
+			return "ok", last.Events.EmitCustom("state", last.State)
+		})
+		app := newApp("/agui", pydanticai.AGUI(agent, pydanticai.AGUIConfig[receiverDeps]{
+			Deps: func(fiber.Ctx) (receiverDeps, error) { return receiverDeps{inputs: &inputs}, nil },
+		}))
+
+		_, stream := post(t, app, "/agui", body)
+		require.Len(t, inputs, 2)
+		// The run sends the events of the input that it was given last.
+		var state any
+		for _, event := range aguiEvents(t, stream) {
+			if event.Type == agui.EventCustom && event.Name == "state" {
+				state = event.Value
+			}
+		}
+		require.Equal(t, map[string]any{"count": float64(1)}, state, stream)
+	})
+
+	t.Run("fail the run with their error, not the request", func(t *testing.T) {
+		t.Parallel()
+
+		var inputs []agui.ForwardedInput
+		refused := errors.New("no state for this user")
+		model, called := unreachableModel()
+		ends := make(chan runEnd, 1)
+		app := newApp("/agui", pydanticai.AGUI(ai.NewAgent[receiverDeps, string](model), pydanticai.AGUIConfig[receiverDeps]{
+			Deps:     func(fiber.Ctx) (receiverDeps, error) { return receiverDeps{inputs: &inputs, err: refused}, nil },
+			OnRunEnd: func(_ receiverDeps, run *ai.RunInfo, err error) { ends <- runEnd{run: run, err: err} },
+		}))
+
+		resp, stream := post(t, app, "/agui", body)
+		require.Equal(t, fiber.StatusOK, resp.StatusCode)
+		require.Equal(t, "Internal Server Error", aguiFailure(t, stream))
+		end := agenttest.Receive(t, ends, "OnRunEnd")
+		require.ErrorIs(t, end.err, refused)
+		require.Nil(t, end.run, "the agent did not start the run")
+		require.False(t, called.Load())
+	})
+}
+
+func Test_AGUI_APanicWhileTheRequestIsCheckedEndsTheStreamWithAnError(t *testing.T) {
+	// Not parallel: CaptureLog replaces the global log.
+	logs := agenttest.CaptureLog(t)
+
+	var calls atomic.Int32
+	model, called := unreachableModel()
+	closed := make(chan error, 1)
+	app := newApp("/agui", pydanticai.AGUI(ai.NewAgent[panickingReceiver, string](model), pydanticai.AGUIConfig[panickingReceiver]{
+		Deps:    func(fiber.Ctx) (panickingReceiver, error) { return panickingReceiver{calls: &calls}, nil },
+		OnClose: func(_ panickingReceiver, err error) { closed <- err },
+	}))
+
+	// The request is checked on the goroutine of the handler, where the panic would go on
+	// to the app, and end the process of one without the recover middleware.
+	resp, body := post(t, app, "/agui", aguiBody)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "Internal Server Error", aguiFailure(t, body))
+	require.ErrorContains(t, agenttest.Receive(t, closed, "OnClose"), "panic in the run: bug in SetAGUIRunInput")
+	require.EqualValues(t, 2, calls.Load(), "the check and the run")
+	require.Equal(t, 1, strings.Count(logs.String(), "panic in the run: bug in SetAGUIRunInput"), "logged once")
+	require.False(t, called.Load())
+}
+
+// panickingReceiver panics when it is given the input of an AG-UI request.
+type panickingReceiver struct{ calls *atomic.Int32 }
+
+func (d panickingReceiver) SetAGUIRunInput(agui.ForwardedInput) error {
+	d.calls.Add(1)
+	panic("bug in SetAGUIRunInput")
 }
 
 func Test_AGUI_UsesTheAppErrorHandler(t *testing.T) {
@@ -510,30 +666,6 @@ func Test_Vercel_MatchesNetHTTPHandler(t *testing.T) {
 	require.True(t, gotDone)
 	require.Equal(t, want, got)
 	require.Contains(t, chunkTypes(got), vercel.ChunkToolOutputAvailable, "the tool call should have run")
-}
-
-func Test_Vercel_RequiresAChatID(t *testing.T) {
-	t.Parallel()
-
-	// The adapter takes the id as the conversation ID, which panics when it is empty.
-	model, called := unreachableModel()
-	app := newApp("/chat", pydanticai.Vercel(ai.NewAgent[struct{}, string](model)))
-	// A cleanup runs once the parallel subtests are done, unlike the rest of this function.
-	t.Cleanup(func() { require.False(t, called.Load(), "the agent must not run for a rejected request") })
-
-	const message = `[{"id":"user-1","role":"user","parts":[{"type":"text","text":"Hello"}]}]`
-	for name, body := range map[string]string{
-		"missing":  `{"trigger":"submit-message","messages":` + message + `}`,
-		"empty":    `{"trigger":"submit-message","id":"","messages":` + message + `}`,
-		"not text": `{"trigger":"submit-message","id":7,"messages":` + message + `}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			resp, _ := post(t, app, "/chat", body)
-			require.Equal(t, fiber.StatusBadRequest, resp.StatusCode)
-			require.Empty(t, resp.Header.Get("x-vercel-ai-ui-message-stream"), "no stream was started")
-		})
-	}
 }
 
 // requestCase is a request, and the status that both the net/http and the Fiber handlers answer.
