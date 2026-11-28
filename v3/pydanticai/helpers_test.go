@@ -389,10 +389,11 @@ func streamProtocols[Deps any]() []streamProtocol[Deps] {
 		{
 			name: "Vercel", path: "/chat", body: vercelBody,
 			rejected: map[string]string{
-				"no user message":      `{"trigger":"submit-message","id":"chat-1","messages":[]}`,
-				"no chat id":           `{"trigger":"submit-message","messages":[{"id":"user-1","role":"user","parts":[{"type":"text","text":"Hello"}]}]}`,
-				"an empty chat id":     `{"trigger":"submit-message","id":"","messages":[{"id":"user-1","role":"user","parts":[{"type":"text","text":"Hello"}]}]}`,
-				"a file without a URL": `{"trigger":"submit-message","id":"chat-1","messages":[{"id":"user-1","role":"user","parts":[{"type":"file","mediaType":"image/png","url":""}]}]}`,
+				"no user message":       `{"trigger":"submit-message","id":"chat-1","messages":[]}`,
+				"no chat id":            `{"trigger":"submit-message","messages":[{"id":"user-1","role":"user","parts":[{"type":"text","text":"Hello"}]}]}`,
+				"an empty chat id":      `{"trigger":"submit-message","id":"","messages":[{"id":"user-1","role":"user","parts":[{"type":"text","text":"Hello"}]}]}`,
+				"a chat id of a number": `{"trigger":"submit-message","id":7,"messages":[{"id":"user-1","role":"user","parts":[{"type":"text","text":"Hello"}]}]}`,
+				"a file without a URL":  `{"trigger":"submit-message","id":"chat-1","messages":[{"id":"user-1","role":"user","parts":[{"type":"file","mediaType":"image/png","url":""}]}]}`,
 			},
 			encodeError: "encode Vercel AI chunk", startRecord: `"type":"start"`,
 			endRecord: "[DONE]", errorRecord: `"type":"error"`, records: 8,
