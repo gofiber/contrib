@@ -363,13 +363,27 @@ func Test_ARequestWhoseContextEndedIsAnsweredWithItsStatus(t *testing.T) {
 			status: fiber.StatusGatewayTimeout, reason: "Gateway Timeout",
 		},
 	}
+	type onRunEnd = func(struct{}, *ai.RunInfo, error)
 	handlers := map[string]struct {
 		body   string
-		handle func(agent *ai.Agent[struct{}, string]) fiber.Handler
+		handle func(agent *ai.Agent[struct{}, string], end onRunEnd) fiber.Handler
 	}{
-		"AG-UI":  {aguiBody, func(agent *ai.Agent[struct{}, string]) fiber.Handler { return pydanticai.AGUI(agent) }},
-		"Vercel": {vercelBody, func(agent *ai.Agent[struct{}, string]) fiber.Handler { return pydanticai.Vercel(agent) }},
-		"MCP":    {callMessage, func(agent *ai.Agent[struct{}, string]) fiber.Handler { return pydanticai.MCP(agent) }},
+		"AG-UI": {aguiBody, func(agent *ai.Agent[struct{}, string], end onRunEnd) fiber.Handler {
+			return pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{
+				OnRunEnd: end, OnClose: func(struct{}, error) { end(struct{}{}, nil, nil) },
+			})
+		}},
+		"Vercel": {vercelBody, func(agent *ai.Agent[struct{}, string], end onRunEnd) fiber.Handler {
+			return pydanticai.Vercel(agent, pydanticai.VercelConfig[struct{}]{
+				OnRunEnd: end, OnClose: func(struct{}, error) { end(struct{}{}, nil, nil) },
+			})
+		}},
+		"Run": {runBody, func(agent *ai.Agent[struct{}, string], end onRunEnd) fiber.Handler {
+			return pydanticai.Run(agent, pydanticai.RunConfig[struct{}, string]{OnRunEnd: end})
+		}},
+		"MCP": {callMessage, func(agent *ai.Agent[struct{}, string], end onRunEnd) fiber.Handler {
+			return pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{OnRunEnd: end})
+		}},
 	}
 	for name, handler := range handlers {
 		for how, test := range ended {
@@ -377,6 +391,7 @@ func Test_ARequestWhoseContextEndedIsAnsweredWithItsStatus(t *testing.T) {
 				t.Parallel()
 
 				model, called := unreachableModel()
+				var callbacks atomic.Int32
 				app := fiber.New()
 				app.Use(func(c fiber.Ctx) error {
 					ctx, cancel := test.end(c.Context())
@@ -384,7 +399,9 @@ func Test_ARequestWhoseContextEndedIsAnsweredWithItsStatus(t *testing.T) {
 					c.SetContext(ctx)
 					return c.Next()
 				})
-				app.Post("/", handler.handle(ai.NewAgent[struct{}, string](model)))
+				app.Post("/", handler.handle(ai.NewAgent[struct{}, string](model), func(struct{}, *ai.RunInfo, error) {
+					callbacks.Add(1)
+				}))
 
 				resp, body := post(t, app, "/", handler.body)
 				require.Equal(t, test.status, resp.StatusCode)
@@ -392,6 +409,7 @@ func Test_ARequestWhoseContextEndedIsAnsweredWithItsStatus(t *testing.T) {
 				require.NotContains(t, resp.Header.Get(fiber.HeaderContentType), "event-stream")
 				require.Empty(t, resp.Header.Get("x-vercel-ai-ui-message-stream"), "no stream was started")
 				require.False(t, called.Load(), "the agent ran for a request whose context had ended")
+				require.Zero(t, callbacks.Load(), "no run and no stream, so none ended")
 			})
 		}
 	}

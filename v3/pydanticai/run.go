@@ -66,6 +66,12 @@ type RunConfig[Deps, Output any] struct {
 	//
 	// Optional. Default: 5 * time.Minute
 	Timeout time.Duration
+
+	// CancelOnShutdown cancels the run when the server starts shutting down, which
+	// fails with 503 Service Unavailable. Without it the shutdown waits for the run.
+	//
+	// Optional. Default: false
+	CancelOnShutdown bool
 }
 
 type runRequest struct {
@@ -147,6 +153,7 @@ func Run[Deps, Output any](agent *ai.Agent[Deps, Output], config ...RunConfig[De
 			Deps:     deps,
 			OnRunEnd: cfg.OnRunEnd,
 			Timeout:  agentrun.OneShotTimeout(cfg.Timeout),
+			Shutdown: shutdownSignal(c, cfg.CancelOnShutdown),
 			Deferred: deferred,
 		})
 		if err != nil {

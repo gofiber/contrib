@@ -392,16 +392,17 @@ Both are forms of one type, `StreamConfig`, whose `Adapter` is an `agui.Config` 
 
 ### RunConfig
 
-| Property        | Type                                           | Description                                                                              | Default                                        |
-|:----------------|:-----------------------------------------------|:-----------------------------------------------------------------------------------------|:-----------------------------------------------|
-| Next            | `func(fiber.Ctx) bool`                         | Skips the handler when it returns `true`.                                                | `nil`                                          |
-| Deps            | `func(fiber.Ctx) (Deps, error)`                | Returns the dependencies of the agent for one request. An error is returned as it is.    | zero value of `Deps`                           |
-| RunOptions      | `func(fiber.Ctx) ([]ai.RunOption, error)`      | Returns extra run options for one request.                                               | `nil`                                          |
-| Prompt          | `func(fiber.Ctx) (string, error)`              | Reads the prompt from the request. None of the request checks applies with it.           | the `prompt` field of the JSON body            |
-| Respond         | `func(fiber.Ctx, *ai.RunResult[Output]) error` | Writes the response for a completed run.                                                 | JSON `{"output", "run_id", "conversation_id"}` |
-| OnRunEnd        | `func(Deps, *ai.RunInfo, error)`               | Called once the agent has run, with what the run consumed and the error that ended it.   | `nil`                                          |
-| MaxRequestBytes | `int64`                                        | Limits the body that the default `Prompt` reads.                                         | 10 MiB                                         |
-| Timeout         | `time.Duration`                                | Ends a run that takes longer, with `504`. A negative value turns it off.                 | `5 * time.Minute`                              |
+| Property         | Type                                           | Description                                                                                  | Default                                        |
+|:-----------------|:-----------------------------------------------|:---------------------------------------------------------------------------------------------|:-----------------------------------------------|
+| Next             | `func(fiber.Ctx) bool`                         | Skips the handler when it returns `true`.                                                    | `nil`                                          |
+| Deps             | `func(fiber.Ctx) (Deps, error)`                | Returns the dependencies of the agent for one request. An error is returned as it is.        | zero value of `Deps`                           |
+| RunOptions       | `func(fiber.Ctx) ([]ai.RunOption, error)`      | Returns extra run options for one request.                                                   | `nil`                                          |
+| Prompt           | `func(fiber.Ctx) (string, error)`              | Reads the prompt from the request. None of the request checks applies with it.               | the `prompt` field of the JSON body            |
+| Respond          | `func(fiber.Ctx, *ai.RunResult[Output]) error` | Writes the response for a completed run.                                                     | JSON `{"output", "run_id", "conversation_id"}` |
+| OnRunEnd         | `func(Deps, *ai.RunInfo, error)`               | Called once the agent has run, with what the run consumed and the error that ended it.       | `nil`                                          |
+| MaxRequestBytes  | `int64`                                        | Limits the body that the default `Prompt` reads.                                             | 10 MiB                                         |
+| Timeout          | `time.Duration`                                | Ends a run that takes longer, with `504`. A negative value turns it off.                     | `5 * time.Minute`                              |
+| CancelOnShutdown | `bool`                                         | Cancels the run when the server starts shutting down, with `503`, instead of waiting for it. | `false`                                        |
 
 ### MCPConfig
 
@@ -422,7 +423,7 @@ Both are forms of one type, `StreamConfig`, whose `Adapter` is an `agui.Config` 
 
 - **Disconnects.** While a stream is open, `AGUI` and `Vercel` write a comment line every `HeartbeatInterval`. A write that fails cancels the run, so a client that closed its connection is noticed within a few heartbeats.
 - **Timeout.** `Timeout` ends a run that takes longer. `AGUI` and `Vercel` have none by default: set one to bound a run whose client keeps its connection open without reading, which nothing else notices. `Run` and `MCP` cannot notice a client that left at all, so their default is 5 minutes.
-- **Shutdown.** A shutdown waits for the runs in flight. With `CancelOnShutdown`, `AGUI`, `Vercel` and `MCP` cancel them when the server starts shutting down, and `OnRunEnd` and `OnClose` receive an error that wraps `ai.ErrRunCancelled`.
+- **Shutdown.** A shutdown waits for the runs in flight. With `CancelOnShutdown`, the handlers cancel them when the server starts shutting down, and `OnRunEnd` and `OnClose` receive an error that wraps `ai.ErrRunCancelled`.
 - **`WriteTimeout`.** `fiber.Config.WriteTimeout` applies to a whole response and cuts every stream that takes longer. Leave it at zero, or set it above the longest run that you accept.
 
 How a stream ends:
