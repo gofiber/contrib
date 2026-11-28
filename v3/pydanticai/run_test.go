@@ -148,6 +148,7 @@ func Test_Run_RejectsInvalidRequests(t *testing.T) {
 		{"missing prompt", fiber.MethodPost, fiber.MIMEApplicationJSON, `{}`, fiber.StatusBadRequest},
 		{"empty prompt", fiber.MethodPost, fiber.MIMEApplicationJSON, `{"prompt":""}`, fiber.StatusBadRequest},
 		{"blank prompt", fiber.MethodPost, fiber.MIMEApplicationJSON, `{"prompt":" \n\t"}`, fiber.StatusBadRequest},
+		{"blank conversation id", fiber.MethodPost, fiber.MIMEApplicationJSON, `{"prompt":"Hello","conversation_id":" \t"}`, fiber.StatusBadRequest},
 		{"invalid json", fiber.MethodPost, fiber.MIMEApplicationJSON, `{`, fiber.StatusBadRequest},
 		{"wrong content type", fiber.MethodPost, fiber.MIMETextPlain, runBody, fiber.StatusUnsupportedMediaType},
 		{"missing content type", fiber.MethodPost, "", runBody, fiber.StatusUnsupportedMediaType},

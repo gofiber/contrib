@@ -467,7 +467,7 @@ app.Post("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[Deps]{Deps: d
 | `405`  | The method is not `POST`.                                                                                                                                 |
 | `415`  | The content type is not `application/json`, or the body has a `Content-Encoding` other than `identity`: bodies are not decompressed.                      |
 | `413`  | The body is larger than `MaxRequestBytes`, 10 MiB by default.                                                                                             |
-| `400`  | The body does not decode into the request of the protocol, or the `prompt` of a `Run` request is missing or blank.                                        |
+| `400`  | The body does not decode into the request of the protocol, or a `Run` request has no `prompt`, or a blank `prompt` or `conversation_id`.                  |
 | `400`  | The adapter rejects the messages or tools of the request, such as a tool without a name or a Vercel AI request without a chat `id`. The message says why. |
 
 - **Body limit.** Fiber's `BodyLimit`, 4 MiB by default, applies as well: raise it to accept larger bodies, such as inline images. `AGUI` and `Vercel` release a body of more than 64 KiB once it is decoded, so a middleware that runs after them sees an empty body.
