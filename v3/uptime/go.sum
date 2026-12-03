@@ -50,8 +50,8 @@ github.com/gofiber/fiber/v3 v3.7.0 h1:aF+GfB7nP9Dd0wVsv6wmr8675v66OGfjSyoDhPmvKE
 github.com/gofiber/fiber/v3 v3.7.0/go.mod h1:7dlbpUZ789TJg4q/VfdS1UWDtB6Fl/Smk6ZYZusMpAQ=
 github.com/gofiber/schema v1.11.1 h1:yVcBkGBbOkbDEgBBRQNEWop0uIldWM9hkfwxqHju9sA=
 github.com/gofiber/schema v1.11.1/go.mod h1:I/XJCYksHGxe1zGTGH+v7EKyljGdahwQPlf1Cj0/Fqk=
-github.com/gofiber/storage/redis/v3 v3.6.4 h1:CiT3aRO8q+7NA3RDZyHqX7jXKqme4/9gWej0CePMA28=
-github.com/gofiber/storage/redis/v3 v3.6.4/go.mod h1:sIifs6f2ED+A5HJTnF3BY11gTbdE+XyC7y+BJ5D5DpI=
+github.com/gofiber/storage/redis/v3 v3.6.5 h1:c6lm6hgkUl9nyHYG8VCUegcjMGb8TBLnB+U9TDBgv4I=
+github.com/gofiber/storage/redis/v3 v3.6.5/go.mod h1:mX/j9/5n0tCfg9WlCAboMeEmg2TurkPUxr6LsjDYA/M=
 github.com/gofiber/storage/testhelpers/redis v0.1.0 h1:lDUwtanDf3f5YwlDwhbqnqCtj9Y/xc8ctxRE6HpQcws=
 github.com/gofiber/storage/testhelpers/redis v0.1.0/go.mod h1:Y1UccxbGVL04+TF5RuyCsksX+76hu6nJIWjPukBBgJ4=
 github.com/gofiber/utils/v2 v2.6.6 h1:sQh7xRZSzcq6WG/l311J4GTbeJy0AcSf+9MEo8t6350=
