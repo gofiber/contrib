@@ -654,3 +654,13 @@ func Test_RunOptions_ChooseTheModelPerRequest(t *testing.T) {
 		require.Contains(t, body("/ask", runBody), plan.answer, "Run")
 	}
 }
+
+func Benchmark_Run(b *testing.B) {
+	app := fiber.New()
+	app.Post("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](streamingModel{1}), pydanticai.RunConfig[struct{}, string]{}))
+	handler := app.Handler()
+	b.ReportAllocs()
+	for b.Loop() {
+		serve(b, handler, "/ask", runBody)
+	}
+}

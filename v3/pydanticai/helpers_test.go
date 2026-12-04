@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"github.com/gofiber/contrib/v3/pydanticai/pydanticaitest"
 	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 const (
@@ -439,4 +441,41 @@ func vercelEnd(t *testing.T, body string) vercel.Chunk {
 	require.True(t, done, "the stream ends with [DONE]")
 	require.NotEmpty(t, chunks)
 	return chunks[len(chunks)-1]
+}
+
+// streamingModel streams a text of deltas chunks, one event each, as a provider does.
+type streamingModel struct{ deltas int }
+
+func (streamingModel) Name() string { return "streaming-benchmark" }
+
+func (m streamingModel) Request(context.Context, []ai.ModelMessage, ai.ModelRequestParams) (*ai.ModelResponse, error) {
+	return textResponse(strings.Repeat("token ", m.deltas)), nil
+}
+
+func (m streamingModel) StreamRequest(
+	context.Context, []ai.ModelMessage, ai.ModelRequestParams,
+) (iter.Seq2[ai.ModelStreamEvent, error], error) {
+	return func(yield func(ai.ModelStreamEvent, error) bool) {
+		for range m.deltas {
+			if !yield(ai.TextDeltaEvent{Delta: "token "}, nil) {
+				return
+			}
+		}
+		yield(ai.FinishEvent{Usage: ai.Usage{Requests: 1}}, nil)
+	}, nil
+}
+
+// serve runs one request through handler without a server, and reads the response.
+func serve(b *testing.B, handler fasthttp.RequestHandler, path, body string) {
+	b.Helper()
+
+	ctx := new(fasthttp.RequestCtx)
+	ctx.Request.Header.SetMethod(fiber.MethodPost)
+	ctx.Request.SetRequestURI(path)
+	ctx.Request.Header.SetContentType(fiber.MIMEApplicationJSON)
+	ctx.Request.SetBodyString(body)
+	handler(ctx)
+	if len(ctx.Response.Body()) == 0 { // reads the stream
+		b.Fatal("empty response")
+	}
 }
