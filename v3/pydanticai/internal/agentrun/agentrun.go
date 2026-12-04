@@ -19,13 +19,13 @@ import (
 	"github.com/gofiber/fiber/v3/log"
 )
 
-// errPanicked stands for the panic of a run wherever a client could read it: a
+// ErrPanicked stands for the panic of a run wherever a client could read it: a
 // plain 500, which says nothing about the panic.
-var errPanicked = fiber.NewError(fiber.StatusInternalServerError)
+var ErrPanicked = fiber.NewError(fiber.StatusInternalServerError)
 
-// errShutdown is why a run was canceled on shutdown. It wraps ai.ErrRunCancelled,
+// ErrShutdown is why a run was canceled on shutdown. It wraps ai.ErrRunCancelled,
 // which stops the agent.
-var errShutdown = fmt.Errorf("pydanticai: the server is shutting down: %w", ai.ErrRunCancelled)
+var ErrShutdown = fmt.Errorf("pydanticai: the server is shutting down: %w", ai.ErrRunCancelled)
 
 const oneShotTimeout = 5 * time.Minute
 
@@ -102,7 +102,7 @@ func New[Deps any](parent context.Context, cfg Config[Deps], options []ai.RunOpt
 func cancelOnShutdown(ctx context.Context, cancel context.CancelCauseFunc, shutdown <-chan struct{}) {
 	select {
 	case <-shutdown:
-		cancel(errShutdown)
+		cancel(ErrShutdown)
 	case <-ctx.Done():
 	}
 }
@@ -119,7 +119,7 @@ func (r *Run[Deps]) AfterExpiry(fn func()) (stop func() bool) {
 	}
 	return context.AfterFunc(r.ctx, func() {
 		cause := context.Cause(r.ctx)
-		if errors.Is(cause, errShutdown) || errors.Is(cause, context.DeadlineExceeded) {
+		if errors.Is(cause, ErrShutdown) || errors.Is(cause, context.DeadlineExceeded) {
 			fn()
 		}
 	})
@@ -184,9 +184,9 @@ func Execute[Deps, Output any](
 	if err == nil && cfg.Deferred != nil && result.Deferred() != nil {
 		err = cfg.Deferred
 	}
-	if err != nil && errors.Is(context.Cause(run.Context()), errShutdown) &&
+	if err != nil && errors.Is(context.Cause(run.Context()), ErrShutdown) &&
 		(errors.Is(err, ai.ErrRunCancelled) || errors.Is(err, context.Canceled)) {
-		err = errShutdown
+		err = ErrShutdown
 	}
 	run.End(err)
 	return result, err
@@ -283,9 +283,9 @@ func Safely(name string, fn func()) {
 // as one.
 func Text(message func(error) string, err error) string {
 	if _, panicked := errors.AsType[*panicError](err); panicked {
-		err = errPanicked
+		err = ErrPanicked
 	}
-	text := errPanicked.Error()
+	text := ErrPanicked.Error()
 	Safely("ErrorMessage", func() { text = message(err) })
 	return text
 }
