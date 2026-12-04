@@ -18,7 +18,6 @@ import (
 	"unicode"
 
 	ai "github.com/Kludex/pydantic-ai-go/ai"
-	"github.com/gofiber/contrib/v3/pydanticai/internal/agentrun"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/utils/v2"
@@ -116,7 +115,7 @@ type MCPConfig[Deps any] struct {
 }
 
 func (cfg *MCPConfig[Deps]) failure(err error) error {
-	return errors.New(agentrun.Text(messageFor(cfg.ErrorMessage), err))
+	return errors.New(clientText(messageFor(cfg.ErrorMessage), err))
 }
 
 type mcpAskInput struct {
@@ -271,17 +270,17 @@ func mcpTool[Deps, Output any](
 	agent *ai.Agent[Deps, Output], cfg MCPConfig[Deps], deps Deps, options []ai.RunOption, shutdown <-chan struct{},
 ) mcpsdk.ToolHandlerFor[mcpAskInput, any] {
 	return func(ctx context.Context, _ *mcpsdk.CallToolRequest, in mcpAskInput) (result *mcpsdk.CallToolResult, out any, err error) {
-		defer agentrun.Recover(func(panicErr error) {
+		defer recoverPanic(func(panicErr error) {
 			result, out, err = nil, nil, cfg.failure(panicErr)
 		})
 
 		if utils.TrimSpace(in.Question) == "" {
 			return nil, nil, errors.New("the question must not be empty")
 		}
-		run, runErr := agentrun.Execute(ctx, agent, in.Question, options, agentrun.Config[Deps]{
+		run, runErr := runSupervised(ctx, agent, in.Question, options, supervision[Deps]{
 			Deps:     deps,
 			OnRunEnd: cfg.OnRunEnd,
-			Timeout:  agentrun.OneShotTimeout(cfg.Timeout),
+			Timeout:  oneShotTimeout(cfg.Timeout),
 			Shutdown: shutdown,
 			Deferred: errMCPDeferred,
 		})

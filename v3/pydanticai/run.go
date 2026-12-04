@@ -5,7 +5,6 @@ import (
 	"time"
 
 	ai "github.com/Kludex/pydantic-ai-go/ai"
-	"github.com/gofiber/contrib/v3/pydanticai/internal/agentrun"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
 )
@@ -149,10 +148,10 @@ func Run[Deps, Output any](agent *ai.Agent[Deps, Output], config ...RunConfig[De
 			// The default response fails a deferred run: OnRunEnd is told so too.
 			deferred = errDeferred
 		}
-		result, err := agentrun.Execute(c.Context(), agent, prompt, options, agentrun.Config[Deps]{
+		result, err := runSupervised(c.Context(), agent, prompt, options, supervision[Deps]{
 			Deps:     deps,
 			OnRunEnd: cfg.OnRunEnd,
-			Timeout:  agentrun.OneShotTimeout(cfg.Timeout),
+			Timeout:  oneShotTimeout(cfg.Timeout),
 			Shutdown: shutdownSignal(c, cfg.CancelOnShutdown),
 			Deferred: deferred,
 		})
