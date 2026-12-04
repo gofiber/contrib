@@ -2,6 +2,7 @@ package pydanticai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	ai "github.com/Kludex/pydantic-ai-go/ai"
+	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
+	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
 	"github.com/gofiber/contrib/v3/pydanticai/internal/agentrun"
 	"github.com/gofiber/fiber/v3"
 )
@@ -107,6 +110,68 @@ type StreamConfig[Deps, A any] struct {
 	grace time.Duration
 }
 
+// AGUIConfig is the StreamConfig of AGUI, with an agui.Config as Adapter.
+type AGUIConfig[Deps any] = StreamConfig[Deps, agui.Config]
+
+// AGUI returns a handler that serves agent over the AG-UI protocol: a POST with a
+// RunAgentInput body is answered with the events of the run as server-sent
+// events. A request whose messages or tools the adapter rejects, such as a tool
+// without a name, is answered with 400 and the reason of the adapter. Checking that
+// gives deps that implement agui.RunInputReceiver the input a first time, before
+// the run gives it to them. AGUI panics when agent is nil or the adapter config is
+// invalid.
+func AGUI[Deps, Output any](agent *ai.Agent[Deps, Output], config ...AGUIConfig[Deps]) fiber.Handler {
+	var cfg AGUIConfig[Deps]
+	if len(config) > 0 {
+		cfg = config[0]
+	}
+	adapter := agui.NewAdapter(agent, cfg.Adapter)
+	limits := newRequestLimits(cfg.Adapter.AllowedContentTypes, cfg.Adapter.MaxRequestBytes, cfg.Adapter.DisableContentTypeCheck)
+	limits.releaseBody = true
+
+	return func(c fiber.Ctx) error {
+		if cfg.Next != nil && cfg.Next(c) {
+			return c.Next()
+		}
+
+		request, err := admit[Deps, agui.RunAgentInput](c, limits, "AG-UI", cfg.Deps, cfg.RunOptions)
+		if err != nil {
+			return err
+		}
+		return stream(c, &cfg, request, &aguiProtocol, adapter.RunStream)
+	}
+}
+
+// VercelConfig is the StreamConfig of Vercel, with a vercel.Config as Adapter.
+type VercelConfig[Deps any] = StreamConfig[Deps, vercel.Config]
+
+// Vercel returns a handler that serves agent over the Vercel AI SDK UI message
+// stream protocol, which the useChat hook consumes. A request whose messages the
+// adapter rejects, such as one without a chat id, is answered with 400 and the
+// reason of the adapter. Vercel panics when agent is nil or the adapter config is
+// invalid.
+func Vercel[Deps, Output any](agent *ai.Agent[Deps, Output], config ...VercelConfig[Deps]) fiber.Handler {
+	var cfg VercelConfig[Deps]
+	if len(config) > 0 {
+		cfg = config[0]
+	}
+	adapter := vercel.NewAdapter(agent, cfg.Adapter)
+	limits := newRequestLimits(cfg.Adapter.AllowedContentTypes, cfg.Adapter.MaxRequestBytes, cfg.Adapter.DisableContentTypeCheck)
+	limits.releaseBody = true
+
+	return func(c fiber.Ctx) error {
+		if cfg.Next != nil && cfg.Next(c) {
+			return c.Next()
+		}
+
+		request, err := admit[Deps, vercel.RequestData](c, limits, "Vercel AI", cfg.Deps, cfg.RunOptions)
+		if err != nil {
+			return err
+		}
+		return stream(c, &cfg, request, &vercelProtocol, adapter.RunStream)
+	}
+}
+
 func heartbeatInterval(interval time.Duration) time.Duration {
 	if interval <= 0 {
 		return defaultHeartbeatInterval
@@ -191,6 +256,49 @@ func (p *protocol[E]) fail(send func(data []byte) error, errorMessage func(error
 	event := p.withMessage(p.failure, agentrun.Text(errorMessage, err))
 	p.emit(send, &event)
 	p.closeStream(send)
+}
+
+var aguiProtocol = protocol[agui.Event]{
+	what:    "AG-UI event",
+	invalid: agui.ErrInvalidInput,
+	encode:  func(event *agui.Event) ([]byte, error) { return json.Marshal(event) },
+	failed:  func(event agui.Event) bool { return event.Type == agui.EventRunError },
+	withMessage: func(event agui.Event, message string) agui.Event {
+		event.Message = message
+		return event
+	},
+	// A canceled run ends with RUN_FINISHED as well, but without an outcome.
+	completed: func(event agui.Event) bool { return event.Type == agui.EventRunFinished && event.Outcome != nil },
+	// The RUN_ERROR event closes the stream, so nothing follows it.
+	failure: agui.Event{Type: agui.EventRunError},
+}
+
+var doneRecord = []byte("[DONE]")
+
+func encodeChunk(chunk *vercel.Chunk) ([]byte, error) {
+	if chunk.Type == vercel.ChunkDone {
+		return doneRecord, nil
+	}
+	return json.Marshal(chunk)
+}
+
+var vercelProtocol = protocol[vercel.Chunk]{
+	what:        "Vercel AI chunk",
+	invalid:     vercel.ErrInvalidInput,
+	header:      "x-vercel-ai-ui-message-stream",
+	headerValue: "v1",
+	encode:      encodeChunk,
+	failed:      func(chunk vercel.Chunk) bool { return chunk.Type == vercel.ChunkError },
+	withMessage: func(chunk vercel.Chunk, message string) vercel.Chunk {
+		chunk.ErrorText = message
+		return chunk
+	},
+	// A canceled run ends with an abort chunk instead. Both are followed by [DONE].
+	completed: func(chunk vercel.Chunk) bool { return chunk.Type == vercel.ChunkFinish },
+	failure:   vercel.Chunk{Type: vercel.ChunkError},
+	// The adapter stops after the error chunk it reports itself, so the handler sends
+	// the [DONE] record for it.
+	closing: []vercel.Chunk{{Type: vercel.ChunkDone}},
 }
 
 func stream[Deps, A, In, E any](
