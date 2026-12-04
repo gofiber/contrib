@@ -12,9 +12,9 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
-	otellogglobal "go.opentelemetry.io/otel/log/global"
 	lognoop "go.opentelemetry.io/otel/log/noop"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -244,11 +244,11 @@ func Test_LoggerProvider_DisabledAndNoop(t *testing.T) {
 }
 
 func Test_LoggerProvider_UsesGlobalProviderByDefault(t *testing.T) {
-	prev := otellogglobal.GetLoggerProvider()
+	prev := otel.GetLoggerProvider()
 	lp := &recordingLoggerProvider{}
-	otellogglobal.SetLoggerProvider(lp)
+	otel.SetLoggerProvider(lp)
 	t.Cleanup(func() {
-		otellogglobal.SetLoggerProvider(prev)
+		otel.SetLoggerProvider(prev)
 	})
 
 	app := fiber.New()

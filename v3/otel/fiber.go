@@ -16,7 +16,6 @@ import (
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/codes"
 	otellog "go.opentelemetry.io/otel/log"
-	otellogglobal "go.opentelemetry.io/otel/log/global"
 	lognoop "go.opentelemetry.io/otel/log/noop"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
@@ -142,7 +141,7 @@ func newMiddleware(cfg config) *middleware {
 
 	if !m.withoutLogs {
 		if m.LoggerProvider == nil {
-			m.LoggerProvider = otellogglobal.GetLoggerProvider()
+			m.LoggerProvider = otel.GetLoggerProvider()
 		}
 		switch m.LoggerProvider.(type) {
 		case lognoop.LoggerProvider, *lognoop.LoggerProvider:
