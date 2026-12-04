@@ -3,6 +3,7 @@ package otel
 import (
 	"github.com/gofiber/fiber/v3"
 	"go.opentelemetry.io/otel/attribute"
+	otellog "go.opentelemetry.io/otel/log"
 	otelmetric "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	oteltrace "go.opentelemetry.io/otel/trace"
@@ -13,6 +14,7 @@ type config struct {
 	Next                           func(fiber.Ctx) bool
 	TracerProvider                 oteltrace.TracerProvider
 	MeterProvider                  otelmetric.MeterProvider
+	LoggerProvider                 otellog.LoggerProvider
 	Port                           *int
 	Propagators                    propagation.TextMapPropagator
 	TraceResponseHeader            string
@@ -29,6 +31,7 @@ type config struct {
 	RedactedQueryParams            []string
 	clientIP                       bool
 	withoutMetrics                 bool
+	withoutLogs                    bool
 }
 
 // Option specifies instrumentation configuration options.
@@ -80,6 +83,15 @@ func WithTracerProvider(provider oteltrace.TracerProvider) Option {
 func WithMeterProvider(provider otelmetric.MeterProvider) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.MeterProvider = provider
+	})
+}
+
+// WithLoggerProvider specifies a logger provider to use for emitting HTTP
+// request log records. If none is specified, the global provider is used.
+// A noop provider emits no log records.
+func WithLoggerProvider(provider otellog.LoggerProvider) Option {
+	return optionFunc(func(cfg *config) {
+		cfg.LoggerProvider = provider
 	})
 }
 
@@ -213,5 +225,12 @@ func WithCollectClientIP(collect bool) Option {
 func WithoutMetrics(withoutMetrics bool) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.withoutMetrics = withoutMetrics
+	})
+}
+
+// WithoutLogs disables OpenTelemetry log record emission when set to true.
+func WithoutLogs(withoutLogs bool) Option {
+	return optionFunc(func(cfg *config) {
+		cfg.withoutLogs = withoutLogs
 	})
 }

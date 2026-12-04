@@ -76,6 +76,8 @@ You can configure the middleware using functional parameters.
 | `WithTracerProvider` | `oteltrace.TracerProvider` | The tracer provider spans are created with. With the [no-op provider](https://pkg.go.dev/go.opentelemetry.io/otel/trace/noop), no span is started at all, but the caller's trace context still reaches your handlers and the response. | the global provider |
 | `WithMeterProvider` | `otelmetric.MeterProvider` | The meter provider metrics are recorded with. | the global provider |
 | `WithoutMetrics` | `bool` | Disables metrics collection when set to true. | `false` |
+| `WithLoggerProvider` | `otellog.LoggerProvider` | The logger provider structured HTTP request log records are emitted with. With the [no-op provider](https://pkg.go.dev/go.opentelemetry.io/otel/log/noop), no log records are emitted. | the global provider |
+| `WithoutLogs` | `bool` | Disables OpenTelemetry log record emission when set to true. | `false` |
 | `WithPropagators` | `propagation.TextMapPropagator` | The propagators that extract the caller's trace context from the request, and inject the request's into the response. | the global propagator |
 | `WithResponsePropagators` | `propagation.TextMapPropagator` | The propagators that inject the trace context into the response. `propagation.TraceContext{}` keeps baggage out of responses; `propagation.NewCompositeTextMapPropagator()` sends no trace context at all. | the `WithPropagators` ones |
 | `WithTraceResponseHeader` | `string` | A response header that carries the request's trace ID, such as `X-Trace-Id`. | none |
