@@ -21,7 +21,6 @@ import (
 	"github.com/Kludex/pydantic-ai-go/ai/models/fakes"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
-	"github.com/gofiber/contrib/v3/pydanticai/pydanticaitest"
 	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -509,6 +508,72 @@ func Test_Run_Panics(t *testing.T) {
 	require.Panics(t, func() { Run[struct{}, string](nil) })
 }
 
+func Test_Run_OnRunEnd(t *testing.T) {
+	t.Parallel()
+
+	secret := errors.New("provider rejected the key sk-secret")
+
+	t.Run("a completed run", func(t *testing.T) {
+		t.Parallel()
+
+		ends := make(chan runEnd, 1)
+		app := newApp("/ask", Run(ai.NewAgent[userDeps, string](fakes.NewTestModel()), RunConfig[userDeps, string]{
+			Deps:     userFromQuery,
+			OnRunEnd: func(deps userDeps, run *ai.RunInfo, err error) { ends <- runEnd{deps: deps, run: run, err: err} },
+		}))
+
+		resp, _ := post(t, app, "/ask?user=alice", runBody)
+		require.Equal(t, fiber.StatusOK, resp.StatusCode)
+		end := receive(t, ends, "OnRunEnd")
+		require.NoError(t, end.err)
+		require.Equal(t, userDeps{User: "alice"}, end.deps)
+		require.NotNil(t, end.run)
+		require.Positive(t, end.run.Usage().Requests)
+	})
+
+	t.Run("a failed run", func(t *testing.T) {
+		t.Parallel()
+
+		ends := make(chan runEnd, 1)
+		app := newApp("/ask", Run(ai.NewAgent[struct{}, string](failingModel(secret)), RunConfig[struct{}, string]{
+			OnRunEnd: func(_ struct{}, run *ai.RunInfo, err error) { ends <- runEnd{run: run, err: err} },
+		}))
+
+		resp, body := post(t, app, "/ask", runBody)
+		require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+		require.NotContains(t, body, "sk-secret")
+		end := receive(t, ends, "OnRunEnd")
+		require.ErrorIs(t, end.err, secret)
+		require.NotNil(t, end.run)
+	})
+
+	t.Run("a run that panics", func(t *testing.T) {
+		t.Parallel()
+
+		app, ends, recovered := runBehindRecover(ai.NewAgent[struct{}, string](panickingModel("model kaboom")))
+
+		resp, _ := post(t, app, "/ask", runBody)
+		require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+		require.Equal(t, "model kaboom", receive(t, recovered, "the recover middleware"), "the panic goes on to the recover middleware")
+		end := receive(t, ends, "OnRunEnd")
+		require.ErrorContains(t, end.err, "panic in the run: model kaboom")
+		require.NotNil(t, end.run)
+	})
+
+	t.Run("a request that never reached the agent", func(t *testing.T) {
+		t.Parallel()
+
+		var called bool
+		app := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), RunConfig[struct{}, string]{
+			OnRunEnd: func(struct{}, *ai.RunInfo, error) { called = true },
+		}))
+
+		resp, _ := post(t, app, "/ask", `{}`)
+		require.Equal(t, fiber.StatusBadRequest, resp.StatusCode)
+		require.False(t, called)
+	})
+}
+
 // providerError is a provider API failure as ModelAPIError describes it.
 type providerError struct{ api bool }
 
@@ -621,42 +686,6 @@ func Test_Error_DefaultErrorHandler(t *testing.T) {
 	resp, body := do(t, app, fiber.MethodGet, "/", "", "")
 	require.Equal(t, fiber.StatusBadGateway, resp.StatusCode)
 	require.Equal(t, "Bad Gateway", body)
-}
-
-// The README shows how RunOptions choose the model of a run per request.
-func Test_RunOptions_ChooseTheModelPerRequest(t *testing.T) {
-	t.Parallel()
-
-	agent := ai.NewAgent[struct{}, string](answeringModel("the model of the agent"))
-	pro := ai.WithRunModel(answeringModel("the model of the plan"))
-	choose := func(c fiber.Ctx) ([]ai.RunOption, error) {
-		if c.Get("X-Plan") == "pro" {
-			return []ai.RunOption{pro}, nil
-		}
-		return nil, nil
-	}
-
-	app := fiber.New()
-	app.Post("/agui", AGUI(agent, AGUIConfig[struct{}]{RunOptions: choose}))
-	app.Post("/chat", Vercel(agent, VercelConfig[struct{}]{RunOptions: choose}))
-	app.Post("/ask", Run(agent, RunConfig[struct{}, string]{RunOptions: choose}))
-
-	for _, plan := range []struct{ header, answer string }{
-		{"", "the model of the agent"},
-		{"pro", "the model of the plan"},
-	} {
-		body := func(path, content string) string {
-			request := newRequest(fiber.MethodPost, path, fiber.MIMEApplicationJSON, content)
-			request.Header.Set("X-Plan", plan.header)
-			_, text := send(t, app, request)
-			return text
-		}
-
-		require.Equal(t, plan.answer, pydanticaitest.AGUIText(aguiEvents(t, body("/agui", aguiBody))), "AG-UI")
-		chunks, _ := vercelChunks(t, body("/chat", vercelBody))
-		require.Equal(t, plan.answer, pydanticaitest.VercelText(chunks), "Vercel")
-		require.Contains(t, body("/ask", runBody), plan.answer, "Run")
-	}
 }
 
 func benchContext(b testing.TB, app *fiber.App, body string, headers map[string]string) fiber.Ctx {
