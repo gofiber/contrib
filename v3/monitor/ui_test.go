@@ -235,6 +235,8 @@ func TestDashboardAccessibilityContract(t *testing.T) {
 
 	// The theme toggle is drawn in the text color and names the theme it switches to.
 	assert.Contains(t, pageHTML, `background: linear-gradient(90deg, var(--text) 50%, transparent 50%);`)
+	// Its ring is a shadow, not a border, so the shared button hover cannot recolor it.
+	assert.Regexp(t, `(?s)\.control-dot\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*inset 0 0 0 2px var\(--text\)`, pageHTML)
 	assert.Contains(t, pageHTML, `setText("theme-toggle-label", action)`)
 	// Detail buttons and pagers name what they belong to, not only a changing value.
 	for _, labelledBy := range []string{
