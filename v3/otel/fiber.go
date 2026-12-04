@@ -15,6 +15,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/codes"
+	otellog "go.opentelemetry.io/otel/log"
+	lognoop "go.opentelemetry.io/otel/log/noop"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
@@ -91,6 +93,7 @@ type middleware struct {
 	// tracing is false for an explicit no-op tracer provider.
 	tracing bool
 	metrics *serverMetrics // nil with WithoutMetrics
+	logger  otellog.Logger // nil without WithLoggerProvider or with a no-op one
 
 	serverPortAttr attribute.KeyValue
 
@@ -136,6 +139,16 @@ func newMiddleware(cfg config) *middleware {
 		m.metrics.cacheable = m.CustomMetricAttributes == nil && m.CustomResponseMetricAttributes == nil
 	}
 
+	switch m.LoggerProvider.(type) {
+	case nil, lognoop.LoggerProvider, *lognoop.LoggerProvider:
+	default:
+		m.logger = m.LoggerProvider.Logger(
+			instrumentationName,
+			otellog.WithInstrumentationVersion(otelcontrib.Version()),
+			otellog.WithSchemaURL(semconv.SchemaURL),
+		)
+	}
+
 	if m.Propagators == nil {
 		m.Propagators = otel.GetTextMapPropagator()
 	}
@@ -177,11 +190,16 @@ type request struct {
 	requestSizeKnown  bool
 	responseSizeKnown bool
 
-	status int
-	route  string
-	naming bool // set while SpanNameFormatter runs, so one that panics is not called again
+	status   int
+	route    string
+	chainErr error
+	naming   bool // set while SpanNameFormatter runs, so one that panics is not called again
 
-	// The fields below are set only when metrics is true.
+	// Set at start only with logs.
+	path       string
+	serverPort attribute.KeyValue
+
+	// The fields below are set only when metrics is true; method and scheme also with logs.
 	metrics           bool
 	method            string
 	scheme            string
@@ -247,12 +265,16 @@ func (m *middleware) handle(c fiber.Ctx) error {
 	// Deferred before any callback or handler runs, so a panic still ends the telemetry.
 	defer m.end(c, &r)
 
+	if m.logger != nil {
+		m.startLog(c, &r)
+	}
 	if m.metrics != nil && m.metrics.enabled(ctx) {
 		m.startMetrics(c, &r)
 	}
 
 	// serve the request to the next middleware
 	chainErr := c.Next()
+	r.chainErr = chainErr
 	if chainErr != nil {
 		// Not RecordError: it keeps the error's own text, which may alias this request's buffers.
 		if r.span.IsRecording() {
@@ -411,8 +433,13 @@ func (m *middleware) end(c fiber.Ctx, r *request) {
 		r.cancel()
 	}
 
+	if m.logger != nil {
+		// Deferred: runs last, also when the formatter or a propagator below panics.
+		defer m.emitLog(context.WithoutCancel(r.ctx), r)
+	}
+
 	if r.phase != phaseDone {
-		// Last: the propagators and the formatter are application code and may panic.
+		// After the cleanup: the propagators and the formatter are application code and may panic.
 		m.setTraceHeaders(c, ctx, r)
 		if r.span.IsRecording() {
 			format := m.SpanNameFormatter

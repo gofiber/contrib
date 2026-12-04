@@ -103,13 +103,7 @@ func (m *middleware) startAttributes(c fiber.Ctx, r *request, settings *appSetti
 		client = peer
 	}
 
-	// server.port is the configured port, or else the one the Host header names.
-	serverPort := m.serverPortAttr
-	if m.Port == nil {
-		if port, ok := hostPort(c.Host()); ok {
-			serverPort = semconv.ServerPort(port)
-		}
-	}
+	serverPort := m.serverPort(c)
 	username, hasUsername := HasBasicAuth(c.Get(fiber.HeaderAuthorization))
 
 	var custom []attribute.KeyValue
@@ -171,6 +165,17 @@ func (m *middleware) startAttributes(c fiber.Ctx, r *request, settings *appSetti
 	}
 
 	return append(attrs, custom...)
+}
+
+// serverPort is the configured port, or else the one the Host header names.
+func (m *middleware) serverPort(c fiber.Ctx) attribute.KeyValue {
+	if m.Port == nil {
+		if port, ok := hostPort(c.Host()); ok {
+			return semconv.ServerPort(port)
+		}
+	}
+
+	return m.serverPortAttr
 }
 
 // hostPort returns the port a Host header value names, if it names one.

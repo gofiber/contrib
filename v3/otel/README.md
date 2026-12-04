@@ -12,7 +12,8 @@ id: otel
 records a server span and the HTTP server metrics of the
 [semantic conventions](https://opentelemetry.io/docs/specs/semconv/http/)
 (v1.43.0) for every request, continues the trace its caller propagated, and
-hands the trace context to your handlers and back to the client.
+hands the trace context to your handlers and back to the client. With
+`WithLoggerProvider`, it also emits one log record per request.
 
 This package is listed on the [OpenTelemetry Registry](https://opentelemetry.io/registry/instrumentation-go-fiber/).
 
@@ -76,6 +77,7 @@ You can configure the middleware using functional parameters.
 | `WithTracerProvider` | `oteltrace.TracerProvider` | The tracer provider spans are created with. With the [no-op provider](https://pkg.go.dev/go.opentelemetry.io/otel/trace/noop), no span is started at all, but the caller's trace context still reaches your handlers and the response. | the global provider |
 | `WithMeterProvider` | `otelmetric.MeterProvider` | The meter provider metrics are recorded with. | the global provider |
 | `WithoutMetrics` | `bool` | Disables metrics collection when set to true. | `false` |
+| `WithLoggerProvider` | `otellog.LoggerProvider` | Emits one log record per request with this provider, correlated with the span. Pass `otel.GetLoggerProvider()` for the global one. | none: no log records |
 | `WithPropagators` | `propagation.TextMapPropagator` | The propagators that extract the caller's trace context from the request, and inject the request's into the response. | the global propagator |
 | `WithResponsePropagators` | `propagation.TextMapPropagator` | The propagators that inject the trace context into the response. `propagation.TraceContext{}` keeps baggage out of responses; `propagation.NewCompositeTextMapPropagator()` sends no trace context at all. | the `WithPropagators` ones |
 | `WithTraceResponseHeader` | `string` | A response header that carries the request's trace ID, such as `X-Trace-Id`. | none |
