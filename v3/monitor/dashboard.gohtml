@@ -29,14 +29,13 @@
       --warn: #bf7b16;
       --bad: #c94a4a;
       --shadow: 0 10px 26px rgba(40, 54, 74, 0.07);
-      --divider-line: #c46a1b;
-      --divider-glow: #f28c28;
-      --dock-fill: rgba(249, 115, 22, 0.9);
-      --dock-track: rgba(148, 79, 24, 0.12);
-      --dock-face-start: rgba(255, 247, 237, 0.78);
-      --dock-face-end: rgba(255, 237, 213, 0.64);
-      --dock-ring: rgba(154, 52, 18, 0.16);
-      --dock-text: rgba(67, 32, 12, 0.84);
+      /* Derived from the semantic tokens, so the scroll dock follows the active theme. */
+      --dock-fill: color-mix(in srgb, var(--accent) 90%, transparent);
+      --dock-track: color-mix(in srgb, var(--text) 9%, transparent);
+      --dock-face-start: color-mix(in srgb, var(--bg) 78%, transparent);
+      --dock-face-end: color-mix(in srgb, var(--panel-soft) 64%, transparent);
+      --dock-ring: color-mix(in srgb, var(--accent) 16%, transparent);
+      --dock-text: color-mix(in srgb, var(--text) 88%, transparent);
     }
     @media (prefers-color-scheme: dark) {
       :root:not([data-theme]) {
@@ -53,14 +52,6 @@
         --warn: #facc15;
         --bad: #fb7185;
         --shadow: none;
-        --divider-line: #3b82f6;
-        --divider-glow: #38bdf8;
-        --dock-fill: rgba(122, 228, 255, 0.88);
-        --dock-track: rgba(255, 255, 255, 0.08);
-        --dock-face-start: rgba(13, 22, 30, 0.78);
-        --dock-face-end: rgba(17, 28, 36, 0.64);
-        --dock-ring: rgba(132, 226, 255, 0.16);
-        --dock-text: rgba(235, 248, 255, 0.88);
       }
     }
     :root[data-theme="dark"] {
@@ -77,23 +68,15 @@
       --warn: #facc15;
       --bad: #fb7185;
       --shadow: none;
-      --divider-line: #3b82f6;
-      --divider-glow: #38bdf8;
-      --dock-fill: rgba(122, 228, 255, 0.88);
-      --dock-track: rgba(255, 255, 255, 0.08);
-      --dock-face-start: rgba(13, 22, 30, 0.78);
-      --dock-face-end: rgba(17, 28, 36, 0.64);
-      --dock-ring: rgba(132, 226, 255, 0.16);
-      --dock-text: rgba(235, 248, 255, 0.88);
     }
     * { box-sizing: border-box; }
-    html, body {
-      scrollbar-width: none;
+    html {
+      scrollbar-color: color-mix(in srgb, var(--muted) 75%, transparent) transparent;
+      scrollbar-gutter: stable;
+      scrollbar-width: thin;
     }
-    html::-webkit-scrollbar, body::-webkit-scrollbar {
-      display: none;
-      width: 0;
-      height: 0;
+    ::selection {
+      background: color-mix(in srgb, var(--accent) 26%, transparent);
     }
     body {
       margin: 0;
@@ -113,7 +96,7 @@
     }
     .header {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: space-between;
       gap: 18px;
       padding-bottom: 0;
@@ -129,14 +112,20 @@
       letter-spacing: 0;
       font-weight: 780;
     }
-    .meta {
+    .description {
+      margin: 10px 0 0;
+      max-width: 72ch;
+      overflow-wrap: anywhere;
       color: var(--muted);
       font-size: 0.95rem;
+      text-wrap: pretty;
     }
     .header-side {
       display: grid;
+      flex-shrink: 0;
       justify-items: end;
       gap: 12px;
+      margin-top: 6px;
     }
     button {
       border: 1px solid var(--border);
@@ -166,8 +155,8 @@
       text-align: right;
       font-size: 0.92rem;
       font-variant-numeric: tabular-nums;
+      /* Grows past the minimum for long timestamps and slow responses instead of overlapping them. */
       min-width: 250px;
-      width: 250px;
     }
     .status-controls {
       display: inline-flex;
@@ -192,15 +181,15 @@
       align-items: center;
       gap: 7px;
     }
+    /* A half-filled circle, the common light/dark symbol, drawn in the text color. */
     .control-dot {
       position: relative;
-      width: 10px;
-      height: 10px;
+      width: 16px;
+      height: 16px;
       padding: 0;
-      border: 0;
+      border: 2px solid var(--text);
       border-radius: 50%;
-      background: var(--muted);
-      box-shadow: 0 0 0 4px color-mix(in srgb, var(--muted) 16%, transparent);
+      background: linear-gradient(90deg, var(--text) 50%, transparent 50%);
       transition: none;
     }
     .control-dot::before {
@@ -208,13 +197,16 @@
       position: absolute;
       inset: -10px;
     }
-    .control-dot[data-active="light"] {
-      background: #facc15;
-      box-shadow: 0 0 0 4px color-mix(in srgb, #facc15 22%, transparent);
-    }
     .control-dot[data-active="dark"] {
-      background: #67e8f9;
-      box-shadow: 0 0 0 4px color-mix(in srgb, #67e8f9 22%, transparent);
+      background: linear-gradient(90deg, transparent 50%, var(--text) 50%);
+    }
+    .icon {
+      display: block;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
     }
     .visually-hidden {
       position: absolute;
@@ -254,7 +246,6 @@
       grid-area: updated;
       justify-self: start;
       padding-left: 4px;
-      white-space: nowrap;
     }
     #response-time {
       grid-area: response;
@@ -264,7 +255,6 @@
     .header-divider {
       position: relative;
       height: 38px;
-      overflow: hidden;
       margin: 4px 0;
     }
     .header-divider:before {
@@ -274,32 +264,20 @@
       right: 6%;
       top: 50%;
       height: 1px;
-      background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--divider-line), transparent 78%), transparent);
+      background: linear-gradient(90deg, transparent, var(--border), transparent);
     }
-    .header-divider:after {
-      content: "";
-      top: 50%;
-      position: absolute;
-      left: 6%;
-      width: 18%;
-      height: 2px;
-      border-radius: 999px;
-      background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--divider-glow), transparent 24%), transparent);
-      box-shadow: 0 0 22px color-mix(in srgb, var(--divider-glow), transparent 64%);
-      animation: moveGlow 3.2s ease-in-out infinite;
+    .state-note {
+      --note: var(--warn);
+      margin: 0 0 16px;
+      padding: 10px 14px;
+      border: 1px solid color-mix(in srgb, var(--note) 50%, var(--border));
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--note) 9%, var(--panel));
+      color: var(--text);
+      font-size: 0.9rem;
     }
-    @keyframes moveGlow {
-      0% {
-        transform: translateX(-30%);
-        opacity: 0;
-      }
-      18%, 82% {
-        opacity: 1;
-      }
-      100% {
-        transform: translateX(470%);
-        opacity: 0;
-      }
+    .state-note[data-state="error"] {
+      --note: var(--bad);
     }
     .cards, .chart-grid {
       display: grid;
@@ -307,21 +285,7 @@
     }
     .cards {
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      margin-top: 20px;
-    }
-    .description-card {
       margin-top: 4px;
-      padding: 12px 14px 12px 16px;
-      border-left: 3px solid var(--accent);
-      border-radius: 0 8px 8px 0;
-      background: color-mix(in srgb, var(--panel), transparent 36%);
-      color: var(--muted);
-      font-size: 0.93rem;
-      box-shadow: inset 0 1px 0 color-mix(in srgb, var(--border), transparent 65%);
-    }
-    .description-card p {
-      margin: 0;
-      max-width: 78ch;
     }
     .chart-section {
       margin-top: 22px;
@@ -344,7 +308,7 @@
     }
     .sample-toggle button {
       min-width: 36px;
-      height: 24px;
+      min-height: 24px;
       padding: 0 9px;
       border: 0;
       border-radius: 999px;
@@ -415,18 +379,27 @@
       display: none;
     }
     .metric-pager button {
+      position: relative;
       display: grid;
       place-items: center;
-      width: 18px;
-      height: 18px;
+      width: 20px;
+      height: 20px;
       padding: 0;
       border: 0;
       border-radius: 50%;
       background: color-mix(in srgb, var(--panel-soft), transparent 16%);
       color: var(--muted);
-      font-size: 0.8rem;
-      font-weight: 900;
       line-height: 1;
+    }
+    /* Widen the touch target past the drawn circle; the buttons sit far enough apart. */
+    .metric-pager button::before {
+      content: "";
+      position: absolute;
+      inset: -7px;
+    }
+    .metric-pager .icon {
+      width: 12px;
+      height: 12px;
     }
     .metric-pager button:hover {
       color: var(--text);
@@ -435,7 +408,7 @@
     }
     .metric-action {
       min-width: 80px;
-      height: 26px;
+      min-height: 26px;
       padding: 0 10px;
       border-radius: 999px;
       background: var(--panel-soft);
@@ -483,6 +456,10 @@
       margin-bottom: 9px;
       font-size: 0.92rem;
       font-weight: 800;
+    }
+    .chart-title {
+      margin: 0;
+      font: inherit;
     }
     .chart-legend {
       color: var(--muted);
@@ -569,6 +546,7 @@
     }
     footer {
       margin-top: 20px;
+      overflow-wrap: anywhere;
       color: var(--muted);
       font-size: 0.82rem;
       text-align: center;
@@ -624,16 +602,18 @@
     .modal__close {
       display: grid;
       place-items: center;
-      width: 28px;
-      height: 28px;
+      width: 32px;
+      height: 32px;
       padding: 0;
       border: 0;
       border-radius: 50%;
       background: var(--panel-soft);
       color: var(--muted);
-      font-size: 0.86rem;
-      font-weight: 900;
       line-height: 1;
+    }
+    .modal__close .icon {
+      width: 14px;
+      height: 14px;
     }
     .modal__close:hover {
       color: var(--text);
@@ -804,7 +784,11 @@
       .header-main {
         text-align: center;
       }
+      .description {
+        margin-inline: auto;
+      }
       .header-side, .status-box {
+        margin-top: 0;
         text-align: left;
         min-width: 0;
         width: 100%;
@@ -835,79 +819,74 @@
         display: none;
       }
     }
-    @media (prefers-reduced-motion: reduce) {
-      .header-divider:after {
-        animation: none;
-      }
-    }
   </style>
 </head>
 <body>
   <main>
     <header class="header">
-      <div class="header-main"><h1>{{ .Title }}</h1></div>
+      <div class="header-main"><h1>{{ .Title }}</h1><p class="description">{{ .Description }}</p></div>
       <div class="header-side">
         <div class="status-box">
           <span class="status-controls">
-            <button type="button" id="theme-toggle" class="control-dot" data-active="light" title="Theme"><span class="visually-hidden">Toggle theme</span></button>
+            <button type="button" id="theme-toggle" class="control-dot" data-active="light" title="Switch theme"><span id="theme-toggle-label" class="visually-hidden">Switch theme</span></button>
           </span>
           <div id="live-status" class="status-line" role="status" title="Waiting for the first snapshot"><span class="status-state"><span id="live-dot" data-status="connecting"></span><span id="live-text">CONNECTING</span></span></div>
-          <span id="updated-at" title="Snapshot collection time">-</span><span id="response-time" title="Snapshot request time">-</span>
+          <span id="updated-at" title="Snapshot collection time">—</span><span id="response-time" title="Snapshot request time">—</span>
         </div>
       </div>
     </header>
     <div class="header-divider" aria-hidden="true"></div>
-    <aside class="description-card" aria-label="Page description"><p>{{ .Description }}</p></aside>
+    <p id="state-note" class="state-note" hidden></p>
 
     <div class="cards">
       <section class="metric-card">
-        <div class="metric-card__head"><h2>Process</h2><div class="metric-pager" hidden><button type="button" class="metric-pager__prev" aria-label="Previous metric page">&lt;</button><span class="metric-pager__status">1 / 1</span><button type="button" class="metric-pager__next" aria-label="Next metric page">&gt;</button></div></div>
+        <div class="metric-card__head"><h2>Process</h2><div class="metric-pager" hidden><button type="button" class="metric-pager__prev" aria-label="Previous metric page"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg></button><span class="metric-pager__status">1 / 1</span><button type="button" class="metric-pager__next" aria-label="Next metric page"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button></div></div>
         <dl>
-          <div class="row"><dt>CPU</dt><dd id="pid-cpu">-</dd></div>
-          <div class="row"><dt>RSS</dt><dd id="pid-rss">-</dd></div>
-          <div class="row"><dt>Threads</dt><dd id="pid-threads">-</dd></div>
+          <div class="row"><dt>CPU</dt><dd id="pid-cpu">—</dd></div>
+          <div class="row"><dt>RSS</dt><dd id="pid-rss">—</dd></div>
+          <div class="row"><dt>Threads</dt><dd id="pid-threads">—</dd></div>
+          <div class="row"><dt>{{ .DescriptorLabel }}</dt><dd id="pid-fds">—</dd></div>
+          <div class="row"><dt>TCP Connections</dt><dd id="pid-tcp-connections">—</dd></div>
           <div class="row"><dt>PID</dt><dd>{{ .PID }}</dd></div>
-          <div class="row"><dt>{{ .DescriptorLabel }}</dt><dd id="pid-fds">-</dd></div>
-          <div class="row"><dt>TCP Connections</dt><dd id="pid-tcp-connections">-</dd></div>
         </dl>
       </section>
       <section class="metric-card">
-        <div class="metric-card__head"><h2>Runtime</h2><div class="metric-pager" hidden><button type="button" class="metric-pager__prev" aria-label="Previous metric page">&lt;</button><span class="metric-pager__status">1 / 1</span><button type="button" class="metric-pager__next" aria-label="Next metric page">&gt;</button></div></div>
+        <div class="metric-card__head"><h2>Runtime</h2><div class="metric-pager" hidden><button type="button" class="metric-pager__prev" aria-label="Previous metric page"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg></button><span class="metric-pager__status">1 / 1</span><button type="button" class="metric-pager__next" aria-label="Next metric page"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button></div></div>
         <dl>
-          <div class="row"><dt>Goroutines</dt><dd id="rt-goroutines">-</dd></div>
-          <div class="row"><dt>Heap</dt><dd><button type="button" id="heap-details-button" class="metric-action" aria-haspopup="dialog" aria-controls="heap-modal">-</button></dd></div>
-          <div class="row"><dt>Heap Objects</dt><dd id="rt-heap-objects">-</dd></div>
-          <div class="row"><dt>GC</dt><dd><button type="button" id="gc-details-button" class="metric-action" aria-haspopup="dialog" aria-controls="gc-modal">-</button></dd></div>
-          <div class="row"><dt>Uptime</dt><dd id="rt-uptime">-</dd></div>
+          <div class="row"><dt>Goroutines</dt><dd id="rt-goroutines">—</dd></div>
+          <div class="row"><dt id="heap-label">Heap</dt><dd><button type="button" id="heap-details-button" class="metric-action" aria-haspopup="dialog" aria-controls="heap-modal" aria-labelledby="heap-label heap-details-button">—</button></dd></div>
+          <div class="row"><dt>Heap Objects</dt><dd id="rt-heap-objects">—</dd></div>
+          <div class="row"><dt id="gc-label">GC</dt><dd><button type="button" id="gc-details-button" class="metric-action" aria-haspopup="dialog" aria-controls="gc-modal" aria-labelledby="gc-label gc-details-button">—</button></dd></div>
+          <div class="row"><dt>Uptime</dt><dd id="rt-uptime">—</dd></div>
         </dl>
       </section>
       <section class="metric-card">
-        <div class="metric-card__head"><h2>System</h2><div class="metric-pager" hidden><button type="button" class="metric-pager__prev" aria-label="Previous metric page">&lt;</button><span class="metric-pager__status">1 / 1</span><button type="button" class="metric-pager__next" aria-label="Next metric page">&gt;</button></div></div>
+        <div class="metric-card__head"><h2>System</h2><div class="metric-pager" hidden><button type="button" class="metric-pager__prev" aria-label="Previous metric page"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg></button><span class="metric-pager__status">1 / 1</span><button type="button" class="metric-pager__next" aria-label="Next metric page"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button></div></div>
         <dl>
-          <div class="row"><dt>CPU</dt><dd id="os-cpu">-</dd></div>
-          <div class="row"><dt>Memory</dt><dd id="os-memory">-</dd></div>
-          <div class="row"><dt>Total RAM</dt><dd id="os-total">-</dd></div>
-          <div class="row"><dt>Disk</dt><dd><button type="button" id="disk-details-button" class="metric-action" aria-haspopup="dialog" aria-controls="disk-modal">-</button></dd></div>
-          <div class="row"><dt>1m load</dt><dd id="os-load">-</dd></div>
-          <div class="row"><dt>TCP Connections</dt><dd id="os-tcp-connections">-</dd></div>
-          <div class="row"><dt>Available RAM</dt><dd id="os-available">-</dd></div>
-          <div class="row"><dt>5m load</dt><dd id="os-load-5">-</dd></div>
-          <div class="row"><dt>15m load</dt><dd id="os-load-15">-</dd></div>
-          <div class="row"><dt>RX rate</dt><dd id="os-network-rx-rate">-</dd></div>
-          <div class="row"><dt>TX rate</dt><dd id="os-network-tx-rate">-</dd></div>
+          <div class="row"><dt>CPU</dt><dd id="os-cpu">—</dd></div>
+          <div class="row"><dt>Memory</dt><dd id="os-memory">—</dd></div>
+          <div class="row"><dt>Available RAM</dt><dd id="os-available">—</dd></div>
+          <div class="row"><dt id="disk-label">Disk</dt><dd><button type="button" id="disk-details-button" class="metric-action" aria-haspopup="dialog" aria-controls="disk-modal" aria-labelledby="disk-label disk-details-button">—</button></dd></div>
+          <div class="row"><dt>1m load</dt><dd id="os-load">—</dd></div>
+          <div class="row"><dt>5m load</dt><dd id="os-load-5">—</dd></div>
+          <div class="row"><dt>15m load</dt><dd id="os-load-15">—</dd></div>
+          <div class="row"><dt>RX rate</dt><dd id="os-network-rx-rate">—</dd></div>
+          <div class="row"><dt>TX rate</dt><dd id="os-network-tx-rate">—</dd></div>
+          <div class="row"><dt>TCP Connections</dt><dd id="os-tcp-connections">—</dd></div>
+          <div class="row"><dt>Total RAM</dt><dd id="os-total">—</dd></div>
         </dl>
       </section>
       <section class="metric-card">
-        <div class="metric-card__head"><h2>HTTP</h2><div class="metric-pager" hidden><button type="button" class="metric-pager__prev" aria-label="Previous metric page">&lt;</button><span class="metric-pager__status">1 / 1</span><button type="button" class="metric-pager__next" aria-label="Next metric page">&gt;</button></div></div>
+        <div class="metric-card__head"><h2>HTTP</h2><div class="metric-pager" hidden><button type="button" class="metric-pager__prev" aria-label="Previous metric page"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg></button><span class="metric-pager__status">1 / 1</span><button type="button" class="metric-pager__next" aria-label="Next metric page"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button></div></div>
         <dl>
-          <div class="row"><dt>RPS</dt><dd id="http-rps">-</dd></div>
-          <div class="row"><dt>P95 latency</dt><dd id="http-latency-p95">-</dd></div>
-          <div class="row"><dt>Error rate</dt><dd id="http-error-rate">-</dd></div>
-          <div class="row"><dt>In-flight</dt><dd id="http-in-flight">-</dd></div>
-          <div class="row"><dt>Requests</dt><dd id="http-requests">-</dd></div>
-          <div class="row"><dt>P50 latency</dt><dd id="http-latency-p50">-</dd></div>
-          <div class="row"><dt>P99 latency</dt><dd id="http-latency-p99">-</dd></div>
-          <div class="row"><dt>Status codes</dt><dd><button type="button" id="http-status-button" class="metric-action" aria-haspopup="dialog" aria-controls="http-status-modal">-</button></dd></div>
+          <div class="row"><dt>RPS</dt><dd id="http-rps">—</dd></div>
+          <div class="row"><dt>Error rate</dt><dd id="http-error-rate">—</dd></div>
+          <div class="row"><dt>P50 latency</dt><dd id="http-latency-p50">—</dd></div>
+          <div class="row"><dt>P95 latency</dt><dd id="http-latency-p95">—</dd></div>
+          <div class="row"><dt>P99 latency</dt><dd id="http-latency-p99">—</dd></div>
+          <div class="row"><dt>Requests</dt><dd id="http-requests">—</dd></div>
+          <div class="row"><dt>In-flight</dt><dd id="http-in-flight">—</dd></div>
+          <div class="row"><dt id="http-status-label">Status codes</dt><dd><button type="button" id="http-status-button" class="metric-action" aria-haspopup="dialog" aria-controls="http-status-modal" aria-labelledby="http-status-label http-status-button">—</button></dd></div>
         </dl>
       </section>
     </div>
@@ -922,14 +901,14 @@
         </div>
       </div>
       <div class="chart-grid">
-        <article class="chart-card"><div class="chart-head"><span>CPU</span><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="pid"></span>Process</span><span class="legend-item"><span class="legend-dot" data-series="os"></span>System</span></span></div><canvas id="cpu-chart" role="img" aria-label="CPU trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
-        <article class="chart-card"><div class="chart-head"><span>Memory</span><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="rss"></span>RSS</span><span class="legend-item"><span class="legend-dot" data-series="heap"></span>Heap</span></span></div><canvas id="memory-chart" role="img" aria-label="Memory trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
-        <article class="chart-card"><div class="chart-head"><span>Network</span><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="pid"></span>RX/s</span><span class="legend-item"><span class="legend-dot" data-series="os"></span>TX/s</span></span></div><canvas id="network-chart" role="img" aria-label="Network trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
-        <article class="chart-card"><div class="chart-head"><span>Goroutines</span><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="main"></span>Count</span></span></div><canvas id="goroutine-chart" role="img" aria-label="Goroutines trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
-        <article class="chart-card"><div class="chart-head"><span>Requests / second</span><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="main"></span>RPS</span></span></div><canvas id="request-chart" role="img" aria-label="Requests per second trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
-        <article class="chart-card"><div class="chart-head"><span>HTTP latency</span><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="recent"></span>P50</span><span class="legend-item"><span class="legend-dot" data-series="max"></span>P95</span><span class="legend-item"><span class="legend-dot" data-series="bad"></span>P99</span></span></div><canvas id="latency-chart" role="img" aria-label="HTTP latency trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
-        <article class="chart-card"><div class="chart-head"><span>HTTP Error Rate</span><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="max"></span>4xx</span><span class="legend-item"><span class="legend-dot" data-series="bad"></span>5xx</span></span></div><canvas id="http-error-chart" role="img" aria-label="HTTP error rate trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
-        <article class="chart-card"><div class="chart-head"><span>GC Pause</span><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="window"></span>Window</span><span class="legend-item"><span class="legend-dot" data-series="last"></span>Last</span></span></div><canvas id="gc-pause-chart" role="img" aria-label="GC pause trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
+        <article class="chart-card"><div class="chart-head"><h3 class="chart-title">CPU</h3><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="pid"></span>Process</span><span class="legend-item"><span class="legend-dot" data-series="os"></span>System</span></span></div><canvas id="cpu-chart" role="img" aria-label="CPU trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
+        <article class="chart-card"><div class="chart-head"><h3 class="chart-title">Memory</h3><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="rss"></span>RSS</span><span class="legend-item"><span class="legend-dot" data-series="heap"></span>Heap</span></span></div><canvas id="memory-chart" role="img" aria-label="Memory trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
+        <article class="chart-card"><div class="chart-head"><h3 class="chart-title">Network</h3><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="pid"></span>RX/s</span><span class="legend-item"><span class="legend-dot" data-series="os"></span>TX/s</span></span></div><canvas id="network-chart" role="img" aria-label="Network trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
+        <article class="chart-card"><div class="chart-head"><h3 class="chart-title">Goroutines</h3><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="main"></span>Count</span></span></div><canvas id="goroutine-chart" role="img" aria-label="Goroutines trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
+        <article class="chart-card"><div class="chart-head"><h3 class="chart-title">Requests / second</h3><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="main"></span>RPS</span></span></div><canvas id="request-chart" role="img" aria-label="Requests per second trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
+        <article class="chart-card"><div class="chart-head"><h3 class="chart-title">HTTP latency</h3><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="recent"></span>P50</span><span class="legend-item"><span class="legend-dot" data-series="max"></span>P95</span><span class="legend-item"><span class="legend-dot" data-series="bad"></span>P99</span></span></div><canvas id="latency-chart" role="img" aria-label="HTTP latency trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
+        <article class="chart-card"><div class="chart-head"><h3 class="chart-title">HTTP Error Rate</h3><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="max"></span>4xx</span><span class="legend-item"><span class="legend-dot" data-series="bad"></span>5xx</span></span></div><canvas id="http-error-chart" role="img" aria-label="HTTP error rate trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
+        <article class="chart-card"><div class="chart-head"><h3 class="chart-title">GC Pause</h3><span class="chart-legend legend-list"><span class="legend-item"><span class="legend-dot" data-series="window"></span>Window</span><span class="legend-item"><span class="legend-dot" data-series="last"></span>Last</span></span></div><canvas id="gc-pause-chart" role="img" aria-label="GC pause trend"></canvas><div class="chart-tooltip" role="tooltip" hidden></div></article>
       </div>
     </div>
     <footer>{{ .Footer }}</footer>
@@ -939,7 +918,7 @@
     <div class="modal__panel">
       <div class="modal__head">
         <h2 id="disk-modal-title">Disk Details</h2>
-        <button type="button" id="disk-modal-close" class="modal__close" aria-label="Close">x</button>
+        <button type="button" id="disk-modal-close" class="modal__close" aria-label="Close"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg></button>
       </div>
       <div id="disk-modal-list" class="disk-list"></div>
     </div>
@@ -948,7 +927,7 @@
     <div class="modal__panel">
       <div class="modal__head">
         <h2 id="heap-modal-title">Heap Details</h2>
-        <button type="button" id="heap-modal-close" class="modal__close" aria-label="Close">x</button>
+        <button type="button" id="heap-modal-close" class="modal__close" aria-label="Close"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg></button>
       </div>
       <dl id="heap-modal-list" class="detail-list"></dl>
     </div>
@@ -957,7 +936,7 @@
     <div class="modal__panel">
       <div class="modal__head">
         <h2 id="gc-modal-title">GC Details</h2>
-        <button type="button" id="gc-modal-close" class="modal__close" aria-label="Close">x</button>
+        <button type="button" id="gc-modal-close" class="modal__close" aria-label="Close"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg></button>
       </div>
       <dl id="gc-modal-list" class="detail-list"></dl>
     </div>
@@ -966,7 +945,7 @@
     <div class="modal__panel">
       <div class="modal__head">
         <h2 id="http-status-modal-title">HTTP Status Codes</h2>
-        <button type="button" id="http-status-modal-close" class="modal__close" aria-label="Close">x</button>
+        <button type="button" id="http-status-modal-close" class="modal__close" aria-label="Close"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg></button>
       </div>
       <dl id="http-status-modal-list" class="detail-list"></dl>
     </div>
@@ -1086,6 +1065,10 @@
       return seconds + "s";
     }
 
+    function formatResponseTime(milliseconds) {
+      return milliseconds < 999.95 ? milliseconds.toFixed(1) + " ms" : (milliseconds / 1000).toFixed(2) + " s";
+    }
+
     function formatSpan(seconds) {
       return formatUptime(seconds).replace(/ 0[smh]$/, "");
     }
@@ -1098,8 +1081,10 @@
       document.documentElement.dataset.theme = currentTheme;
       const toggle = byId("theme-toggle");
       if (toggle) {
+        const action = "Switch to " + (currentTheme === "dark" ? "light" : "dark") + " theme";
         toggle.dataset.active = currentTheme;
-        toggle.title = "Switch to " + (currentTheme === "dark" ? "light" : "dark") + " theme";
+        toggle.title = action;
+        setText("theme-toggle-label", action);
       }
       if (persist) storageSet("monitor.theme", currentTheme);
       drawCharts();
@@ -1303,18 +1288,28 @@
       const label = state.toUpperCase();
       const text = byId("live-text");
       if (text && text.textContent !== label) text.textContent = label;
+      const errors = Array.isArray(collectionErrors) ? collectionErrors : [];
+      const detail = STATE_DETAILS[state] || "";
+      const description = state === "partial" && errors.length ? detail + ": " + errors.join(", ") : detail;
       const status = byId("live-status");
       if (status) {
-        const errors = Array.isArray(collectionErrors) ? collectionErrors : [];
-        const detail = STATE_DETAILS[state] || "";
-        const description = state === "partial" && errors.length ? detail + ": " + errors.join(", ") : detail;
         if (description) {
           status.title = description;
         } else {
           status.removeAttribute("title");
         }
       }
-      setText("response-time", finite(responseMS) ? responseMS.toFixed(1) + " ms" : dash);
+      // Touch and keyboard users never see a title, so degraded states also
+      // explain themselves in a visible note. The note is not a live region:
+      // the status line already announces the state change.
+      const note = byId("state-note");
+      if (note) {
+        const shown = Boolean(description) && state !== "connecting";
+        note.hidden = !shown;
+        note.dataset.state = state;
+        if (shown && note.textContent !== description) note.textContent = description;
+      }
+      setText("response-time", finite(responseMS) ? formatResponseTime(responseMS) : dash);
       if (collectedAt) {
         const date = new Date(collectedAt);
         setText("updated-at", Number.isNaN(date.getTime()) ? "Updated" : date.toLocaleString());
@@ -1840,6 +1835,10 @@
         const previous = pager.querySelector(".metric-pager__prev");
         const next = pager.querySelector(".metric-pager__next");
         const status = pager.querySelector(".metric-pager__status");
+        // Four cards share these controls, so each label names its card.
+        const title = card.querySelector("h2").textContent;
+        previous.setAttribute("aria-label", "Previous " + title + " page");
+        next.setAttribute("aria-label", "Next " + title + " page");
         let page = 0;
         function renderPage() {
           rows.forEach((row, index) => {

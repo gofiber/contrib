@@ -240,8 +240,9 @@ The dashboard stops polling while its browser tab is hidden and refreshes as
 soon as the tab is visible again, so a forgotten tab does not keep triggering
 collections. A snapshot request that takes longer than the refresh interval, or
 10 seconds if that is longer, is aborted and the dashboard reports its data as
-stale. A `PARTIAL` status lists the metric groups that could not be collected
-in its tooltip.
+stale. While the data is partial, stale, or unavailable, a note below the
+header explains why; a `PARTIAL` note lists the metric groups that could not be
+collected.
 
 The eight trend panels cover CPU, memory, network, goroutines, requests per
 second, HTTP latency, HTTP error rates, and GC pauses. Heap, GC,

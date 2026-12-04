@@ -68,6 +68,39 @@ func TestDashboardContract(t *testing.T) {
 	assert.NotContains(t, pageHTML, "container-card")
 	assert.NotContains(t, strings.ToLower(pageHTML), "chart.js")
 	assert.NotContains(t, strings.ToLower(pageHTML), "cdn")
+
+	// Decoration stays static, the description reads as plain text under the
+	// title, and the native page scrollbar stays visible.
+	assert.NotContains(t, pageHTML, "moveGlow")
+	assert.NotContains(t, pageHTML, "description-card")
+	assert.NotContains(t, pageHTML, "scrollbar-width: none")
+	assert.Contains(t, pageHTML, `<p class="description">`)
+	// The status box grows with long timestamps instead of overlapping them.
+	assert.NotRegexp(t, `(?m)^\s*width: 250px;`, pageHTML)
+
+	// Five-row pages keep related metrics together.
+	assertInOrder(t, pageHTML,
+		`id="pid-cpu"`, `id="pid-rss"`, `id="pid-threads"`, `id="pid-fds"`, `id="pid-tcp-connections"`, `<dt>PID</dt>`)
+	assertInOrder(t, pageHTML,
+		`id="os-cpu"`, `id="os-memory"`, `id="os-available"`, `id="disk-details-button"`, `id="os-load"`,
+		`id="os-load-5"`, `id="os-load-15"`, `id="os-network-rx-rate"`, `id="os-network-tx-rate"`, `id="os-tcp-connections"`,
+		`id="os-total"`)
+	assertInOrder(t, pageHTML,
+		`id="http-rps"`, `id="http-error-rate"`, `id="http-latency-p50"`, `id="http-latency-p95"`, `id="http-latency-p99"`,
+		`id="http-requests"`, `id="http-in-flight"`, `id="http-status-button"`)
+}
+
+// assertInOrder checks that the needles appear in page in the given order.
+func assertInOrder(t *testing.T, page string, needles ...string) {
+	t.Helper()
+	offset := 0
+	for _, needle := range needles {
+		index := strings.Index(page[offset:], needle)
+		if !assert.GreaterOrEqual(t, index, 0, "%s is missing or out of order", needle) {
+			return
+		}
+		offset += index + len(needle)
+	}
 }
 
 func TestDashboardInteractions(t *testing.T) {
@@ -172,6 +205,7 @@ func TestDashboardPollingLifecycle(t *testing.T) {
 		`schedulePoll(0);`,
 		`<span id="live-dot" data-status="connecting"></span><span id="live-text">CONNECTING</span>`,
 		`errors.join(", ")`,
+		`setText("response-time", finite(responseMS) ? formatResponseTime(responseMS) : dash);`,
 	} {
 		assert.Contains(t, pageHTML, contract)
 	}
@@ -198,6 +232,26 @@ func TestDashboardAccessibilityContract(t *testing.T) {
 	assert.Regexp(t, `(?s)button:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\)`, pageHTML)
 	// The light accent keeps small uppercase headings above WCAG AA contrast.
 	assert.Contains(t, pageHTML, `--accent: #0e7490;`)
+
+	// The theme toggle is drawn in the text color and names the theme it switches to.
+	assert.Contains(t, pageHTML, `background: linear-gradient(90deg, var(--text) 50%, transparent 50%);`)
+	assert.Contains(t, pageHTML, `setText("theme-toggle-label", action)`)
+	// Detail buttons and pagers name what they belong to, not only a changing value.
+	for _, labelledBy := range []string{
+		`aria-labelledby="heap-label heap-details-button"`,
+		`aria-labelledby="gc-label gc-details-button"`,
+		`aria-labelledby="disk-label disk-details-button"`,
+		`aria-labelledby="http-status-label http-status-button"`,
+	} {
+		assert.Contains(t, pageHTML, labelledBy)
+	}
+	assert.Contains(t, pageHTML, `previous.setAttribute("aria-label", "Previous " + title + " page")`)
+	// Chart titles are headings under Trends.
+	assert.Equal(t, 8, strings.Count(pageHTML, `<h3 class="chart-title">`))
+	// Partial, stale, and error states explain themselves in visible text; the
+	// note is not a second live region (see the role="status" count above).
+	assert.Contains(t, pageHTML, `<p id="state-note" class="state-note" hidden></p>`)
+	assert.Contains(t, pageHTML, `note.hidden = !shown;`)
 
 	// Touch pointers cannot hover, so a tap or horizontal drag shows chart values.
 	assert.Contains(t, pageHTML, `touch-action: pan-y pinch-zoom`)
