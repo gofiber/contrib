@@ -1196,7 +1196,7 @@ func Test_MCPHandler_OnRunEnd(t *testing.T) {
 }
 
 func Test_MCPHandler_Panics_AreErrorsOfTheTool(t *testing.T) {
-	// Not parallel, nor are the subtests: CaptureLog replaces the global log.
+	// Not parallel, nor are the subtests: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	boom := func(tools ...string) *ai.Agent[struct{}, string] {
@@ -1248,7 +1248,7 @@ func Test_MCPHandler_Panics_AreErrorsOfTheTool(t *testing.T) {
 }
 
 func Test_MCPHandler_PanicsInCallbacksAreLogged(t *testing.T) {
-	// Not parallel: CaptureLog replaces the global log.
+	// Not parallel: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	agent := ai.NewAgent[struct{}, string](answeringModel("ok"))
@@ -1266,7 +1266,7 @@ type explosive struct{}
 func (explosive) MarshalJSON() ([]byte, error) { panic("kaboom in MarshalJSON") }
 
 func Test_MCPHandler_PanicWhileEncodingTheOutput(t *testing.T) {
-	// Not parallel: CaptureLog replaces the global log.
+	// Not parallel: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	ends := make(chan error, 1)
