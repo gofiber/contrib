@@ -932,9 +932,9 @@ func Test_requestHold_SendStream(t *testing.T) {
 	})
 }
 
-// ServeStream answers c with the stream that serve writes, as AGUI and Vercel do with
-// that of a run.
-func ServeStream(
+// serveTestStream answers c with the stream that serve writes, as AGUI and Vercel do
+// with that of a run.
+func serveTestStream(
 	c fiber.Ctx, cfg *StreamConfig[struct{}, struct{}], serve func(ctx context.Context, send func(data []byte) error) error,
 ) error {
 	return serveStream(c, cfg, struct{}{}, nil,
@@ -943,8 +943,8 @@ func ServeStream(
 		})
 }
 
-// WithStreamEndGrace returns cfg with grace as the time that a write to a stalled client may block.
-func WithStreamEndGrace[Deps, A any](cfg StreamConfig[Deps, A], grace time.Duration) StreamConfig[Deps, A] {
+// withStreamEndGrace returns cfg with grace as the time that a write to a stalled client may block.
+func withStreamEndGrace[Deps, A any](cfg StreamConfig[Deps, A], grace time.Duration) StreamConfig[Deps, A] {
 	cfg.grace = grace
 	return cfg
 }

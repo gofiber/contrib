@@ -1,4 +1,4 @@
-package pydanticai_test
+package pydanticai
 
 import (
 	"context"
@@ -17,7 +17,6 @@ import (
 	"github.com/Kludex/pydantic-ai-go/ai/models/fakes"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
-	"github.com/gofiber/contrib/v3/pydanticai"
 	"github.com/gofiber/contrib/v3/pydanticai/internal/agenttest"
 	"github.com/gofiber/contrib/v3/pydanticai/pydanticaitest"
 	"github.com/gofiber/fiber/v3"
@@ -45,7 +44,7 @@ func decodeObject(t *testing.T, body string) map[string]any {
 func Test_Run_ReturnsOutput(t *testing.T) {
 	t.Parallel()
 
-	app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](fakes.NewTestModel())))
+	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel())))
 
 	resp, body := post(t, app, "/ask", runBody)
 	require.Equal(t, fiber.StatusOK, resp.StatusCode)
@@ -62,7 +61,7 @@ func Test_Run_ReturnsOutput(t *testing.T) {
 func Test_Run_StructuredOutput(t *testing.T) {
 	t.Parallel()
 
-	app := newApp("/ask", pydanticai.Run(weatherOutputAgent()))
+	app := newApp("/ask", Run(weatherOutputAgent()))
 
 	_, body := post(t, app, "/ask", runBody)
 	output, err := json.Marshal(decodeObject(t, body)["output"])
@@ -74,13 +73,13 @@ func Test_Run_ConversationID(t *testing.T) {
 	t.Parallel()
 
 	agent := ai.NewAgent[struct{}, string](fakes.NewTestModel())
-	app := newApp("/ask", pydanticai.Run(agent))
+	app := newApp("/ask", Run(agent))
 
 	_, body := post(t, app, "/ask", `{"prompt":"Hello","conversation_id":"conversation-1"}`)
 	require.Equal(t, "conversation-1", decodeObject(t, body)["conversation_id"])
 
 	// Options chosen by the server win over what the client sent.
-	app = newApp("/ask", pydanticai.Run(agent, pydanticai.RunConfig[struct{}, string]{
+	app = newApp("/ask", Run(agent, RunConfig[struct{}, string]{
 		RunOptions: func(fiber.Ctx) ([]ai.RunOption, error) {
 			return []ai.RunOption{ai.WithConversationID("server-chosen")}, nil
 		},
@@ -97,7 +96,7 @@ func Test_Run_DepsOptionsAndContext(t *testing.T) {
 		c.SetContext(context.WithValue(c.Context(), ctxKey{}, "trace-1"))
 		return c.Next()
 	})
-	app.Post("/ask", pydanticai.Run(userAgent(), pydanticai.RunConfig[userDeps, string]{
+	app.Post("/ask", Run(userAgent(), RunConfig[userDeps, string]{
 		Deps: func(c fiber.Ctx) (userDeps, error) {
 			if c.Query("user") == "" {
 				return userDeps{}, fiber.ErrUnauthorized
@@ -127,7 +126,7 @@ func Test_Run_DepsOptionsAndContext(t *testing.T) {
 func Test_Run_RunOptionsError(t *testing.T) {
 	t.Parallel()
 
-	app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.RunConfig[struct{}, string]{
+	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), RunConfig[struct{}, string]{
 		RunOptions: func(fiber.Ctx) ([]ai.RunOption, error) { return nil, fiber.ErrForbidden },
 	}))
 
@@ -161,7 +160,7 @@ func Test_Run_RejectsInvalidRequests(t *testing.T) {
 			t.Parallel()
 
 			app := fiber.New()
-			app.All("/ask", pydanticai.Run(agent))
+			app.All("/ask", Run(agent))
 
 			resp, _ := do(t, app, test.method, "/ask", test.contentType, test.body)
 			require.Equal(t, test.status, resp.StatusCode)
@@ -176,7 +175,7 @@ func Test_Run_RejectsEncodedBodiesBeforeResolvingDeps(t *testing.T) {
 	t.Parallel()
 
 	var resolved atomic.Int32
-	app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.RunConfig[struct{}, string]{
+	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), RunConfig[struct{}, string]{
 		Deps: func(fiber.Ctx) (struct{}, error) {
 			resolved.Add(1)
 			return struct{}{}, nil
@@ -189,7 +188,7 @@ func Test_Run_MaxRequestBytes(t *testing.T) {
 	t.Parallel()
 
 	agent := ai.NewAgent[struct{}, string](fakes.NewTestModel())
-	app := newApp("/ask", pydanticai.Run(agent, pydanticai.RunConfig[struct{}, string]{
+	app := newApp("/ask", Run(agent, RunConfig[struct{}, string]{
 		MaxRequestBytes: int64(len(runBody)),
 	}))
 
@@ -200,7 +199,7 @@ func Test_Run_MaxRequestBytes(t *testing.T) {
 	require.Equal(t, fiber.StatusRequestEntityTooLarge, resp.StatusCode, "a body one byte above the limit is not")
 
 	require.Panics(t, func() {
-		pydanticai.Run(agent, pydanticai.RunConfig[struct{}, string]{MaxRequestBytes: -1})
+		Run(agent, RunConfig[struct{}, string]{MaxRequestBytes: -1})
 	})
 }
 
@@ -208,7 +207,7 @@ func Test_Run_CustomPrompt(t *testing.T) {
 	t.Parallel()
 
 	app := fiber.New()
-	app.Get("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](echoModel()), pydanticai.RunConfig[struct{}, string]{
+	app.Get("/ask", Run(ai.NewAgent[struct{}, string](echoModel()), RunConfig[struct{}, string]{
 		Prompt: func(c fiber.Ctx) (string, error) {
 			if c.Query("q") == "" {
 				return "", fiber.NewError(fiber.StatusBadRequest, "q is required")
@@ -234,7 +233,7 @@ func Test_Run_CustomPromptResolvesDepsFirst(t *testing.T) {
 
 	model, called := unreachableModel()
 	var prompted atomic.Bool
-	app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](model), pydanticai.RunConfig[struct{}, string]{
+	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](model), RunConfig[struct{}, string]{
 		Deps: func(fiber.Ctx) (struct{}, error) { return struct{}{}, fiber.ErrUnauthorized },
 		Prompt: func(fiber.Ctx) (string, error) {
 			prompted.Store(true)
@@ -253,7 +252,7 @@ func Test_Run_CustomPromptOwnsTheRequest(t *testing.T) {
 
 	// A Prompt function replaces every request check of the default path, as documented.
 	app := fiber.New()
-	app.All("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.RunConfig[struct{}, string]{
+	app.All("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), RunConfig[struct{}, string]{
 		Prompt: func(c fiber.Ctx) (string, error) { return string(c.Body()), nil },
 	}))
 
@@ -266,7 +265,7 @@ func Test_Run_CustomPromptOwnsTheRequest(t *testing.T) {
 func Test_Run_CustomRespond(t *testing.T) {
 	t.Parallel()
 
-	app := newApp("/ask", pydanticai.Run(weatherOutputAgent(), pydanticai.RunConfig[struct{}, weather]{
+	app := newApp("/ask", Run(weatherOutputAgent(), RunConfig[struct{}, weather]{
 		Respond: func(c fiber.Ctx, result *ai.RunResult[weather]) error {
 			return c.JSON(fiber.Map{"city": result.Output.City, "requests": result.Usage().Requests})
 		},
@@ -280,7 +279,7 @@ func Test_Run_RespondReadsALargeBody(t *testing.T) {
 	t.Parallel()
 
 	request := `{"prompt":"` + strings.Repeat("a", 128<<10) + `"}`
-	app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.RunConfig[struct{}, string]{
+	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), RunConfig[struct{}, string]{
 		Respond: func(c fiber.Ctx, _ *ai.RunResult[string]) error {
 			return c.SendString(strconv.Itoa(len(c.Body())))
 		},
@@ -296,16 +295,16 @@ func Test_Run_AgentErrorsAreMappedAndHidden(t *testing.T) {
 	secret := errors.New("provider rejected the key sk-secret")
 
 	var log errorLog
-	app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](agenttest.Failing(secret))), log.config())
+	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](agenttest.Failing(secret))), log.config())
 
 	resp, body := post(t, app, "/ask", runBody)
 	require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
 	require.Equal(t, "Internal Server Error", body, "the error of the provider must not reach the client")
 
-	runErr, ok := errors.AsType[*pydanticai.Error](log.err())
+	runErr, ok := errors.AsType[*Error](log.err())
 	require.True(t, ok)
 	require.Equal(t, fiber.StatusInternalServerError, runErr.Code)
-	require.Equal(t, pydanticai.StatusCode(runErr.Err), runErr.Code, "Code is what StatusCode derives from Err")
+	require.Equal(t, StatusCode(runErr.Err), runErr.Code, "Code is what StatusCode derives from Err")
 	require.ErrorIs(t, runErr.Err, secret)
 	require.ErrorIs(t, log.err(), secret)
 	fiberErr, ok := errors.AsType[*fiber.Error](log.err())
@@ -318,7 +317,7 @@ func Test_Run_UsageLimitIsTooManyRequests(t *testing.T) {
 
 	// The tool makes the run need a second model request.
 	var log errorLog
-	app := newApp("/ask", pydanticai.Run(weatherAgent(), pydanticai.RunConfig[struct{}, string]{
+	app := newApp("/ask", Run(weatherAgent(), RunConfig[struct{}, string]{
 		RunOptions: func(fiber.Ctx) ([]ai.RunOption, error) {
 			return []ai.RunOption{ai.WithRunUsageLimits(ai.UsageLimits{RequestLimit: 1})}, nil
 		},
@@ -335,7 +334,7 @@ func Test_Run_Timeout(t *testing.T) {
 	t.Parallel()
 
 	model, _, canceled := agenttest.Blocking()
-	app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](model), pydanticai.RunConfig[struct{}, string]{
+	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](model), RunConfig[struct{}, string]{
 		Timeout: 100 * time.Millisecond,
 	}))
 
@@ -384,7 +383,7 @@ func Test_Run_Shutdown(t *testing.T) {
 
 		model, started, canceled := agenttest.Blocking()
 		ends := make(chan error, 1)
-		app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](model), pydanticai.RunConfig[struct{}, string]{
+		app := newApp("/ask", Run(ai.NewAgent[struct{}, string](model), RunConfig[struct{}, string]{
 			CancelOnShutdown: true,
 			OnRunEnd:         func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
 		}))
@@ -419,7 +418,7 @@ func Test_Run_Shutdown(t *testing.T) {
 				return textResponse("late"), nil
 			}
 		})
-		app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](model)))
+		app := newApp("/ask", Run(ai.NewAgent[struct{}, string](model)))
 		answered := ask(t, app)
 		agenttest.Receive(t, started, "the model call")
 
@@ -441,7 +440,7 @@ func Test_Run_TimeoutDefaults(t *testing.T) {
 			t.Parallel()
 
 			model, deadlines := agenttest.DeadlineProbe()
-			app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](model), pydanticai.RunConfig[struct{}, string]{
+			app := newApp("/ask", Run(ai.NewAgent[struct{}, string](model), RunConfig[struct{}, string]{
 				Timeout: tc.timeout,
 			}))
 
@@ -465,7 +464,7 @@ func Test_Run_DeferredToolCallsAreNotImplemented(t *testing.T) {
 
 		var log errorLog
 		ended := make(chan error, 1)
-		app := newApp("/ask", pydanticai.Run(agent, pydanticai.RunConfig[struct{}, string]{
+		app := newApp("/ask", Run(agent, RunConfig[struct{}, string]{
 			OnRunEnd: func(_ struct{}, _ *ai.RunInfo, err error) { ended <- err },
 		}), log.config())
 
@@ -473,17 +472,17 @@ func Test_Run_DeferredToolCallsAreNotImplemented(t *testing.T) {
 		require.Equal(t, fiber.StatusNotImplemented, resp.StatusCode)
 		require.Equal(t, "Not Implemented", body)
 		require.ErrorContains(t, log.err(), "Not Implemented")
-		runErr, ok := errors.AsType[*pydanticai.Error](log.err())
+		runErr, ok := errors.AsType[*Error](log.err())
 		require.True(t, ok)
 		require.ErrorContains(t, runErr.Err, "AGUI or Vercel")
-		require.Equal(t, pydanticai.StatusCode(runErr.Err), runErr.Code, "Code is what StatusCode derives from Err")
+		require.Equal(t, StatusCode(runErr.Err), runErr.Code, "Code is what StatusCode derives from Err")
 		require.ErrorIs(t, agenttest.Receive(t, ended, "OnRunEnd"), runErr.Err, "OnRunEnd is told why the run failed")
 	})
 
 	t.Run("Respond receives the deferred run", func(t *testing.T) {
 		t.Parallel()
 
-		app := newApp("/ask", pydanticai.Run(agent, pydanticai.RunConfig[struct{}, string]{
+		app := newApp("/ask", Run(agent, RunConfig[struct{}, string]{
 			Respond: func(c fiber.Ctx, result *ai.RunResult[string]) error {
 				deferred := result.Deferred()
 				if deferred == nil {
@@ -502,7 +501,7 @@ func Test_Run_DeferredToolCallsAreNotImplemented(t *testing.T) {
 func Test_Run_Panics(t *testing.T) {
 	t.Parallel()
 
-	require.Panics(t, func() { pydanticai.Run[struct{}, string](nil) })
+	require.Panics(t, func() { Run[struct{}, string](nil) })
 }
 
 // providerError is a provider API failure as ModelAPIError describes it.
@@ -557,7 +556,7 @@ func Test_StatusCode(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, test.status, pydanticai.StatusCode(test.err))
+			require.Equal(t, test.status, StatusCode(test.err))
 		})
 	}
 }
@@ -566,7 +565,7 @@ func Test_Error(t *testing.T) {
 	t.Parallel()
 
 	cause := errors.New("provider rejected the key sk-secret")
-	err := error(&pydanticai.Error{Code: fiber.StatusBadGateway, Err: cause})
+	err := error(&Error{Code: fiber.StatusBadGateway, Err: cause})
 
 	require.Equal(t, "Bad Gateway", err.Error(), "the message must not repeat the cause")
 	require.ErrorIs(t, err, cause)
@@ -575,7 +574,7 @@ func Test_Error(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, fiber.StatusBadGateway, fiberErr.Code)
 
-	runErr, ok := errors.AsType[*pydanticai.Error](fmt.Errorf("handler: %w", err))
+	runErr, ok := errors.AsType[*Error](fmt.Errorf("handler: %w", err))
 	require.True(t, ok)
 	require.Equal(t, cause, runErr.Err)
 
@@ -588,14 +587,14 @@ func Test_Error(t *testing.T) {
 
 	t.Run("does not encode the cause", func(t *testing.T) {
 		t.Parallel()
-		encoded, err := json.Marshal(&pydanticai.Error{Code: fiber.StatusBadGateway, Err: cause})
+		encoded, err := json.Marshal(&Error{Code: fiber.StatusBadGateway, Err: cause})
 		require.NoError(t, err)
 		require.JSONEq(t, `{"code":502}`, string(encoded))
 	})
 
 	t.Run("without a cause", func(t *testing.T) {
 		t.Parallel()
-		err := error(&pydanticai.Error{Code: fiber.StatusNotImplemented})
+		err := error(&Error{Code: fiber.StatusNotImplemented})
 		require.Equal(t, "Not Implemented", err.Error())
 		fiberErr, ok := errors.AsType[*fiber.Error](err)
 		require.True(t, ok)
@@ -608,7 +607,7 @@ func Test_Error_DefaultErrorHandler(t *testing.T) {
 
 	app := fiber.New()
 	app.Get("/", func(fiber.Ctx) error {
-		return &pydanticai.Error{
+		return &Error{
 			Code: fiber.StatusBadGateway,
 			Err:  errors.New("provider rejected the key sk-secret"),
 		}
@@ -633,9 +632,9 @@ func Test_RunOptions_ChooseTheModelPerRequest(t *testing.T) {
 	}
 
 	app := fiber.New()
-	app.Post("/agui", pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{RunOptions: choose}))
-	app.Post("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[struct{}]{RunOptions: choose}))
-	app.Post("/ask", pydanticai.Run(agent, pydanticai.RunConfig[struct{}, string]{RunOptions: choose}))
+	app.Post("/agui", AGUI(agent, AGUIConfig[struct{}]{RunOptions: choose}))
+	app.Post("/chat", Vercel(agent, VercelConfig[struct{}]{RunOptions: choose}))
+	app.Post("/ask", Run(agent, RunConfig[struct{}, string]{RunOptions: choose}))
 
 	for _, plan := range []struct{ header, answer string }{
 		{"", "the model of the agent"},
@@ -657,7 +656,7 @@ func Test_RunOptions_ChooseTheModelPerRequest(t *testing.T) {
 
 func Benchmark_Run(b *testing.B) {
 	app := fiber.New()
-	app.Post("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](streamingModel{1}), pydanticai.RunConfig[struct{}, string]{}))
+	app.Post("/ask", Run(ai.NewAgent[struct{}, string](streamingModel{1}), RunConfig[struct{}, string]{}))
 	handler := app.Handler()
 	b.ReportAllocs()
 	for b.Loop() {
