@@ -17,7 +17,6 @@ import (
 	ai "github.com/Kludex/pydantic-ai-go/ai"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
-	"github.com/gofiber/contrib/v3/pydanticai/internal/agentrun"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/utils/v2"
@@ -209,7 +208,7 @@ func (g streamGuard) WrapRunEventStream(_ context.Context, _ *ai.RunInfo, stream
 			panicked atomic.Pointer[error]
 		)
 		deliver := func(event ai.StreamEvent, err error) bool {
-			defer agentrun.Recover(func(panicErr error) { panicked.CompareAndSwap(nil, &panicErr) })
+			defer recoverPanic(func(panicErr error) { panicked.CompareAndSwap(nil, &panicErr) })
 			return yield(event, err)
 		}
 		for event, err := range stream {
@@ -259,7 +258,7 @@ func (p *protocol[E]) closeStream(send func(data []byte) error) {
 
 // fail sends the error event for err and closes the stream.
 func (p *protocol[E]) fail(send func(data []byte) error, errorMessage func(error) string, err error) {
-	event := p.withMessage(p.failure, agentrun.Text(errorMessage, err))
+	event := p.withMessage(p.failure, clientText(errorMessage, err))
 	p.emit(send, &event)
 	p.closeStream(send)
 }
@@ -321,7 +320,7 @@ func stream[Deps, A, In, E any](
 		c.Set(p.header, p.headerValue)
 	}
 	err := serveStream(c, cfg, request.deps, request.options,
-		func(ctx context.Context, run *agentrun.Run[Deps], options []ai.RunOption, send func([]byte) error) error {
+		func(ctx context.Context, run *supervisedRun[Deps], options []ai.RunOption, send func([]byte) error) error {
 			return relay(ctx, p, func(ctx context.Context, options ...ai.RunOption) iter.Seq2[E, error] {
 				return runStream(ctx, request.input, request.deps, options...)
 			}, options, run, messageFor(cfg.ErrorMessage), send)
@@ -363,11 +362,11 @@ func relay[E, Deps any](
 	p *protocol[E],
 	start func(ctx context.Context, options ...ai.RunOption) iter.Seq2[E, error],
 	options []ai.RunOption,
-	run *agentrun.Run[Deps],
+	run *supervisedRun[Deps],
 	errorMessage func(error) string,
 	send func(data []byte) error,
 ) (ended error) {
-	defer agentrun.Recover(func(panicErr error) {
+	defer recoverPanic(func(panicErr error) {
 		ended = panicErr
 		p.fail(send, errorMessage, panicErr)
 	})
@@ -395,7 +394,7 @@ func relay[E, Deps any](
 			// The adapters put the text of the error in its event: replace it with what
 			// the client may read.
 			if p.failed(event) {
-				event = p.withMessage(event, agentrun.Text(errorMessage, runErr))
+				event = p.withMessage(event, clientText(errorMessage, runErr))
 			}
 		}
 		scratch = event
@@ -440,7 +439,7 @@ func serveStream[Deps, A any](
 	opts *StreamConfig[Deps, A],
 	deps Deps,
 	options []ai.RunOption,
-	serve func(ctx context.Context, run *agentrun.Run[Deps], options []ai.RunOption, send func(data []byte) error) error,
+	serve func(ctx context.Context, run *supervisedRun[Deps], options []ai.RunOption, send func(data []byte) error) error,
 ) error {
 	// A request that a middleware gave up on is never answered, so run nothing. Whoever
 	// still answers it reads the status of the context error, as from Run.
@@ -449,7 +448,7 @@ func serveStream[Deps, A any](
 	}
 
 	// The run outlives the handler: keep the request values, not its cancellation.
-	run, options := agentrun.New(context.WithoutCancel(c.Context()), agentrun.Config[Deps]{
+	run, options := supervise(context.WithoutCancel(c.Context()), supervision[Deps]{
 		Deps:     deps,
 		OnRunEnd: opts.OnRunEnd,
 		Timeout:  opts.Timeout,
@@ -457,7 +456,7 @@ func serveStream[Deps, A any](
 	}, options)
 	hold := newRequestHold(c, c.RequestCtx().Conn(), run, cmp.Or(opts.grace, streamEndGrace), func(err error) {
 		if opts.OnClose != nil {
-			agentrun.Safely("OnClose", func() { opts.OnClose(deps, err) })
+			safely("OnClose", func() { opts.OnClose(deps, err) })
 		}
 	})
 	// fasthttp closes the user values of a request once it is done with the response,
@@ -482,7 +481,7 @@ func serveStream[Deps, A any](
 	return sse.New(config)(hold)
 }
 
-// supervised is the run that a hold serves, as agentrun.Run supervises it.
+// supervised is the run that a hold serves: a supervisedRun, or the fake of a test.
 type supervised interface {
 	Context() context.Context
 	// AfterExpiry calls fn once when the server ends the run, not when it is canceled.
