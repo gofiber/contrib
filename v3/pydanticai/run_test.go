@@ -1070,7 +1070,7 @@ func Test_errShutdown(t *testing.T) {
 }
 
 func Test_safely(t *testing.T) {
-	// Not parallel: CaptureLog replaces the global log.
+	// Not parallel: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	called := false
@@ -1084,7 +1084,7 @@ func Test_safely(t *testing.T) {
 }
 
 func Test_recoverPanic(t *testing.T) {
-	// Not parallel: CaptureLog replaces the global log.
+	// Not parallel: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	t.Run("a panic", func(t *testing.T) {
@@ -1117,7 +1117,7 @@ func Test_recoverPanic(t *testing.T) {
 func itself(err error) string { return err.Error() }
 
 func Test_clientText(t *testing.T) {
-	// Not parallel: CaptureLog replaces the global log.
+	// Not parallel: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	failure := errors.New("provider rejected the key sk-secret")
@@ -1233,7 +1233,7 @@ func Test_supervisedRun(t *testing.T) {
 	})
 
 	t.Run("a panic in a tool", func(t *testing.T) {
-		// Not parallel: CaptureLog replaces the global log.
+		// Not parallel: captureLog replaces the global log.
 		logs := captureLog(t)
 
 		agent := concurrentAgent("explode", "waiting")
@@ -1428,7 +1428,7 @@ func Test_runSupervised(t *testing.T) {
 	})
 
 	t.Run("a panic in a tool outranks the error that it caused", func(t *testing.T) {
-		// Not parallel: CaptureLog replaces the global log.
+		// Not parallel: captureLog replaces the global log.
 		captureLog(t)
 
 		var recorded ends[struct{}]
@@ -1441,7 +1441,7 @@ func Test_runSupervised(t *testing.T) {
 	})
 
 	t.Run("the first panic in a tool is the one that is reported", func(t *testing.T) {
-		// Not parallel: CaptureLog replaces the global log.
+		// Not parallel: captureLog replaces the global log.
 		logs := captureLog(t)
 
 		// The failure of the first tool cancels the run, and the second tool panics when it notices.
@@ -1452,7 +1452,7 @@ func Test_runSupervised(t *testing.T) {
 	})
 
 	t.Run("a panic that the run survived does not explain a later failure", func(t *testing.T) {
-		// Not parallel: CaptureLog replaces the global log.
+		// Not parallel: captureLog replaces the global log.
 		logs := captureLog(t)
 
 		// The agent retries a tool that outlasted its timeout, so the run goes on after the panic.
@@ -1505,7 +1505,7 @@ func Test_runSupervised(t *testing.T) {
 	})
 
 	t.Run("a panic in OnRunEnd is recovered", func(t *testing.T) {
-		// Not parallel: CaptureLog replaces the global log.
+		// Not parallel: captureLog replaces the global log.
 		logs := captureLog(t)
 
 		agent := ai.NewAgent[struct{}, string](answeringModel("hello"))

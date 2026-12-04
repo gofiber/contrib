@@ -1230,7 +1230,7 @@ func Test_AGUI_DepsThatReceiveTheInput(t *testing.T) {
 }
 
 func Test_AGUI_APanicWhileTheRequestIsCheckedEndsTheStreamWithAnError(t *testing.T) {
-	// Not parallel: CaptureLog replaces the global log.
+	// Not parallel: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	var calls atomic.Int32
@@ -1830,7 +1830,7 @@ func Test_AGUI_StringsFromTheRequestSurviveAClientThatLeft(t *testing.T) {
 }
 
 func Test_AGUI_APanicInOnCloseIsRecovered(t *testing.T) {
-	// Not parallel: CaptureLog replaces the global log.
+	// Not parallel: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	called := make(chan struct{}, 2)
@@ -1853,7 +1853,7 @@ func Test_AGUI_APanicInOnCloseIsRecovered(t *testing.T) {
 }
 
 func Test_ARequestWithoutCallbacksLogsNothing(t *testing.T) {
-	// Not parallel: CaptureLog replaces the global log.
+	// Not parallel: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	// A nil callback that was called would panic, which the handlers log.
@@ -1919,7 +1919,7 @@ func requirePanicFails(t *testing.T, protocol streamProtocol[struct{}], agent *a
 
 // The run recovers a panic in a tool, and the handler one in the model.
 func Test_APanicInTheRunEndsTheStreamWithAnError(t *testing.T) {
-	// Not parallel, nor are the subtests: CaptureLog replaces the global log.
+	// Not parallel, nor are the subtests: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	for name, test := range map[string]struct {
@@ -2205,7 +2205,7 @@ func Test_AFailedRunTellsTheClientItsKind(t *testing.T) {
 }
 
 func Test_APanicInErrorMessageEndsTheStreamWithAnError(t *testing.T) {
-	// Not parallel, nor are the subtests: CaptureLog replaces the global log.
+	// Not parallel, nor are the subtests: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	secret := errors.New("provider rejected the key sk-secret")
@@ -2372,7 +2372,7 @@ func Test_Run_OnRunEnd(t *testing.T) {
 }
 
 func Test_OnRunEnd_APanicIsRecovered(t *testing.T) {
-	// Not parallel: CaptureLog replaces the global log.
+	// Not parallel: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	closed := make(chan error, 1)
@@ -2490,7 +2490,7 @@ func Test_ATimeoutAfterTheRunCompletedDoesNotFailIt(t *testing.T) {
 // pydantic-ai-go runs the tool calls of one response on goroutines that nothing guards.
 
 func Test_APanicInAConcurrentToolCallEndsTheRunWithAnError(t *testing.T) {
-	// Not parallel, nor are the subtests: CaptureLog replaces the global log.
+	// Not parallel, nor are the subtests: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	// The panic cancels "waiting", whose error comes first, and still outranks it.
@@ -2704,7 +2704,7 @@ func (panickingResult) MarshalJSON() ([]byte, error) { panic("bug in MarshalJSON
 // With more than one call, the result of a tool is emitted on the goroutine of its call,
 // where the adapter and the encoding of the handler run.
 func Test_APanicWhileHandlingAToolResultEndsTheRunWithAnError(t *testing.T) {
-	// Not parallel, nor are the subtests: CaptureLog replaces the global log.
+	// Not parallel, nor are the subtests: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	// A single call runs on the goroutine of the stream, two on goroutines of their own.
@@ -2734,7 +2734,7 @@ func (*panickingArgs) UnmarshalJSON([]byte) error { panic("bug in UnmarshalJSON"
 // The arguments of a tool call, which the model chooses, are decoded and validated outside
 // the wrapper of the call, on its goroutine when the response has more than one call.
 func Test_APanicWhileValidatingTheArgumentsOfAToolCallEndsTheRunWithAnError(t *testing.T) {
-	// Not parallel, nor are the subtests: CaptureLog replaces the global log.
+	// Not parallel, nor are the subtests: captureLog replaces the global log.
 	logs := captureLog(t)
 
 	kinds := map[string]struct {
@@ -2840,7 +2840,7 @@ func (p *rejectingProcessor) ProcessStreamEvent(_ context.Context, _ *ai.RunInfo
 
 // The guard sits next to the agent, so its loop never sees a consumer that stopped.
 func Test_ACapabilityOfTheApplicationThatEndsTheStreamWhileAToolEmitsLater(t *testing.T) {
-	// Not parallel: a panic would go to the log, which CaptureLog replaces.
+	// Not parallel: a panic would go to the log, which captureLog replaces.
 	logs := captureLog(t)
 
 	stopped, finished := make(chan struct{}), make(chan struct{})
