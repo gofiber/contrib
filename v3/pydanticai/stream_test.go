@@ -2,8 +2,10 @@ package pydanticai
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"os"
 	"runtime"
 	"slices"
 	"strconv"
@@ -27,9 +30,9 @@ import (
 	"github.com/Kludex/pydantic-ai-go/ai/models/fakes"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
-	"github.com/gofiber/contrib/v3/pydanticai/internal/agenttest"
 	"github.com/gofiber/contrib/v3/pydanticai/pydanticaitest"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
@@ -42,8 +45,6 @@ const (
 	aguiBody   = `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"user-1","role":"user","content":"Hello"}]}`
 	vercelBody = `{"trigger":"submit-message","id":"chat-1","messages":[{"id":"user-1","role":"user","parts":[{"type":"text","text":"Hello"}]}]}`
 	runBody    = `{"prompt":"Hello"}`
-
-	observeTimeout = agenttest.ObserveTimeout
 )
 
 // testConfig gives app.Test more than its default second, short for a runner under the race detector.
@@ -491,6 +492,163 @@ func serve(b *testing.B, handler fasthttp.RequestHandler, path, body string) {
 	}
 }
 
+// observeTimeout is how long a test waits for something in the background.
+const observeTimeout = 5 * time.Second
+
+// receive waits for a value from channel or fails the test.
+func receive[T any](t testing.TB, channel <-chan T, what string) T {
+	t.Helper()
+	return receiveWithin(t, channel, what, observeTimeout)
+}
+
+func receiveWithin[T any](t testing.TB, channel <-chan T, what string, timeout time.Duration) T {
+	t.Helper()
+	select {
+	case value := <-channel:
+		return value
+	case <-time.After(timeout):
+	}
+	t.Fatalf("timed out waiting for %s", what)
+	var zero T
+	return zero
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// captureLog sends the log to the returned buffer; the test must not be parallel.
+func captureLog(t testing.TB) *syncBuffer {
+	t.Helper()
+
+	logs := new(syncBuffer)
+	log.SetOutput(logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return logs
+}
+
+func answeringModel(text string) *fakes.FunctionModel {
+	return fakes.NewFunctionModel(func(context.Context, []ai.ModelMessage, ai.ModelRequestParams) (*ai.ModelResponse, error) {
+		return &ai.ModelResponse{Parts: []ai.ResponsePart{ai.TextPart{Content: text}}}, nil
+	})
+}
+
+func failingModel(err error) *fakes.FunctionModel {
+	return fakes.NewFunctionModel(func(context.Context, []ai.ModelMessage, ai.ModelRequestParams) (*ai.ModelResponse, error) {
+		return nil, err
+	})
+}
+
+func panickingModel(value any) *fakes.FunctionModel {
+	return fakes.NewFunctionModel(func(context.Context, []ai.ModelMessage, ai.ModelRequestParams) (*ai.ModelResponse, error) {
+		panic(value)
+	})
+}
+
+// blockingModel waits for its context: started is closed when it is called, and canceled gets the cause.
+func blockingModel() (model *fakes.FunctionModel, started <-chan struct{}, canceled <-chan error) {
+	startedCh := make(chan struct{})
+	canceledCh := make(chan error, 1)
+	var once sync.Once
+	model = fakes.NewFunctionModel(func(
+		ctx context.Context, _ []ai.ModelMessage, _ ai.ModelRequestParams,
+	) (*ai.ModelResponse, error) {
+		once.Do(func() { close(startedCh) })
+		<-ctx.Done()
+		select {
+		case canceledCh <- context.Cause(ctx):
+		default:
+		}
+		return nil, ctx.Err()
+	})
+	return model, startedCh, canceledCh
+}
+
+// runDeadline is the time left to the deadline of a model call, or Set false.
+type runDeadline struct {
+	Left time.Duration
+	Set  bool
+}
+
+// Require fails the test unless the deadline is want away; zero means none.
+func (d runDeadline) Require(t testing.TB, want time.Duration) {
+	t.Helper()
+	switch {
+	case want == 0 && d.Set:
+		t.Fatalf("the context has a deadline in %v, want none", d.Left)
+	case want != 0 && !d.Set:
+		t.Fatalf("the context has no deadline, want one in %v", want)
+	case want != 0 && (d.Left > want || d.Left <= want-observeTimeout):
+		t.Fatalf("the deadline is in %v, want about %v", d.Left, want)
+	}
+}
+
+// deadlineProbe answers "ok" and sends the deadline of its context.
+func deadlineProbe() (model *fakes.FunctionModel, deadlines <-chan runDeadline) {
+	seen := make(chan runDeadline, 1)
+	model = fakes.NewFunctionModel(func(
+		ctx context.Context, _ []ai.ModelMessage, _ ai.ModelRequestParams,
+	) (*ai.ModelResponse, error) {
+		deadline, set := ctx.Deadline()
+		seen <- runDeadline{Left: time.Until(deadline), Set: set}
+		return &ai.ModelResponse{Parts: []ai.ResponsePart{ai.TextPart{Content: "ok"}}}, nil
+	})
+	return model, seen
+}
+
+// toolCallsModel asks for one call of each named tool at once, then answers "done".
+func toolCallsModel(names ...string) *fakes.FunctionModel {
+	return fakes.NewFunctionModel(func(
+		_ context.Context, messages []ai.ModelMessage, _ ai.ModelRequestParams,
+	) (*ai.ModelResponse, error) {
+		for _, message := range messages {
+			if _, ok := message.(ai.ModelResponse); ok {
+				return &ai.ModelResponse{Parts: []ai.ResponsePart{ai.TextPart{Content: "done"}}}, nil
+			}
+		}
+		parts := make([]ai.ResponsePart, len(names))
+		for i, name := range names {
+			parts[i] = ai.ToolCallPart{ToolName: name, Args: json.RawMessage(`{}`), ToolCallID: fmt.Sprintf("call-%d", i)}
+		}
+		return &ai.ModelResponse{Parts: parts}, nil
+	})
+}
+
+// concurrentAgent calls the named tools together: "explode" and "aftershock"
+// (after a cancel) panic, "waiting" waits for its context, "fine" returns.
+func concurrentAgent(names ...string) *ai.Agent[struct{}, string] {
+	agent := ai.NewAgent[struct{}, string](toolCallsModel(names...))
+	ai.AddSimpleTool(agent, "explode", func(context.Context, struct{}) (string, error) {
+		time.Sleep(20 * time.Millisecond) // lets "waiting" start first
+		panic("kaboom in explode")
+	})
+	ai.AddSimpleTool(agent, "aftershock", func(ctx context.Context, _ struct{}) (string, error) {
+		<-ctx.Done()
+		panic("kaboom in aftershock")
+	})
+	ai.AddSimpleTool(agent, "waiting", func(ctx context.Context, _ struct{}) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	})
+	ai.AddSimpleTool(agent, "fine", func(context.Context, struct{}) (string, error) {
+		return "ok", nil
+	})
+	return agent
+}
+
 func withoutTimestamps(events []agui.Event) []agui.Event {
 	for i := range events {
 		events[i].Timestamp = 0
@@ -761,10 +919,10 @@ func Test_Stream_AReplacedResponseGetsBothCallbacks(t *testing.T) {
 				resp, body := post(t, app, protocol.path, protocol.body)
 				require.Equal(t, replacement.status, resp.StatusCode)
 				require.NotContains(t, body, "data:", "the stream was not sent")
-				end := agenttest.Receive(t, ends, "OnRunEnd")
+				end := receive(t, ends, "OnRunEnd")
 				require.Nil(t, end.run, "the run never started")
 				require.ErrorIs(t, end.err, ai.ErrRunCancelled)
-				require.ErrorIs(t, agenttest.Receive(t, closed, "OnClose"), ai.ErrRunCancelled)
+				require.ErrorIs(t, receive(t, closed, "OnClose"), ai.ErrRunCancelled)
 				require.False(t, called.Load(), "the agent ran for a response that was replaced")
 			})
 		}
@@ -805,7 +963,7 @@ func Test_Stream_AgentError(t *testing.T) {
 	t.Parallel()
 
 	secret := errors.New("provider rejected the key sk-secret")
-	agent := ai.NewAgent[struct{}, string](agenttest.Failing(secret))
+	agent := ai.NewAgent[struct{}, string](failingModel(secret))
 
 	for _, protocol := range streamProtocols[struct{}]() {
 		t.Run(protocol.name, func(t *testing.T) {
@@ -820,7 +978,7 @@ func Test_Stream_AgentError(t *testing.T) {
 				require.Equal(t, fiber.StatusOK, resp.StatusCode, "the status is sent before the run starts")
 				require.Equal(t, "Internal Server Error", protocol.failure(t, body))
 				require.NotContains(t, body, "sk-secret", "the error of the provider must not reach the client")
-				require.ErrorIs(t, agenttest.Receive(t, closed, "OnClose"), secret)
+				require.ErrorIs(t, receive(t, closed, "OnClose"), secret)
 			})
 
 			t.Run("ErrorMessage replaces the message", func(t *testing.T) {
@@ -834,7 +992,7 @@ func Test_Stream_AgentError(t *testing.T) {
 				_, body := post(t, newApp(protocol.path, handler), protocol.path, protocol.body)
 				require.Equal(t, "the model failed", protocol.failure(t, body))
 				require.NotContains(t, body, "sk-secret")
-				require.ErrorIs(t, agenttest.Receive(t, closed, "OnClose"), secret, "OnClose still receives the original error")
+				require.ErrorIs(t, receive(t, closed, "OnClose"), secret, "OnClose still receives the original error")
 			})
 
 			t.Run("ErrorMessage can send the error itself", func(t *testing.T) {
@@ -863,7 +1021,7 @@ func Test_Stream_EventThatCannotBeEncoded(t *testing.T) {
 				resp, body := post(t, newApp(protocol.path, handler), protocol.path, protocol.body)
 				require.Equal(t, fiber.StatusOK, resp.StatusCode)
 				require.Equal(t, "Internal Server Error", protocol.failure(t, body))
-				err := agenttest.Receive(t, closed, "OnClose")
+				err := receive(t, closed, "OnClose")
 				require.ErrorContains(t, err, protocol.encodeError)
 				require.ErrorContains(t, err, "cannot encode the payload")
 			})
@@ -895,7 +1053,7 @@ func Test_Stream_OnCloseReceivesTheDeps(t *testing.T) {
 			})
 
 			post(t, newApp(protocol.path, handler), protocol.path+"?user=alice", protocol.body)
-			event := agenttest.Receive(t, closed, "OnClose")
+			event := receive(t, closed, "OnClose")
 			require.NoError(t, event.err)
 			require.Equal(t, userDeps{User: "alice"}, event.deps)
 		})
@@ -909,7 +1067,7 @@ func Test_Stream_Timeout(t *testing.T) {
 		t.Run(protocol.name, func(t *testing.T) {
 			t.Parallel()
 
-			model, _, canceled := agenttest.Blocking()
+			model, _, canceled := blockingModel()
 			closed := make(chan error, 1)
 			handler := protocol.handler(ai.NewAgent[struct{}, string](model), streamConfig[struct{}]{
 				Timeout: 100 * time.Millisecond,
@@ -919,8 +1077,8 @@ func Test_Stream_Timeout(t *testing.T) {
 			resp, body := post(t, newApp(protocol.path, handler), protocol.path, protocol.body)
 			require.Equal(t, fiber.StatusOK, resp.StatusCode)
 			require.Equal(t, protocol.timeoutReason, protocol.canceled(t, body), "the adapter tells a timeout from a cancellation")
-			require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the model call"), context.DeadlineExceeded)
-			require.ErrorIs(t, agenttest.Receive(t, closed, "OnClose"), context.DeadlineExceeded)
+			require.ErrorIs(t, receive(t, canceled, "the cancellation of the model call"), context.DeadlineExceeded)
+			require.ErrorIs(t, receive(t, closed, "OnClose"), context.DeadlineExceeded)
 		})
 	}
 }
@@ -1001,11 +1159,11 @@ func Test_AGUI_ToolsSeeTheRequestContextAndItsCancellation(t *testing.T) {
 	response, closeConnection := openStream(t, listen(t, app)+"/agui", aguiBody)
 	_, ok := pydanticaitest.NewReader(response.Body).NextData()
 	require.True(t, ok)
-	agenttest.Receive(t, started, "the tool call")
+	receive(t, started, "the tool call")
 	closeConnection()
 
-	require.Equal(t, "trace-1", agenttest.Receive(t, seen, "the context value in the tool"))
-	require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the tool call"), context.Canceled)
+	require.Equal(t, "trace-1", receive(t, seen, "the context value in the tool"))
+	require.ErrorIs(t, receive(t, canceled, "the cancellation of the tool call"), context.Canceled)
 }
 
 // receiverDeps are given the state of an AG-UI request, as agui.RunInputReceiver has it.
@@ -1028,7 +1186,7 @@ func Test_AGUI_DepsThatReceiveTheInput(t *testing.T) {
 		t.Parallel()
 
 		var inputs []agui.ForwardedInput
-		agent := ai.NewAgent[receiverDeps, string](agenttest.ToolCalls("report"))
+		agent := ai.NewAgent[receiverDeps, string](toolCallsModel("report"))
 		ai.AddTool(agent, "report", func(_ context.Context, rc *ai.RunContext[receiverDeps], _ struct{}) (string, error) {
 			last := (*rc.Deps.inputs)[len(*rc.Deps.inputs)-1]
 			return "ok", last.Events.EmitCustom("state", last.State)
@@ -1064,7 +1222,7 @@ func Test_AGUI_DepsThatReceiveTheInput(t *testing.T) {
 		resp, stream := post(t, app, "/agui", body)
 		require.Equal(t, fiber.StatusOK, resp.StatusCode)
 		require.Equal(t, "Internal Server Error", aguiFailure(t, stream))
-		end := agenttest.Receive(t, ends, "OnRunEnd")
+		end := receive(t, ends, "OnRunEnd")
 		require.ErrorIs(t, end.err, refused)
 		require.Nil(t, end.run, "the agent did not start the run")
 		require.False(t, called.Load())
@@ -1073,7 +1231,7 @@ func Test_AGUI_DepsThatReceiveTheInput(t *testing.T) {
 
 func Test_AGUI_APanicWhileTheRequestIsCheckedEndsTheStreamWithAnError(t *testing.T) {
 	// Not parallel: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	var calls atomic.Int32
 	model, called := unreachableModel()
@@ -1088,7 +1246,7 @@ func Test_AGUI_APanicWhileTheRequestIsCheckedEndsTheStreamWithAnError(t *testing
 	resp, body := post(t, app, "/agui", aguiBody)
 	require.Equal(t, fiber.StatusOK, resp.StatusCode)
 	require.Equal(t, "Internal Server Error", aguiFailure(t, body))
-	require.ErrorContains(t, agenttest.Receive(t, closed, "OnClose"), "panic in the run: bug in SetAGUIRunInput")
+	require.ErrorContains(t, receive(t, closed, "OnClose"), "panic in the run: bug in SetAGUIRunInput")
 	require.EqualValues(t, 2, calls.Load(), "the check and the run")
 	require.Equal(t, 1, strings.Count(logs.String(), "panic in the run: bug in SetAGUIRunInput"), "logged once")
 	require.False(t, called.Load())
@@ -1544,7 +1702,7 @@ func Test_AGUI_AStreamedBodyThatDoesNotArriveIsABadRequest(t *testing.T) {
 			}
 
 			var failure *fiber.Error
-			require.ErrorAs(t, agenttest.Receive(t, failed, "the error handler"), &failure)
+			require.ErrorAs(t, receive(t, failed, "the error handler"), &failure)
 			require.Equal(t, fiber.StatusBadRequest, failure.Code)
 			require.Equal(t, test.message, failure.Message)
 		})
@@ -1649,9 +1807,9 @@ func Test_AGUI_StringsFromTheRequestSurviveAClientThatLeft(t *testing.T) {
 	require.NoError(t, err)
 	_, ok := pydanticaitest.NewReader(conn).NextData()
 	require.True(t, ok)
-	agenttest.Receive(t, started, "the tool call")
+	receive(t, started, "the tool call")
 	require.NoError(t, conn.Close())
-	agenttest.Receive(t, canceled, "the cancellation of the run") // the heartbeats fail and fasthttp gives up on the response
+	receive(t, canceled, "the cancellation of the run") // the heartbeats fail and fasthttp gives up on the response
 
 	// Other clients make fasthttp reuse what it can.
 	for range 8 {
@@ -1665,7 +1823,7 @@ func Test_AGUI_StringsFromTheRequestSurviveAClientThatLeft(t *testing.T) {
 	}
 
 	close(release)
-	got := agenttest.Receive(t, late, "the tool")
+	got := receive(t, late, "the tool")
 	require.Equal(t, "AAAAAAAAAAAA", got.user, "the dependencies of the run")
 	require.Equal(t, "request-A-0000000001", got.requestID, "the value of the middleware in the context of the run")
 	require.Equal(t, "tenant-A", got.tenant, "the Locals of the request")
@@ -1673,7 +1831,7 @@ func Test_AGUI_StringsFromTheRequestSurviveAClientThatLeft(t *testing.T) {
 
 func Test_AGUI_APanicInOnCloseIsRecovered(t *testing.T) {
 	// Not parallel: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	called := make(chan struct{}, 2)
 	handler := AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
@@ -1687,7 +1845,7 @@ func Test_AGUI_APanicInOnCloseIsRecovered(t *testing.T) {
 	for range 2 {
 		resp, _ := post(t, app, "/agui", aguiBody)
 		require.Equal(t, fiber.StatusOK, resp.StatusCode)
-		agenttest.Receive(t, called, "OnClose")
+		receive(t, called, "OnClose")
 	}
 	require.Eventually(t, func() bool {
 		return strings.Count(logs.String(), "panic in OnClose: bug in OnClose") == 2
@@ -1696,10 +1854,10 @@ func Test_AGUI_APanicInOnCloseIsRecovered(t *testing.T) {
 
 func Test_ARequestWithoutCallbacksLogsNothing(t *testing.T) {
 	// Not parallel: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	// A nil callback that was called would panic, which the handlers log.
-	agent := ai.NewAgent[struct{}, string](agenttest.Answering("hello"))
+	agent := ai.NewAgent[struct{}, string](answeringModel("hello"))
 	for _, test := range []struct {
 		name    string
 		handler fiber.Handler
@@ -1744,8 +1902,8 @@ func requirePanicFails(t *testing.T, protocol streamProtocol[struct{}], agent *a
 	require.Equal(t, fiber.StatusOK, resp.StatusCode)
 	require.Equal(t, "Internal Server Error", protocol.failure(t, body))
 	require.NotContains(t, body, value, "the value of the panic stays on the server")
-	require.ErrorContains(t, agenttest.Receive(t, closed, "OnClose"), "panic in the run: "+value)
-	end := agenttest.Receive(t, ends, "OnRunEnd")
+	require.ErrorContains(t, receive(t, closed, "OnClose"), "panic in the run: "+value)
+	end := receive(t, ends, "OnRunEnd")
 	require.ErrorContains(t, end.err, "panic in the run: "+value)
 	require.NotNil(t, end.run)
 
@@ -1762,14 +1920,14 @@ func requirePanicFails(t *testing.T, protocol streamProtocol[struct{}], agent *a
 // The run recovers a panic in a tool, and the handler one in the model.
 func Test_APanicInTheRunEndsTheStreamWithAnError(t *testing.T) {
 	// Not parallel, nor are the subtests: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	for name, test := range map[string]struct {
 		agent *ai.Agent[struct{}, string]
 		value string
 	}{
 		"a tool":    {panicAgent(), "kaboom"},
-		"the model": {ai.NewAgent[struct{}, string](agenttest.Panicking("model kaboom")), "model kaboom"},
+		"the model": {ai.NewAgent[struct{}, string](panickingModel("model kaboom")), "model kaboom"},
 	} {
 		for _, protocol := range streamProtocols[struct{}]() {
 			t.Run(protocol.name+": "+name, func(t *testing.T) { requirePanicFails(t, protocol, test.agent, test.value) })
@@ -1830,7 +1988,7 @@ func Test_AGUI_RunOutlivesAMiddlewareThatCancelsTheRequestContext(t *testing.T) 
 			require.NotNil(t, last.Outcome)
 			require.Equal(t, "success", last.Outcome.Type)
 			require.Equal(t, "done", pydanticaitest.AGUIText(events))
-			require.NoError(t, agenttest.Receive(t, closed, "OnClose"))
+			require.NoError(t, receive(t, closed, "OnClose"))
 		})
 	}
 }
@@ -1899,7 +2057,7 @@ func Test_ARequestThatATimeoutMiddlewareGaveUpOnStartsNoRun(t *testing.T) {
 			}
 			resp, _ := send(t, app, request)
 			require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
-			require.ErrorIs(t, agenttest.Receive(t, returned, "the handler"), context.DeadlineExceeded)
+			require.ErrorIs(t, receive(t, returned, "the handler"), context.DeadlineExceeded)
 			require.False(t, called.Load(), "the agent ran for a request nobody waits for")
 		})
 	}
@@ -2006,7 +2164,7 @@ func Test_AWriteThatFailsAfterTheRunCompletedDoesNotFailTheStream(t *testing.T) 
 	_, ok := pydanticaitest.NewReader(response.Body).NextData()
 	require.True(t, ok)
 	closeConnection()
-	require.NoError(t, agenttest.Receive(t, closed, "OnClose"))
+	require.NoError(t, receive(t, closed, "OnClose"))
 }
 
 func Test_AFailedRunTellsTheClientItsKind(t *testing.T) {
@@ -2028,7 +2186,7 @@ func Test_AFailedRunTellsTheClientItsKind(t *testing.T) {
 
 			_, body := post(t, newApp(protocol.path, handler), protocol.path, protocol.body)
 			require.Equal(t, "Too Many Requests", protocol.failure(t, body))
-			require.ErrorIs(t, agenttest.Receive(t, closed, "OnClose"), ai.ErrUsageLimitExceeded)
+			require.ErrorIs(t, receive(t, closed, "OnClose"), ai.ErrUsageLimitExceeded)
 		})
 	}
 	t.Run("MCP", func(t *testing.T) {
@@ -2042,13 +2200,13 @@ func Test_AFailedRunTellsTheClientItsKind(t *testing.T) {
 		result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
 		require.True(t, result.IsError)
 		require.Equal(t, "Too Many Requests", mcpResultText(t, result))
-		require.ErrorIs(t, agenttest.Receive(t, ends, "OnRunEnd"), ai.ErrUsageLimitExceeded)
+		require.ErrorIs(t, receive(t, ends, "OnRunEnd"), ai.ErrUsageLimitExceeded)
 	})
 }
 
 func Test_APanicInErrorMessageEndsTheStreamWithAnError(t *testing.T) {
 	// Not parallel, nor are the subtests: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	secret := errors.New("provider rejected the key sk-secret")
 	errorMessage := func(error) string { panic("bug in ErrorMessage") }
@@ -2057,7 +2215,7 @@ func Test_APanicInErrorMessageEndsTheStreamWithAnError(t *testing.T) {
 		closed func(t *testing.T, err error)
 	}{
 		"a failed run": {
-			agent:  func() *ai.Agent[struct{}, string] { return ai.NewAgent[struct{}, string](agenttest.Failing(secret)) },
+			agent:  func() *ai.Agent[struct{}, string] { return ai.NewAgent[struct{}, string](failingModel(secret)) },
 			closed: func(t *testing.T, err error) { require.ErrorIs(t, err, secret) },
 		},
 		"a panic in the run": {
@@ -2081,7 +2239,7 @@ func Test_APanicInErrorMessageEndsTheStreamWithAnError(t *testing.T) {
 				_, body := post(t, newApp(protocol.path, handler), protocol.path, protocol.body)
 				require.Equal(t, "Internal Server Error", protocol.failure(t, body))
 				require.NotContains(t, body, "sk-secret", "the client is not told what ErrorMessage hides")
-				test.closed(t, agenttest.Receive(t, closed, "OnClose"))
+				test.closed(t, receive(t, closed, "OnClose"))
 			})
 		}
 	}
@@ -2111,7 +2269,7 @@ func Test_OnRunEnd_StreamingHandlers(t *testing.T) {
 					OnRunEnd: func(deps userDeps, run *ai.RunInfo, err error) { ends <- runEnd{deps: deps, run: run, err: err} },
 				})
 				post(t, newApp(protocol.path, handler), protocol.path+"?user=alice", body)
-				return agenttest.Receive(t, ends, "OnRunEnd")
+				return receive(t, ends, "OnRunEnd")
 			}
 
 			t.Run("a completed run", func(t *testing.T) {
@@ -2127,7 +2285,7 @@ func Test_OnRunEnd_StreamingHandlers(t *testing.T) {
 
 			t.Run("a failed run", func(t *testing.T) {
 				t.Parallel()
-				end := run(t, ai.NewAgent[userDeps, string](agenttest.Failing(secret)), protocol.body)
+				end := run(t, ai.NewAgent[userDeps, string](failingModel(secret)), protocol.body)
 				require.ErrorIs(t, end.err, secret)
 				require.NotNil(t, end.run, "a run that failed was still started")
 			})
@@ -2140,8 +2298,8 @@ func Test_OnRunEnd_StreamingHandlers(t *testing.T) {
 					OnClose:  func(userDeps, error) { order <- "OnClose" },
 				})
 				post(t, newApp(protocol.path, handler), protocol.path, protocol.body)
-				require.Equal(t, "OnRunEnd", agenttest.Receive(t, order, "the first callback"))
-				require.Equal(t, "OnClose", agenttest.Receive(t, order, "the second callback"))
+				require.Equal(t, "OnRunEnd", receive(t, order, "the first callback"))
+				require.Equal(t, "OnClose", receive(t, order, "the second callback"))
 			})
 		})
 	}
@@ -2163,7 +2321,7 @@ func Test_Run_OnRunEnd(t *testing.T) {
 
 		resp, _ := post(t, app, "/ask?user=alice", runBody)
 		require.Equal(t, fiber.StatusOK, resp.StatusCode)
-		end := agenttest.Receive(t, ends, "OnRunEnd")
+		end := receive(t, ends, "OnRunEnd")
 		require.NoError(t, end.err)
 		require.Equal(t, userDeps{User: "alice"}, end.deps)
 		require.NotNil(t, end.run)
@@ -2174,14 +2332,14 @@ func Test_Run_OnRunEnd(t *testing.T) {
 		t.Parallel()
 
 		ends := make(chan runEnd, 1)
-		app := newApp("/ask", Run(ai.NewAgent[struct{}, string](agenttest.Failing(secret)), RunConfig[struct{}, string]{
+		app := newApp("/ask", Run(ai.NewAgent[struct{}, string](failingModel(secret)), RunConfig[struct{}, string]{
 			OnRunEnd: func(_ struct{}, run *ai.RunInfo, err error) { ends <- runEnd{run: run, err: err} },
 		}))
 
 		resp, body := post(t, app, "/ask", runBody)
 		require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
 		require.NotContains(t, body, "sk-secret")
-		end := agenttest.Receive(t, ends, "OnRunEnd")
+		end := receive(t, ends, "OnRunEnd")
 		require.ErrorIs(t, end.err, secret)
 		require.NotNil(t, end.run)
 	})
@@ -2189,12 +2347,12 @@ func Test_Run_OnRunEnd(t *testing.T) {
 	t.Run("a run that panics", func(t *testing.T) {
 		t.Parallel()
 
-		app, ends, recovered := runBehindRecover(ai.NewAgent[struct{}, string](agenttest.Panicking("model kaboom")))
+		app, ends, recovered := runBehindRecover(ai.NewAgent[struct{}, string](panickingModel("model kaboom")))
 
 		resp, _ := post(t, app, "/ask", runBody)
 		require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
-		require.Equal(t, "model kaboom", agenttest.Receive(t, recovered, "the recover middleware"), "the panic goes on to the recover middleware")
-		end := agenttest.Receive(t, ends, "OnRunEnd")
+		require.Equal(t, "model kaboom", receive(t, recovered, "the recover middleware"), "the panic goes on to the recover middleware")
+		end := receive(t, ends, "OnRunEnd")
 		require.ErrorContains(t, end.err, "panic in the run: model kaboom")
 		require.NotNil(t, end.run)
 	})
@@ -2215,7 +2373,7 @@ func Test_Run_OnRunEnd(t *testing.T) {
 
 func Test_OnRunEnd_APanicIsRecovered(t *testing.T) {
 	// Not parallel: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	closed := make(chan error, 1)
 	handler := AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
@@ -2225,7 +2383,7 @@ func Test_OnRunEnd_APanicIsRecovered(t *testing.T) {
 
 	resp, _ := post(t, newApp("/agui", handler), "/agui", aguiBody)
 	require.Equal(t, fiber.StatusOK, resp.StatusCode)
-	require.NoError(t, agenttest.Receive(t, closed, "OnClose"), "the panic in OnRunEnd does not take OnClose with it")
+	require.NoError(t, receive(t, closed, "OnClose"), "the panic in OnRunEnd does not take OnClose with it")
 	require.Contains(t, logs.String(), "panic in OnRunEnd: bug in OnRunEnd")
 
 	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), RunConfig[struct{}, string]{
@@ -2262,7 +2420,7 @@ func Test_OnRunEnd_ARunThatACapabilityOfTheAgentFailed(t *testing.T) {
 			})
 			post(t, newApp(protocol.path, handler), protocol.path, protocol.body)
 
-			end := agenttest.Receive(t, ends, "OnRunEnd")
+			end := receive(t, ends, "OnRunEnd")
 			require.ErrorIs(t, end.err, blocked)
 			require.NotNil(t, end.run, "the run was started")
 			require.Equal(t, seen.Load(), end.run.RunID)
@@ -2279,7 +2437,7 @@ func Test_OnRunEnd_ARunThatACapabilityOfTheAgentFailed(t *testing.T) {
 		}))
 		post(t, app, "/ask", runBody)
 
-		end := agenttest.Receive(t, ends, "OnRunEnd")
+		end := receive(t, ends, "OnRunEnd")
 		require.ErrorIs(t, end.err, blocked)
 		require.NotNil(t, end.run, "the run was started")
 		require.Equal(t, seen.Load(), end.run.RunID)
@@ -2294,7 +2452,7 @@ type lingeringModel struct {
 }
 
 func newLingeringModel() lingeringModel {
-	return lingeringModel{FunctionModel: agenttest.Answering("done"), closing: make(chan struct{}, 1)}
+	return lingeringModel{FunctionModel: answeringModel("done"), closing: make(chan struct{}, 1)}
 }
 
 func (m lingeringModel) OpenModel(ctx context.Context) (ai.ModelCloseFunc, error) {
@@ -2323,8 +2481,8 @@ func Test_ATimeoutAfterTheRunCompletedDoesNotFailIt(t *testing.T) {
 			})
 			_, body := post(t, newApp(protocol.path, handler), protocol.path, protocol.body)
 			protocol.completed(t, body)
-			require.NoError(t, agenttest.Receive(t, ends, "OnRunEnd"))
-			require.NoError(t, agenttest.Receive(t, closed, "OnClose"))
+			require.NoError(t, receive(t, ends, "OnRunEnd"))
+			require.NoError(t, receive(t, closed, "OnClose"))
 		})
 	}
 }
@@ -2333,11 +2491,11 @@ func Test_ATimeoutAfterTheRunCompletedDoesNotFailIt(t *testing.T) {
 
 func Test_APanicInAConcurrentToolCallEndsTheRunWithAnError(t *testing.T) {
 	// Not parallel, nor are the subtests: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	// The panic cancels "waiting", whose error comes first, and still outranks it.
 	for _, calls := range [][]string{{"explode", "fine"}, {"fine", "explode"}, {"waiting", "explode"}} {
-		agent := agenttest.ConcurrentAgent(calls...)
+		agent := concurrentAgent(calls...)
 		name := strings.Join(calls, ", ")
 
 		for _, protocol := range streamProtocols[struct{}]() {
@@ -2350,7 +2508,7 @@ func Test_APanicInAConcurrentToolCallEndsTheRunWithAnError(t *testing.T) {
 			resp, body := post(t, app, "/ask", runBody)
 			require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
 			require.NotContains(t, body, "kaboom", "the value of the panic stays on the server")
-			end := agenttest.Receive(t, ends, "OnRunEnd")
+			end := receive(t, ends, "OnRunEnd")
 			require.ErrorContains(t, end.err, "panic in the run: kaboom")
 			require.NotNil(t, end.run)
 			// The tool ran on a goroutine that no middleware reaches, and Run recovered the panic.
@@ -2379,7 +2537,7 @@ func Test_AClientThatLeavesWhileToolsRunConcurrently(t *testing.T) {
 		t.Run(protocol.name, func(t *testing.T) {
 			t.Parallel()
 
-			agent := ai.NewAgent[struct{}, string](agenttest.ToolCalls("first", "second"))
+			agent := ai.NewAgent[struct{}, string](toolCallsModel("first", "second"))
 			started := make(chan struct{}, 2)
 			slowTools(agent, started)
 			closed := make(chan error, 1)
@@ -2391,12 +2549,12 @@ func Test_AClientThatLeavesWhileToolsRunConcurrently(t *testing.T) {
 			response, closeConnection := openStream(t, listen(t, app)+protocol.path, protocol.body)
 			_, ok := pydanticaitest.NewReader(response.Body).NextData()
 			require.True(t, ok)
-			agenttest.Receive(t, started, "the first tool call")
-			agenttest.Receive(t, started, "the second tool call")
+			receive(t, started, "the first tool call")
+			receive(t, started, "the second tool call")
 			closeConnection()
 
 			// The tools emit their results after the stream failed, which once ended the process.
-			require.Error(t, agenttest.Receive(t, closed, "OnClose"))
+			require.Error(t, receive(t, closed, "OnClose"))
 		})
 	}
 }
@@ -2415,13 +2573,13 @@ func Test_AnEventThatCannotBeSentWhileToolsRunConcurrently(t *testing.T) {
 		})
 	}
 	// progress emits an event that no protocol can encode.
-	progress := ai.NewAgent[struct{}, string](agenttest.ToolCalls("progress", "slow"))
+	progress := ai.NewAgent[struct{}, string](toolCallsModel("progress", "slow"))
 	ai.AddTool(progress, "progress", func(_ context.Context, rc *ai.RunContext[struct{}], _ struct{}) (string, error) {
 		return "ok", rc.Emit(ai.NewCustomEvent("progress", unencodable{}))
 	})
 	slow(progress)
 	// nan returns a result that neither the AG-UI adapter nor the Vercel handler can encode.
-	nan := ai.NewAgent[struct{}, string](agenttest.ToolCalls("nan", "slow"))
+	nan := ai.NewAgent[struct{}, string](toolCallsModel("nan", "slow"))
 	ai.AddSimpleTool(nan, "nan", func(context.Context, struct{}) (unencodableToolResult, error) {
 		return unencodableToolResult{Value: math.NaN()}, nil
 	})
@@ -2441,7 +2599,7 @@ func Test_AnEventThatCannotBeSentWhileToolsRunConcurrently(t *testing.T) {
 				require.Equal(t, fiber.StatusOK, resp.StatusCode)
 				require.Contains(t, protocol.failure(t, body), "encode")
 				require.Equal(t, 1, strings.Count(body, protocol.errorRecord), body)
-				require.Error(t, agenttest.Receive(t, closed, "OnClose"))
+				require.Error(t, receive(t, closed, "OnClose"))
 			})
 		}
 	}
@@ -2452,7 +2610,7 @@ func Test_AnEventThatCannotBeSentWhileToolsRunConcurrently(t *testing.T) {
 func Test_AnAdapterThatStopsEarlyWhileAToolEmitsLater(t *testing.T) {
 	t.Parallel()
 
-	agent := ai.NewAgent[struct{}, string](agenttest.ToolCalls("nan", "late"))
+	agent := ai.NewAgent[struct{}, string](toolCallsModel("nan", "late"))
 	ai.AddSimpleTool(agent, "nan", func(context.Context, struct{}) (unencodableToolResult, error) {
 		return unencodableToolResult{Value: math.NaN()}, nil
 	})
@@ -2468,14 +2626,14 @@ func Test_AnAdapterThatStopsEarlyWhileAToolEmitsLater(t *testing.T) {
 
 	_, body := post(t, newApp("/agui", handler), "/agui", aguiBody)
 	require.Contains(t, aguiFailure(t, body), "encode tool result", "the failure of the adapter, not a panic")
-	require.NotContains(t, agenttest.Receive(t, closed, "OnClose").Error(), "panic")
+	require.NotContains(t, receive(t, closed, "OnClose").Error(), "panic")
 }
 
 // Each event that reaches the loop that the adapter left would panic, not only the first.
 func Test_AnAdapterThatStopsEarlyWhileToolsEmitManyEventsLater(t *testing.T) {
 	t.Parallel()
 
-	agent := ai.NewAgent[struct{}, string](agenttest.ToolCalls("nan", "late1", "late2"))
+	agent := ai.NewAgent[struct{}, string](toolCallsModel("nan", "late1", "late2"))
 	ai.AddSimpleTool(agent, "nan", func(context.Context, struct{}) (unencodableToolResult, error) {
 		return unencodableToolResult{Value: math.NaN()}, nil
 	})
@@ -2498,10 +2656,10 @@ func Test_AnAdapterThatStopsEarlyWhileToolsEmitManyEventsLater(t *testing.T) {
 
 	_, body := post(t, newApp("/agui", handler), "/agui", aguiBody)
 	require.Contains(t, aguiFailure(t, body), "encode tool result", "the failure of the adapter, not a panic")
-	require.NotContains(t, agenttest.Receive(t, closed, "OnClose").Error(), "panic")
+	require.NotContains(t, receive(t, closed, "OnClose").Error(), "panic")
 	// A panic after the test returned would be lost: wait for the tools.
-	agenttest.Receive(t, finished, "the first late tool")
-	agenttest.Receive(t, finished, "the second late tool")
+	receive(t, finished, "the first late tool")
+	receive(t, finished, "the second late tool")
 }
 
 // A run that outlives its stream spends tokens, and repeats the side effects of its tools.
@@ -2534,7 +2692,7 @@ func Test_ARunStopsWhenItsStreamFailed(t *testing.T) {
 
 	_, body := post(t, newApp("/agui", handler), "/agui", aguiBody)
 	require.Contains(t, aguiFailure(t, body), "encode")
-	require.Error(t, agenttest.Receive(t, closed, "OnClose"))
+	require.Error(t, receive(t, closed, "OnClose"))
 	require.Never(t, func() bool { return modelCalls.Load() > 1 }, 300*time.Millisecond, 10*time.Millisecond,
 		"the run went on after its stream failed")
 }
@@ -2547,11 +2705,11 @@ func (panickingResult) MarshalJSON() ([]byte, error) { panic("bug in MarshalJSON
 // where the adapter and the encoding of the handler run.
 func Test_APanicWhileHandlingAToolResultEndsTheRunWithAnError(t *testing.T) {
 	// Not parallel, nor are the subtests: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	// A single call runs on the goroutine of the stream, two on goroutines of their own.
 	for _, calls := range [][]string{{"report"}, {"report", "fine"}, {"fine", "report"}} {
-		agent := ai.NewAgent[struct{}, string](agenttest.ToolCalls(calls...))
+		agent := ai.NewAgent[struct{}, string](toolCallsModel(calls...))
 		ai.AddSimpleTool(agent, "report", func(context.Context, struct{}) (panickingResult, error) {
 			return panickingResult{}, nil
 		})
@@ -2577,7 +2735,7 @@ func (*panickingArgs) UnmarshalJSON([]byte) error { panic("bug in UnmarshalJSON"
 // the wrapper of the call, on its goroutine when the response has more than one call.
 func Test_APanicWhileValidatingTheArgumentsOfAToolCallEndsTheRunWithAnError(t *testing.T) {
 	// Not parallel, nor are the subtests: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	kinds := map[string]struct {
 		cause string
@@ -2594,7 +2752,7 @@ func Test_APanicWhileValidatingTheArgumentsOfAToolCallEndsTheRunWithAnError(t *t
 	}
 	for kind, test := range kinds {
 		for _, calls := range [][]string{{"checked"}, {"checked", "fine"}} {
-			agent := ai.NewAgent[struct{}, string](agenttest.ToolCalls(calls...))
+			agent := ai.NewAgent[struct{}, string](toolCallsModel(calls...))
 			test.add(agent)
 			ai.AddSimpleTool(agent, "fine", func(context.Context, struct{}) (string, error) { return "ok", nil })
 			name := kind + ": " + strings.Join(calls, ", ")
@@ -2609,7 +2767,7 @@ func Test_APanicWhileValidatingTheArgumentsOfAToolCallEndsTheRunWithAnError(t *t
 				resp, body := post(t, app, "/ask", runBody)
 				require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
 				require.Equal(t, "Internal Server Error", body, "the value of the panic stays on the server")
-				require.ErrorContains(t, agenttest.Receive(t, ends, "OnRunEnd").err, "panic in the run: "+test.cause)
+				require.ErrorContains(t, receive(t, ends, "OnRunEnd").err, "panic in the run: "+test.cause)
 				require.Empty(t, recovered, "Run recovered the panic, not the recover middleware")
 			})
 
@@ -2622,7 +2780,7 @@ func Test_APanicWhileValidatingTheArgumentsOfAToolCallEndsTheRunWithAnError(t *t
 				result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
 				require.True(t, result.IsError)
 				require.Equal(t, "Internal Server Error", mcpResultText(t, result))
-				require.ErrorContains(t, agenttest.Receive(t, ends, "OnRunEnd").err, "panic in the run: "+test.cause)
+				require.ErrorContains(t, receive(t, ends, "OnRunEnd").err, "panic in the run: "+test.cause)
 			})
 		}
 	}
@@ -2637,7 +2795,7 @@ func Test_ARunThatAToolCanceledEndsWithoutAnError(t *testing.T) {
 		t.Run(protocol.name, func(t *testing.T) {
 			t.Parallel()
 
-			agent := ai.NewAgent[userDeps, string](agenttest.ToolCalls("stop"))
+			agent := ai.NewAgent[userDeps, string](toolCallsModel("stop"))
 			ai.AddTool(agent, "stop", func(_ context.Context, rc *ai.RunContext[userDeps], _ struct{}) (string, error) {
 				rc.Cancel()
 				return "", nil
@@ -2654,8 +2812,8 @@ func Test_ARunThatAToolCanceledEndsWithoutAnError(t *testing.T) {
 			protocol.canceled(t, body)
 
 			// So do the callbacks: the guard cancels the relay when the adapter stops, which is not why the run ended.
-			require.NoError(t, agenttest.Receive(t, closed, "OnClose").err, "a run that a tool canceled ended normally")
-			end := agenttest.Receive(t, ends, "OnRunEnd")
+			require.NoError(t, receive(t, closed, "OnClose").err, "a run that a tool canceled ended normally")
+			end := receive(t, ends, "OnRunEnd")
 			require.NoError(t, end.err)
 			require.NotNil(t, end.run)
 		})
@@ -2683,10 +2841,10 @@ func (p *rejectingProcessor) ProcessStreamEvent(_ context.Context, _ *ai.RunInfo
 // The guard sits next to the agent, so its loop never sees a consumer that stopped.
 func Test_ACapabilityOfTheApplicationThatEndsTheStreamWhileAToolEmitsLater(t *testing.T) {
 	// Not parallel: a panic would go to the log, which CaptureLog replaces.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	stopped, finished := make(chan struct{}), make(chan struct{})
-	agent := ai.NewAgent[struct{}, string](agenttest.ToolCalls("fast", "late"))
+	agent := ai.NewAgent[struct{}, string](toolCallsModel("fast", "late"))
 	ai.AddSimpleTool(agent, "fast", func(context.Context, struct{}) (string, error) { return "ok", nil })
 	ai.AddTool(agent, "late", func(_ context.Context, rc *ai.RunContext[struct{}], _ struct{}) (string, error) {
 		defer close(finished)
@@ -2706,8 +2864,8 @@ func Test_ACapabilityOfTheApplicationThatEndsTheStreamWhileAToolEmitsLater(t *te
 	_, body := post(t, newApp("/agui", handler), "/agui", aguiBody)
 	require.Equal(t, "rejected by the application", aguiFailure(t, body))
 	require.Equal(t, 1, strings.Count(body, `"RUN_ERROR"`), "the failure is told once")
-	require.ErrorIs(t, agenttest.Receive(t, closed, "OnClose"), errRejected)
-	agenttest.Receive(t, finished, "the late tool") // a panic after the test returned would be lost
+	require.ErrorIs(t, receive(t, closed, "OnClose"), errRejected)
+	receive(t, finished, "the late tool") // a panic after the test returned would be lost
 	require.NotContains(t, logs.String(), "panic")
 }
 
@@ -2718,7 +2876,7 @@ func Test_CancelOnShutdown(t *testing.T) {
 		t.Run(protocol.name, func(t *testing.T) {
 			t.Parallel()
 
-			model, started, canceled := agenttest.Blocking()
+			model, started, canceled := blockingModel()
 			closed := make(chan error, 1)
 			app := newApp(protocol.path, protocol.handler(ai.NewAgent[struct{}, string](model), streamConfig[struct{}]{
 				CancelOnShutdown: true,
@@ -2728,15 +2886,15 @@ func Test_CancelOnShutdown(t *testing.T) {
 			scanner := pydanticaitest.NewReader(response.Body)
 			_, ok := scanner.NextData()
 			require.True(t, ok)
-			agenttest.Receive(t, started, "the model call")
+			receive(t, started, "the model call")
 
 			// The run does not end on its own, so a shutdown that waits for it takes the whole timeout.
 			begin := time.Now()
 			require.NoError(t, app.ShutdownWithTimeout(10*time.Second))
 			require.Less(t, time.Since(begin), 5*time.Second, "the shutdown waited for the run")
 
-			require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the model call"), ai.ErrRunCancelled)
-			require.ErrorIs(t, agenttest.Receive(t, closed, "OnClose"), ai.ErrRunCancelled)
+			require.ErrorIs(t, receive(t, canceled, "the cancellation of the model call"), ai.ErrRunCancelled)
+			require.ErrorIs(t, receive(t, closed, "OnClose"), ai.ErrRunCancelled)
 
 			// The client gets the end of the stream, not a broken connection.
 			records := drain(scanner)
@@ -2759,20 +2917,20 @@ func Test_CancelOnShutdown_ARunThatEndsFirst(t *testing.T) {
 	response, _ := openStream(t, listen(t, app)+"/agui", aguiBody)
 	events := pydanticaitest.AGUIEvents(t, response.Body)
 	require.Equal(t, agui.EventRunFinished, events[len(events)-1].Type)
-	require.NoError(t, agenttest.Receive(t, closed, "OnClose"))
+	require.NoError(t, receive(t, closed, "OnClose"))
 }
 
 func Test_ShutdownWaitsForARunByDefault(t *testing.T) {
 	t.Parallel()
 
-	model, started, canceled := agenttest.Blocking()
+	model, started, canceled := blockingModel()
 	app := newApp("/agui", AGUI(ai.NewAgent[struct{}, string](model), AGUIConfig[struct{}]{
 		HeartbeatInterval: 20 * time.Millisecond, // notices the client that leaves at the end
 	}))
 	response, closeConnection := openStream(t, listen(t, app)+"/agui", aguiBody)
 	_, ok := pydanticaitest.NewReader(response.Body).NextData()
 	require.True(t, ok)
-	agenttest.Receive(t, started, "the model call")
+	receive(t, started, "the model call")
 
 	require.ErrorIs(t, app.ShutdownWithTimeout(200*time.Millisecond), context.DeadlineExceeded)
 	select {
@@ -2782,7 +2940,7 @@ func Test_ShutdownWaitsForARunByDefault(t *testing.T) {
 	}
 
 	closeConnection()
-	require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the model call"), context.Canceled)
+	require.ErrorIs(t, receive(t, canceled, "the cancellation of the model call"), context.Canceled)
 }
 
 func Test_CancelOnShutdownDoesNotWaitForAClientThatStoppedReading(t *testing.T) {
@@ -2801,7 +2959,7 @@ func Test_CancelOnShutdownDoesNotWaitForAClientThatStoppedReading(t *testing.T) 
 	begin := time.Now()
 	require.NoError(t, app.ShutdownWithTimeout(10*time.Second))
 	require.Less(t, time.Since(begin), 5*time.Second, "the shutdown waited for the client")
-	require.Error(t, agenttest.Receive(t, closed, "OnClose"))
+	require.Error(t, receive(t, closed, "OnClose"))
 }
 
 func Test_AShutdownAfterTheRunCompletedDoesNotFailIt(t *testing.T) {
@@ -2814,14 +2972,14 @@ func Test_AShutdownAfterTheRunCompletedDoesNotFailIt(t *testing.T) {
 		OnClose:          func(_ struct{}, err error) { closed <- err },
 	}))
 	response, _ := openStream(t, listen(t, app)+"/agui", aguiBody)
-	agenttest.Receive(t, model.closing, "the close of the model")
+	receive(t, model.closing, "the close of the model")
 	require.NoError(t, app.ShutdownWithTimeout(observeTimeout))
 
 	events := pydanticaitest.AGUIEvents(t, response.Body)
 	last := events[len(events)-1]
 	require.Equal(t, agui.EventRunFinished, last.Type)
 	require.NotNil(t, last.Outcome, "the client was told that the run completed")
-	require.NoError(t, agenttest.Receive(t, closed, "OnClose"))
+	require.NoError(t, receive(t, closed, "OnClose"))
 }
 
 // A RequestCtx that no fasthttp.Server serves, as tests build one, gets the whole stream.
@@ -2847,7 +3005,7 @@ func Test_ARequestCtxWithoutAServer(t *testing.T) {
 			require.Equal(t, fiber.StatusOK, ctx.Response.StatusCode())
 			events := aguiEvents(t, string(ctx.Response.Body()))
 			require.Equal(t, agui.EventRunFinished, events[len(events)-1].Type)
-			require.NoError(t, agenttest.Receive(t, closed, "OnClose"))
+			require.NoError(t, receive(t, closed, "OnClose"))
 		})
 
 		t.Run(fmt.Sprintf("Vercel, CancelOnShutdown: %v", cancelOnShutdown), func(t *testing.T) {
@@ -2955,7 +3113,7 @@ func Test_AGUI_StreamsThroughCompress(t *testing.T) {
 	close(release)
 	require.Contains(t, strings.Join(drain(scanner), ""), `"type":"RUN_FINISHED"`)
 	// Closing the compressed body closes the body of the handler, which ends the hold.
-	require.NoError(t, agenttest.Receive(t, closed, "OnClose"))
+	require.NoError(t, receive(t, closed, "OnClose"))
 }
 
 func Test_ClosedSocketCancelsRun(t *testing.T) {
@@ -2965,7 +3123,7 @@ func Test_ClosedSocketCancelsRun(t *testing.T) {
 		t.Run(protocol.name, func(t *testing.T) {
 			t.Parallel()
 
-			model, started, canceled := agenttest.Blocking()
+			model, started, canceled := blockingModel()
 			closed, ends := make(chan error, 1), make(chan runEnd, 1)
 			handler := protocol.handler(ai.NewAgent[userDeps, string](model), streamConfig[userDeps]{
 				Deps:              userFromQuery,
@@ -2980,14 +3138,14 @@ func Test_ClosedSocketCancelsRun(t *testing.T) {
 			record, ok := pydanticaitest.NewReader(response.Body).NextData()
 			require.True(t, ok)
 			require.Contains(t, record, protocol.startRecord)
-			agenttest.Receive(t, started, "the model call")
+			receive(t, started, "the model call")
 
 			closeConnection()
 
-			require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the model call"), context.Canceled)
-			require.Error(t, agenttest.Receive(t, closed, "OnClose"))
+			require.ErrorIs(t, receive(t, canceled, "the cancellation of the model call"), context.Canceled)
+			require.Error(t, receive(t, closed, "OnClose"))
 			// The run was canceled, and what it used so far is still reported.
-			end := agenttest.Receive(t, ends, "OnRunEnd")
+			end := receive(t, ends, "OnRunEnd")
 			require.Error(t, end.err)
 			require.Equal(t, userDeps{User: "alice"}, end.deps)
 			require.NotNil(t, end.run)
@@ -2999,7 +3157,7 @@ func Test_ClosedSocketCancelsRun(t *testing.T) {
 func Test_AGUI_ClosedSocketCancelsRunBehindCompress(t *testing.T) {
 	t.Parallel()
 
-	model, started, canceled := agenttest.Blocking()
+	model, started, canceled := blockingModel()
 	closed := make(chan error, 1)
 	app := fiber.New()
 	app.Use(compress.New())
@@ -3016,12 +3174,12 @@ func Test_AGUI_ClosedSocketCancelsRunBehindCompress(t *testing.T) {
 	record, ok := pydanticaitest.NewReader(reader).NextData()
 	require.True(t, ok)
 	require.Contains(t, record, `"type":"RUN_STARTED"`)
-	agenttest.Receive(t, started, "the model call")
+	receive(t, started, "the model call")
 
 	closeConnection()
 
-	require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the model call"), context.Canceled)
-	require.Error(t, agenttest.Receive(t, closed, "OnClose"))
+	require.ErrorIs(t, receive(t, canceled, "the cancellation of the model call"), context.Canceled)
+	require.Error(t, receive(t, closed, "OnClose"))
 }
 
 // smallBuffers makes the writes to a client that does not read block soon.
@@ -3116,7 +3274,7 @@ func Test_ARewrittenResponseOfAnAbandonedRequestLeavesItsConnectionAlone(t *test
 	require.Equal(t, fiber.StatusServiceUnavailable, status(fmt.Sprintf(
 		"POST /agui HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
 		len(aguiBody), aguiBody)))
-	require.ErrorIs(t, agenttest.Receive(t, closed, "OnClose"), ai.ErrRunCancelled)
+	require.ErrorIs(t, receive(t, closed, "OnClose"), ai.ErrRunCancelled)
 
 	// Timeout ends the run now, and nothing of its stream is written to a client that could have stopped reading.
 	time.Sleep(timeout + 10*grace)
@@ -3137,8 +3295,8 @@ func Test_TimeoutEndsAStreamWhoseClientStoppedReading(t *testing.T) {
 
 	// The run is stuck in a write that its context does not reach, until the grace closes the connection.
 	postAndStopReading(t, app, "/agui", aguiBody)
-	require.Error(t, agenttest.Receive(t, ends, "OnRunEnd"))
-	require.Error(t, agenttest.Receive(t, closed, "OnClose"))
+	require.Error(t, receive(t, ends, "OnRunEnd"))
+	require.Error(t, receive(t, closed, "OnClose"))
 }
 
 // stallingListener blocks every write after the first until the connection is closed.
@@ -3206,7 +3364,7 @@ func Test_CompressKeepsTheCutOfAClientThatStoppedReading(t *testing.T) {
 			require.NoError(t, err)
 
 			// The run is over, and the server is stuck writing the end of the stream.
-			require.NoError(t, agenttest.Receive(t, closed, "OnClose"), "the run completed")
+			require.NoError(t, receive(t, closed, "OnClose"), "the run completed")
 			if shutdown {
 				require.NoError(t, app.ShutdownWithTimeout(observeTimeout), "the shutdown waited for the client")
 			}
@@ -3240,7 +3398,7 @@ func Test_TimeoutLeavesTheClientOfARunThatIsSlowToEnd(t *testing.T) {
 	last := events[len(events)-1]
 	require.Equal(t, agui.EventRunFinished, last.Type)
 	require.Nil(t, last.Outcome, "the run timed out")
-	require.ErrorIs(t, agenttest.Receive(t, closed, "OnClose"), context.DeadlineExceeded)
+	require.ErrorIs(t, receive(t, closed, "OnClose"), context.DeadlineExceeded)
 }
 
 func Test_AConnectionServesTheNextRequestAfterAStreamThatTimedOut(t *testing.T) {
@@ -3493,7 +3651,7 @@ func Test_requestHold_cut(t *testing.T) {
 
 		h, run, conn := newTestHold(10 * time.Millisecond)
 		h.expire()
-		require.Eventually(t, func() bool { return run.recorded() == "cancel" }, agenttest.ObserveTimeout, time.Millisecond,
+		require.Eventually(t, func() bool { return run.recorded() == "cancel" }, observeTimeout, time.Millisecond,
 			"the run lets go of its timers")
 		h.mu.Lock()
 		rearmed := h.check.Stop()
@@ -3509,13 +3667,13 @@ func Test_requestHold_cut(t *testing.T) {
 		h, run, conn := newTestHold(10 * time.Millisecond)
 		t.Cleanup(h.finish)
 		h.expire()
-		require.Eventually(t, func() bool { return run.recorded() == "cancel" }, agenttest.ObserveTimeout, time.Millisecond)
+		require.Eventually(t, func() bool { return run.recorded() == "cancel" }, observeTimeout, time.Millisecond)
 
 		// The client stops reading what fasthttp then reads of the stream.
 		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: h}
 		_, err := body.Read(make([]byte, 16))
 		require.NoError(t, err)
-		require.Eventually(t, conn.closed.Load, agenttest.ObserveTimeout, time.Millisecond,
+		require.Eventually(t, conn.closed.Load, observeTimeout, time.Millisecond,
 			"the connection of a client that stopped reading is closed after all")
 	})
 
@@ -3562,7 +3720,7 @@ func Test_requestHold_release(t *testing.T) {
 			close(released)
 		}()
 
-		agenttest.Receive(t, run.Context().Done(), "the run to be canceled") // first, so that it can return
+		receive(t, run.Context().Done(), "the run to be canceled") // first, so that it can return
 		select {
 		case <-released:
 			t.Fatal("the hold let go of the request while the run was still running")
@@ -3570,7 +3728,7 @@ func Test_requestHold_release(t *testing.T) {
 		}
 
 		hold.streamEnded(nil)
-		agenttest.Receive(t, released, "the release to return")
+		receive(t, released, "the release to return")
 		require.Equal(t, "cancel, end ok, close ok", run.recorded())
 	})
 
@@ -3590,7 +3748,7 @@ func Test_requestHold_expiry(t *testing.T) {
 	hold.stampWrite(time.Hour) // a write to a client that stopped reading
 
 	run.expire(t) // the server ended the run
-	require.Eventually(t, conn.closed.Load, agenttest.ObserveTimeout, time.Millisecond)
+	require.Eventually(t, conn.closed.Load, observeTimeout, time.Millisecond)
 }
 
 func Test_holdingBody_Read(t *testing.T) {
@@ -3650,7 +3808,7 @@ func Test_holdingBody_Close(t *testing.T) {
 		require.Equal(t, "end ok, close ok", run.recorded(), "Close ends the run")
 		require.False(t, run.stopped.Load(), "the server can still end the run")
 		require.NotZero(t, hold.writing.Load(), "the rest of the response is being written")
-		require.Eventually(t, conn.closed.Load, agenttest.ObserveTimeout, time.Millisecond,
+		require.Eventually(t, conn.closed.Load, observeTimeout, time.Millisecond,
 			"the connection of a client that stopped reading is closed")
 	})
 
@@ -3663,9 +3821,9 @@ func Test_holdingBody_Close(t *testing.T) {
 		closed := make(chan error, 1)
 		go func() { closed <- body.Close() }()
 
-		agenttest.Receive(t, run.Context().Done(), "the run to be canceled")
+		receive(t, run.Context().Done(), "the run to be canceled")
 		hold.streamEnded(nil)
-		require.NoError(t, agenttest.Receive(t, closed, "Close"))
+		require.NoError(t, receive(t, closed, "Close"))
 		require.Equal(t, "cancel, end ok, close ok", run.recorded())
 	})
 
@@ -3700,7 +3858,7 @@ func Test_holdingBody_Close(t *testing.T) {
 		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
 
 		// Nothing will report the end of a stream that never starts.
-		require.NoError(t, agenttest.Receive(t, func() chan error {
+		require.NoError(t, receive(t, func() chan error {
 			closed := make(chan error, 1)
 			go func() { closed <- body.Close() }()
 			return closed
@@ -3839,7 +3997,7 @@ func Test_requestHold_SendStream(t *testing.T) {
 		// fasthttp closes the response as it drops it, with nothing read.
 		closed := make(chan error, 1)
 		go func() { closed <- c.RequestCtx().Response.CloseBodyStream() }()
-		require.NoError(t, agenttest.Receive(t, closed, "the body to be closed"))
+		require.NoError(t, receive(t, closed, "the body to be closed"))
 		require.Equal(t, "end "+text(errStreamFailed)+", close "+text(errStreamFailed)+", cancel", run.recorded())
 	})
 

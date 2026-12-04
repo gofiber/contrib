@@ -26,7 +26,6 @@ import (
 	"github.com/Kludex/pydantic-ai-go/ai/models/openai"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
-	"github.com/gofiber/contrib/v3/pydanticai/internal/agenttest"
 	"github.com/gofiber/contrib/v3/pydanticai/pydanticaitest"
 	"github.com/gofiber/fiber/v3"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -343,12 +342,12 @@ func Test_MCP_ASessionThatAllRequestsShare(t *testing.T) {
 	response, _ := openStream(t, listen(t, app)+"/agui", aguiBody)
 	_, ok := pydanticaitest.NewReader(response.Body).NextData()
 	require.True(t, ok)
-	agenttest.Receive(t, catalog.searching, "the tool call")
+	receive(t, catalog.searching, "the tool call")
 
 	begin := time.Now()
 	require.NoError(t, app.ShutdownWithTimeout(10*time.Second))
 	require.Less(t, time.Since(begin), 5*time.Second, "the shutdown waited for the run")
-	require.ErrorIs(t, agenttest.Receive(t, closed, "OnClose"), ai.ErrRunCancelled)
+	require.ErrorIs(t, receive(t, closed, "OnClose"), ai.ErrRunCancelled)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -667,7 +666,7 @@ func mcpApp(handler fiber.Handler) *fiber.App {
 func Test_MCPHandler_RunsTheAgent(t *testing.T) {
 	t.Parallel()
 
-	agent := ai.NewAgent[struct{}, string](agenttest.Answering("Paris."))
+	agent := ai.NewAgent[struct{}, string](answeringModel("Paris."))
 	session := mcpConnect(t, mcpServe(t, mcpApp(MCP(agent))), "")
 
 	ctx, cancel := context.WithTimeout(context.Background(), observeTimeout)
@@ -700,7 +699,7 @@ func Test_MCPHandler_RunsTheAgent(t *testing.T) {
 func Test_MCPHandler_Identity(t *testing.T) {
 	t.Parallel()
 
-	agent := ai.NewAgent[struct{}, string](agenttest.Answering("ok"), ai.WithAgentName("support"))
+	agent := ai.NewAgent[struct{}, string](answeringModel("ok"), ai.WithAgentName("support"))
 
 	t.Run("the name of the agent", func(t *testing.T) {
 		t.Parallel()
@@ -787,7 +786,7 @@ func Test_MCPHandler_Output(t *testing.T) {
 		result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
 		require.True(t, result.IsError)
 		require.Equal(t, "Internal Server Error", mcpResultText(t, result))
-		require.NoError(t, agenttest.Receive(t, ends, "OnRunEnd"), "the run had completed")
+		require.NoError(t, receive(t, ends, "OnRunEnd"), "the run had completed")
 	})
 
 	t.Run("ErrorMessage applies to an output that cannot be encoded", func(t *testing.T) {
@@ -1010,7 +1009,7 @@ func Test_MCPHandler_RunOptions(t *testing.T) {
 func Test_MCPHandler_FailedCallbacksAnswerTheRequest(t *testing.T) {
 	t.Parallel()
 
-	agent := ai.NewAgent[struct{}, string](agenttest.Answering("ok"))
+	agent := ai.NewAgent[struct{}, string](answeringModel("ok"))
 	for name, config := range map[string]MCPConfig[struct{}]{
 		"Deps": {Deps: func(fiber.Ctx) (struct{}, error) { return struct{}{}, fiber.ErrForbidden }},
 		"RunOptions": {RunOptions: func(fiber.Ctx) ([]ai.RunOption, error) {
@@ -1031,7 +1030,7 @@ func Test_MCPHandler_Next(t *testing.T) {
 	t.Parallel()
 
 	app := fiber.New()
-	app.All("/mcp", MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")), MCPConfig[struct{}]{
+	app.All("/mcp", MCP(ai.NewAgent[struct{}, string](answeringModel("ok")), MCPConfig[struct{}]{
 		Next: func(c fiber.Ctx) bool { return c.Get("X-Skip") != "" },
 	}), func(c fiber.Ctx) error {
 		return c.SendString("skipped")
@@ -1047,7 +1046,7 @@ func Test_MCPHandler_Panics(t *testing.T) {
 	t.Parallel()
 
 	require.Panics(t, func() { MCP[struct{}, string](nil) })
-	agent := ai.NewAgent[struct{}, string](agenttest.Answering("ok"))
+	agent := ai.NewAgent[struct{}, string](answeringModel("ok"))
 	for _, name := range []string{"has space", "", strings.Repeat("a", 129), "ask?"} {
 		if name == "" {
 			require.NotPanics(t, func() { MCP(agent, MCPConfig[struct{}]{Tool: name}) }, "the default")
@@ -1067,7 +1066,7 @@ func Test_MCPHandler_Errors(t *testing.T) {
 		t.Parallel()
 
 		ends := make(chan error, 1)
-		agent := ai.NewAgent[struct{}, string](agenttest.Failing(secret))
+		agent := ai.NewAgent[struct{}, string](failingModel(secret))
 		app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 			OnRunEnd: func(_ struct{}, run *ai.RunInfo, err error) {
 				if run != nil {
@@ -1078,14 +1077,14 @@ func Test_MCPHandler_Errors(t *testing.T) {
 		result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
 		require.True(t, result.IsError, "the model of the client can read the error")
 		require.Equal(t, "Internal Server Error", mcpResultText(t, result), "the kind of failure, and none of its details")
-		require.ErrorIs(t, agenttest.Receive(t, ends, "OnRunEnd"), secret)
+		require.ErrorIs(t, receive(t, ends, "OnRunEnd"), secret)
 	})
 
 	t.Run("ErrorMessage decides what the client reads", func(t *testing.T) {
 		t.Parallel()
 
 		var seen atomic.Value
-		agent := ai.NewAgent[struct{}, string](agenttest.Failing(secret))
+		agent := ai.NewAgent[struct{}, string](failingModel(secret))
 		app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 			ErrorMessage: func(err error) string {
 				seen.Store(err)
@@ -1101,7 +1100,7 @@ func Test_MCPHandler_Errors(t *testing.T) {
 	t.Run("an empty question", func(t *testing.T) {
 		t.Parallel()
 
-		model := agenttest.Answering("must not be called")
+		model := answeringModel("must not be called")
 		session := mcpConnect(t, mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](model)))), "")
 		for _, question := range []string{"", "  \n\t"} {
 			result := mcpAsk(t, session, question)
@@ -1113,7 +1112,7 @@ func Test_MCPHandler_Errors(t *testing.T) {
 	t.Run("a missing question", func(t *testing.T) {
 		t.Parallel()
 
-		session := mcpConnect(t, mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok"))))), "")
+		session := mcpConnect(t, mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](answeringModel("ok"))))), "")
 		ctx, cancel := context.WithTimeout(context.Background(), observeTimeout)
 		defer cancel()
 		result, err := session.CallTool(ctx, &mcpsdk.CallToolParams{Name: "ask", Arguments: map[string]any{}})
@@ -1135,7 +1134,7 @@ func Test_MCPHandler_Errors(t *testing.T) {
 		result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Delete it")
 		require.True(t, result.IsError)
 		require.Equal(t, "Not Implemented", mcpResultText(t, result))
-		require.ErrorContains(t, agenttest.Receive(t, ends, "OnRunEnd"), "deferred tool calls")
+		require.ErrorContains(t, receive(t, ends, "OnRunEnd"), "deferred tool calls")
 	})
 }
 
@@ -1155,7 +1154,7 @@ func Test_MCPHandler_Timeout(t *testing.T) {
 	result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
 	require.True(t, result.IsError)
 	require.Equal(t, "Gateway Timeout", mcpResultText(t, result))
-	require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the model call"), context.DeadlineExceeded)
+	require.ErrorIs(t, receive(t, canceled, "the cancellation of the model call"), context.DeadlineExceeded)
 }
 
 // A client that went away is not noticed, so a run is bounded by default.
@@ -1166,12 +1165,12 @@ func Test_MCPHandler_TimeoutDefaults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			model, deadlines := agenttest.DeadlineProbe()
+			model, deadlines := deadlineProbe()
 			agent := ai.NewAgent[struct{}, string](model)
 			app := mcpApp(MCP(agent, MCPConfig[struct{}]{Timeout: tc.timeout}))
 
 			require.False(t, mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello").IsError)
-			agenttest.Receive(t, deadlines, "the model call").Require(t, tc.want)
+			receive(t, deadlines, "the model call").Require(t, tc.want)
 		})
 	}
 }
@@ -1184,13 +1183,13 @@ func Test_MCPHandler_OnRunEnd(t *testing.T) {
 		err error
 	}
 	ends := make(chan end, 1)
-	agent := ai.NewAgent[struct{}, string](agenttest.Answering("ok"))
+	agent := ai.NewAgent[struct{}, string](answeringModel("ok"))
 	app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 		OnRunEnd: func(_ struct{}, run *ai.RunInfo, err error) { ends <- end{run: run, err: err} },
 	}))
 	require.False(t, mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello").IsError)
 
-	got := agenttest.Receive(t, ends, "OnRunEnd")
+	got := receive(t, ends, "OnRunEnd")
 	require.NoError(t, got.err)
 	require.NotNil(t, got.run)
 	require.NotZero(t, got.run.Usage().Requests)
@@ -1198,7 +1197,7 @@ func Test_MCPHandler_OnRunEnd(t *testing.T) {
 
 func Test_MCPHandler_Panics_AreErrorsOfTheTool(t *testing.T) {
 	// Not parallel, nor are the subtests: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	boom := func(tools ...string) *ai.Agent[struct{}, string] {
 		agent := ai.NewAgent[struct{}, string](fakes.NewTestModel())
@@ -1209,7 +1208,7 @@ func Test_MCPHandler_Panics_AreErrorsOfTheTool(t *testing.T) {
 		}
 		return agent
 	}
-	model := ai.NewAgent[struct{}, string](agenttest.Panicking("kaboom in the model"))
+	model := ai.NewAgent[struct{}, string](panickingModel("kaboom in the model"))
 
 	tests := map[string]struct {
 		agent *ai.Agent[struct{}, string]
@@ -1217,7 +1216,7 @@ func Test_MCPHandler_Panics_AreErrorsOfTheTool(t *testing.T) {
 	}{
 		"the model":               {agent: model, cause: "kaboom in the model"},
 		"a tool":                  {agent: boom("explode"), cause: "kaboom in explode"},
-		"tools that run together": {agent: agenttest.ConcurrentAgent("waiting", "explode"), cause: "kaboom in explode"},
+		"tools that run together": {agent: concurrentAgent("waiting", "explode"), cause: "kaboom in explode"},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1228,7 +1227,7 @@ func Test_MCPHandler_Panics_AreErrorsOfTheTool(t *testing.T) {
 			result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
 			require.True(t, result.IsError)
 			require.Equal(t, "Internal Server Error", mcpResultText(t, result), "the client is not told what the panic was")
-			require.ErrorContains(t, agenttest.Receive(t, ends, "OnRunEnd"), "panic in the run: "+test.cause)
+			require.ErrorContains(t, receive(t, ends, "OnRunEnd"), "panic in the run: "+test.cause)
 			require.Contains(t, logs.String(), "panic in the run: "+test.cause)
 		})
 	}
@@ -1250,9 +1249,9 @@ func Test_MCPHandler_Panics_AreErrorsOfTheTool(t *testing.T) {
 
 func Test_MCPHandler_PanicsInCallbacksAreLogged(t *testing.T) {
 	// Not parallel: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
-	agent := ai.NewAgent[struct{}, string](agenttest.Answering("ok"))
+	agent := ai.NewAgent[struct{}, string](answeringModel("ok"))
 	app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 		OnRunEnd: func(struct{}, *ai.RunInfo, error) { panic("bug in OnRunEnd") },
 	}))
@@ -1268,7 +1267,7 @@ func (explosive) MarshalJSON() ([]byte, error) { panic("kaboom in MarshalJSON") 
 
 func Test_MCPHandler_PanicWhileEncodingTheOutput(t *testing.T) {
 	// Not parallel: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	ends := make(chan error, 1)
 	agent := ai.NewAgent[struct{}, explosive](fakes.NewTestModel())
@@ -1278,7 +1277,7 @@ func Test_MCPHandler_PanicWhileEncodingTheOutput(t *testing.T) {
 	result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
 	require.True(t, result.IsError)
 	require.Equal(t, "Internal Server Error", mcpResultText(t, result))
-	require.NoError(t, agenttest.Receive(t, ends, "OnRunEnd"), "the run itself had ended")
+	require.NoError(t, receive(t, ends, "OnRunEnd"), "the run itself had ended")
 	require.Contains(t, logs.String(), "kaboom in MarshalJSON")
 }
 
@@ -1286,7 +1285,7 @@ func Test_MCPHandler_Methods(t *testing.T) {
 	t.Parallel()
 
 	// The specification has a GET answered with 405, which Fiber does for a route of POST only.
-	handler := MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")))
+	handler := MCP(ai.NewAgent[struct{}, string](answeringModel("ok")))
 	postOnly := fiber.New()
 	postOnly.Post("/mcp", handler)
 	for name, app := range map[string]*fiber.App{"mounted with All": mcpApp(handler), "mounted with Post": postOnly} {
@@ -1329,7 +1328,7 @@ func Test_MCPHandler_Origin(t *testing.T) {
 			t.Parallel()
 
 			var resolved atomic.Int32
-			handler := MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")), MCPConfig[struct{}]{
+			handler := MCP(ai.NewAgent[struct{}, string](answeringModel("ok")), MCPConfig[struct{}]{
 				AllowedOrigins: test.allowed,
 				Deps: func(fiber.Ctx) (struct{}, error) {
 					resolved.Add(1)
@@ -1357,7 +1356,7 @@ func Test_MCPHandler_Origin(t *testing.T) {
 func Test_MCPHandler_AllowedOriginsMustBeOrigins(t *testing.T) {
 	t.Parallel()
 
-	agent := ai.NewAgent[struct{}, string](agenttest.Answering("ok"))
+	agent := ai.NewAgent[struct{}, string](answeringModel("ok"))
 	for _, origin := range []string{
 		"", "*", "app.example.com", "https://", "ftp://app.example.com", "https://app.example.com/",
 		"https://app.example.com/path", "https://app.example.com?x=1", "https://user@app.example.com",
@@ -1395,7 +1394,7 @@ func Test_MCPHandler_SubscriptionsDoNotKeepRequestsOpen(t *testing.T) {
 		mu.Unlock()
 		return c.Next()
 	})
-	app.All("/mcp", MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok"))))
+	app.All("/mcp", MCP(ai.NewAgent[struct{}, string](answeringModel("ok"))))
 	endpoint := mcpServe(t, app)
 
 	// The server has nothing to tell, so the response ends with its result. The test subscribes
@@ -1464,16 +1463,16 @@ func Test_MCPHandler_CancelOnShutdown(t *testing.T) {
 	session := mcpConnect(t, mcpServe(t, app), "")
 
 	answered := mcpCallAsync(session, "Hello")
-	agenttest.Receive(t, started, "the model call")
+	receive(t, started, "the model call")
 
 	// The run does not end on its own, so a shutdown that waits for it takes the whole timeout.
 	begin := time.Now()
 	require.NoError(t, app.ShutdownWithTimeout(10*time.Second))
 	require.Less(t, time.Since(begin), 5*time.Second, "the shutdown waited for the run")
 
-	require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the model call"), ai.ErrRunCancelled)
-	require.ErrorIs(t, agenttest.Receive(t, ends, "OnRunEnd"), ai.ErrRunCancelled)
-	got := agenttest.Receive(t, answered, "the answer")
+	require.ErrorIs(t, receive(t, canceled, "the cancellation of the model call"), ai.ErrRunCancelled)
+	require.ErrorIs(t, receive(t, ends, "OnRunEnd"), ai.ErrRunCancelled)
+	got := receive(t, answered, "the answer")
 	require.NoError(t, got.err, "the client gets an answer, not a broken connection")
 	require.True(t, got.result.IsError)
 	require.Equal(t, "Service Unavailable", mcpResultText(t, got.result))
@@ -1498,11 +1497,11 @@ func Test_MCPHandler_CancelOnShutdownWithATimeout(t *testing.T) {
 	session := mcpConnect(t, mcpServe(t, app), "")
 
 	answered := mcpCallAsync(session, "Hello")
-	agenttest.Receive(t, started, "the model call")
+	receive(t, started, "the model call")
 	begin := time.Now()
 	require.NoError(t, app.ShutdownWithTimeout(10*time.Second))
 	require.Less(t, time.Since(begin), 5*time.Second, "the shutdown waited for the run")
-	got := agenttest.Receive(t, answered, "the answer")
+	got := receive(t, answered, "the answer")
 	require.NoError(t, got.err)
 	require.Equal(t, "Service Unavailable", mcpResultText(t, got.result), "the shutdown, which is not a Gateway Timeout")
 }
@@ -1529,7 +1528,7 @@ func Test_MCPHandler_ShutdownWaitsForARunByDefault(t *testing.T) {
 	session := mcpConnect(t, mcpServe(t, app), "")
 
 	answered := mcpCallAsync(session, "Hello")
-	agenttest.Receive(t, started, "the model call")
+	receive(t, started, "the model call")
 	require.ErrorIs(t, app.ShutdownWithTimeout(200*time.Millisecond), context.DeadlineExceeded)
 	select {
 	case <-canceled:
@@ -1538,7 +1537,7 @@ func Test_MCPHandler_ShutdownWaitsForARunByDefault(t *testing.T) {
 	}
 
 	close(release) // the run ends on its own
-	got := agenttest.Receive(t, answered, "the answer")
+	got := receive(t, answered, "the answer")
 	require.NoError(t, got.err)
 	require.Equal(t, "late", mcpResultText(t, got.result))
 }
@@ -1546,7 +1545,7 @@ func Test_MCPHandler_ShutdownWaitsForARunByDefault(t *testing.T) {
 func Test_MCPHandler_AnotherAgentUsesTheServer(t *testing.T) {
 	t.Parallel()
 
-	support := ai.NewAgent[struct{}, string](agenttest.Answering("Your order shipped yesterday."))
+	support := ai.NewAgent[struct{}, string](answeringModel("Your order shipped yesterday."))
 	app := fiber.New()
 	app.Use("/mcp", func(c fiber.Ctx) error {
 		if c.Get("Authorization") != "Bearer secret" {
@@ -1612,7 +1611,7 @@ func Test_MCPHandler_StreamedBodiesAreReadUpToTheLimitOnly(t *testing.T) {
 	t.Parallel()
 
 	const limit = mcpsdk.DefaultMaxRequestBodyBytes
-	handler := MCP(ai.NewAgent[struct{}, string](agenttest.Answering("Paris.")))
+	handler := MCP(ai.NewAgent[struct{}, string](answeringModel("Paris.")))
 	url := listen(t, newApp("/mcp", handler, fiber.Config{StreamRequestBody: true, BodyLimit: 1 << 10}))
 	addr := strings.TrimPrefix(url, "http://")
 	const (
@@ -1689,7 +1688,7 @@ func Test_MCPHandler_StreamedBodiesAreReadUpToTheLimitOnly(t *testing.T) {
 func Test_MCPHandler_StreamedBodiesWaitForDeps(t *testing.T) {
 	t.Parallel()
 
-	handler := MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")), MCPConfig[struct{}]{
+	handler := MCP(ai.NewAgent[struct{}, string](answeringModel("ok")), MCPConfig[struct{}]{
 		Deps: func(fiber.Ctx) (struct{}, error) { return struct{}{}, fiber.ErrUnauthorized },
 	})
 	addr := strings.TrimPrefix(listen(t, newApp("/mcp", handler, fiber.Config{StreamRequestBody: true, BodyLimit: 1 << 10})), "http://")
@@ -1766,7 +1765,7 @@ func Test_MCPHandler_RejectsBatches(t *testing.T) {
 func Test_MCPHandler_AnswersWithJSON(t *testing.T) {
 	t.Parallel()
 
-	endpoint := mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")))))
+	endpoint := mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](answeringModel("ok")))))
 	for name, test := range map[string]struct {
 		message string
 		headers map[string]string
@@ -1788,7 +1787,7 @@ func Test_MCPHandler_AnswersWithJSON(t *testing.T) {
 func Test_MCPHandler_ClientsOfEarlierVersions(t *testing.T) {
 	t.Parallel()
 
-	endpoint := mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](agenttest.Answering("Paris.")))))
+	endpoint := mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](answeringModel("Paris.")))))
 	headers := map[string]string{"Mcp-Protocol-Version": "2025-06-18"}
 
 	response, body := mcpPost(t, endpoint, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{`+
@@ -1844,7 +1843,7 @@ const (
 
 func Benchmark_MCP(b *testing.B) {
 	app := fiber.New()
-	app.Post("/mcp", MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok"))))
+	app.Post("/mcp", MCP(ai.NewAgent[struct{}, string](answeringModel("ok"))))
 	handler := app.Handler()
 
 	// The headers tell which method a message calls, without parsing the body.

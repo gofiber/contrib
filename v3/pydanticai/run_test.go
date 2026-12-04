@@ -21,7 +21,6 @@ import (
 	"github.com/Kludex/pydantic-ai-go/ai/models/fakes"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
-	"github.com/gofiber/contrib/v3/pydanticai/internal/agenttest"
 	"github.com/gofiber/contrib/v3/pydanticai/pydanticaitest"
 	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
@@ -301,7 +300,7 @@ func Test_Run_AgentErrorsAreMappedAndHidden(t *testing.T) {
 	secret := errors.New("provider rejected the key sk-secret")
 
 	var log errorLog
-	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](agenttest.Failing(secret))), log.config())
+	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](failingModel(secret))), log.config())
 
 	resp, body := post(t, app, "/ask", runBody)
 	require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
@@ -339,7 +338,7 @@ func Test_Run_UsageLimitIsTooManyRequests(t *testing.T) {
 func Test_Run_Timeout(t *testing.T) {
 	t.Parallel()
 
-	model, _, canceled := agenttest.Blocking()
+	model, _, canceled := blockingModel()
 	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](model), RunConfig[struct{}, string]{
 		Timeout: 100 * time.Millisecond,
 	}))
@@ -347,7 +346,7 @@ func Test_Run_Timeout(t *testing.T) {
 	resp, body := post(t, app, "/ask", runBody)
 	require.Equal(t, fiber.StatusGatewayTimeout, resp.StatusCode)
 	require.Equal(t, "Gateway Timeout", body)
-	require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the model call"), context.DeadlineExceeded)
+	require.ErrorIs(t, receive(t, canceled, "the cancellation of the model call"), context.DeadlineExceeded)
 }
 
 func Test_Run_Shutdown(t *testing.T) {
@@ -387,23 +386,23 @@ func Test_Run_Shutdown(t *testing.T) {
 	t.Run("CancelOnShutdown cancels the run", func(t *testing.T) {
 		t.Parallel()
 
-		model, started, canceled := agenttest.Blocking()
+		model, started, canceled := blockingModel()
 		ends := make(chan error, 1)
 		app := newApp("/ask", Run(ai.NewAgent[struct{}, string](model), RunConfig[struct{}, string]{
 			CancelOnShutdown: true,
 			OnRunEnd:         func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
 		}))
 		answered := ask(t, app)
-		agenttest.Receive(t, started, "the model call")
+		receive(t, started, "the model call")
 
 		// The run does not end on its own, so a shutdown that waits for it takes the whole timeout.
 		begin := time.Now()
 		require.NoError(t, app.ShutdownWithTimeout(10*time.Second))
 		require.Less(t, time.Since(begin), 5*time.Second, "the shutdown waited for the run")
 
-		require.ErrorIs(t, agenttest.Receive(t, canceled, "the cancellation of the model call"), ai.ErrRunCancelled)
-		require.ErrorIs(t, agenttest.Receive(t, ends, "OnRunEnd"), ai.ErrRunCancelled)
-		got := agenttest.Receive(t, answered, "the answer")
+		require.ErrorIs(t, receive(t, canceled, "the cancellation of the model call"), ai.ErrRunCancelled)
+		require.ErrorIs(t, receive(t, ends, "OnRunEnd"), ai.ErrRunCancelled)
+		got := receive(t, answered, "the answer")
 		require.NoError(t, got.err, "the client gets an answer, not a broken connection")
 		require.Equal(t, fiber.StatusServiceUnavailable, got.status)
 		require.Equal(t, "Service Unavailable", got.body)
@@ -426,11 +425,11 @@ func Test_Run_Shutdown(t *testing.T) {
 		})
 		app := newApp("/ask", Run(ai.NewAgent[struct{}, string](model)))
 		answered := ask(t, app)
-		agenttest.Receive(t, started, "the model call")
+		receive(t, started, "the model call")
 
 		require.ErrorIs(t, app.ShutdownWithTimeout(200*time.Millisecond), context.DeadlineExceeded)
 		close(release) // the run ends on its own
-		got := agenttest.Receive(t, answered, "the answer")
+		got := receive(t, answered, "the answer")
 		require.NoError(t, got.err)
 		require.Equal(t, fiber.StatusOK, got.status)
 		require.Contains(t, got.body, `"output":"late"`)
@@ -445,14 +444,14 @@ func Test_Run_TimeoutDefaults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			model, deadlines := agenttest.DeadlineProbe()
+			model, deadlines := deadlineProbe()
 			app := newApp("/ask", Run(ai.NewAgent[struct{}, string](model), RunConfig[struct{}, string]{
 				Timeout: tc.timeout,
 			}))
 
 			resp, _ := post(t, app, "/ask", runBody)
 			require.Equal(t, fiber.StatusOK, resp.StatusCode)
-			agenttest.Receive(t, deadlines, "the model call").Require(t, tc.want)
+			receive(t, deadlines, "the model call").Require(t, tc.want)
 		})
 	}
 }
@@ -482,7 +481,7 @@ func Test_Run_DeferredToolCallsAreNotImplemented(t *testing.T) {
 		require.True(t, ok)
 		require.ErrorContains(t, runErr.Err, "AGUI or Vercel")
 		require.Equal(t, StatusCode(runErr.Err), runErr.Code, "Code is what StatusCode derives from Err")
-		require.ErrorIs(t, agenttest.Receive(t, ended, "OnRunEnd"), runErr.Err, "OnRunEnd is told why the run failed")
+		require.ErrorIs(t, receive(t, ended, "OnRunEnd"), runErr.Err, "OnRunEnd is told why the run failed")
 	})
 
 	t.Run("Respond receives the deferred run", func(t *testing.T) {
@@ -628,8 +627,8 @@ func Test_Error_DefaultErrorHandler(t *testing.T) {
 func Test_RunOptions_ChooseTheModelPerRequest(t *testing.T) {
 	t.Parallel()
 
-	agent := ai.NewAgent[struct{}, string](agenttest.Answering("the model of the agent"))
-	pro := ai.WithRunModel(agenttest.Answering("the model of the plan"))
+	agent := ai.NewAgent[struct{}, string](answeringModel("the model of the agent"))
+	pro := ai.WithRunModel(answeringModel("the model of the plan"))
 	choose := func(c fiber.Ctx) ([]ai.RunOption, error) {
 		if c.Get("X-Plan") == "pro" {
 			return []ai.RunOption{pro}, nil
@@ -954,7 +953,7 @@ func Test_serverDone(t *testing.T) {
 		_, err = conn.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
 		require.NoError(t, err)
 
-		shutdown := agenttest.Receive(t, done, "the handler")
+		shutdown := receive(t, done, "the handler")
 		require.NotNil(t, shutdown)
 		select {
 		case <-shutdown:
@@ -963,8 +962,8 @@ func Test_serverDone(t *testing.T) {
 		}
 
 		go func() { _ = server.Shutdown() }()
-		agenttest.Receive(t, shutdown, "the channel to be closed")
-		require.NoError(t, agenttest.Receive(t, served, "the server to stop"))
+		receive(t, shutdown, "the channel to be closed")
+		require.NoError(t, receive(t, served, "the server to stop"))
 	})
 }
 
@@ -1072,7 +1071,7 @@ func Test_errShutdown(t *testing.T) {
 
 func Test_safely(t *testing.T) {
 	// Not parallel: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	called := false
 	safely("Callback", func() { called = true })
@@ -1086,7 +1085,7 @@ func Test_safely(t *testing.T) {
 
 func Test_recoverPanic(t *testing.T) {
 	// Not parallel: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	t.Run("a panic", func(t *testing.T) {
 		require.EqualError(t, recovered("kaboom"), "pydanticai: panic in the run: kaboom")
@@ -1119,7 +1118,7 @@ func itself(err error) string { return err.Error() }
 
 func Test_clientText(t *testing.T) {
 	// Not parallel: CaptureLog replaces the global log.
-	logs := agenttest.CaptureLog(t)
+	logs := captureLog(t)
 
 	failure := errors.New("provider rejected the key sk-secret")
 	require.Equal(t, failure.Error(), clientText(itself, failure), "the client reads what message returns")
@@ -1150,7 +1149,7 @@ func Test_supervisedRun(t *testing.T) {
 		t.Parallel()
 
 		var recorded ends[string]
-		agent := ai.NewAgent[string, string](agenttest.Answering("hello"))
+		agent := ai.NewAgent[string, string](answeringModel("hello"))
 		run, options := supervise(context.Background(), supervision[string]{
 			Deps: "alice", OnRunEnd: recorded.onRunEnd,
 		}, nil)
@@ -1206,7 +1205,7 @@ func Test_supervisedRun(t *testing.T) {
 
 		// The supervision comes before a wrapper of the caller that answers for the run, or misses the run.
 		var recorded ends[struct{}]
-		agent := ai.NewAgent[struct{}, string](agenttest.Answering("not asked"))
+		agent := ai.NewAgent[struct{}, string](answeringModel("not asked"))
 		run, options := supervise(context.Background(), supervision[struct{}]{OnRunEnd: recorded.onRunEnd},
 			[]ai.RunOption{ai.WithRunCapabilities(shortCircuit{})})
 		t.Cleanup(run.Cancel)
@@ -1235,9 +1234,9 @@ func Test_supervisedRun(t *testing.T) {
 
 	t.Run("a panic in a tool", func(t *testing.T) {
 		// Not parallel: CaptureLog replaces the global log.
-		logs := agenttest.CaptureLog(t)
+		logs := captureLog(t)
 
-		agent := agenttest.ConcurrentAgent("explode", "waiting")
+		agent := concurrentAgent("explode", "waiting")
 		run, options := supervise(context.Background(), supervision[struct{}]{}, nil)
 		t.Cleanup(run.Cancel)
 
@@ -1393,7 +1392,7 @@ func Test_runSupervised(t *testing.T) {
 		t.Parallel()
 
 		var recorded ends[string]
-		agent := ai.NewAgent[string, string](agenttest.Answering("hello"))
+		agent := ai.NewAgent[string, string](answeringModel("hello"))
 		result, err := execute(agent, supervision[string]{Deps: "alice", OnRunEnd: recorded.onRunEnd})
 		require.NoError(t, err)
 		require.Equal(t, "hello", strings.TrimSpace(result.Output))
@@ -1408,7 +1407,7 @@ func Test_runSupervised(t *testing.T) {
 	t.Run("without a callback", func(t *testing.T) {
 		t.Parallel()
 
-		agent := ai.NewAgent[struct{}, string](agenttest.Answering("hello"))
+		agent := ai.NewAgent[struct{}, string](answeringModel("hello"))
 		result, err := execute(agent, supervision[struct{}]{})
 		require.NoError(t, err)
 		require.Equal(t, "hello", strings.TrimSpace(result.Output))
@@ -1419,7 +1418,7 @@ func Test_runSupervised(t *testing.T) {
 
 		var recorded ends[struct{}]
 		rejected := errors.New("the provider rejected the key")
-		agent := ai.NewAgent[struct{}, string](agenttest.Failing(rejected))
+		agent := ai.NewAgent[struct{}, string](failingModel(rejected))
 		result, err := execute(agent, supervision[struct{}]{OnRunEnd: recorded.onRunEnd})
 		require.ErrorIs(t, err, rejected)
 		require.Nil(t, result)
@@ -1430,10 +1429,10 @@ func Test_runSupervised(t *testing.T) {
 
 	t.Run("a panic in a tool outranks the error that it caused", func(t *testing.T) {
 		// Not parallel: CaptureLog replaces the global log.
-		agenttest.CaptureLog(t)
+		captureLog(t)
 
 		var recorded ends[struct{}]
-		_, err := execute(agenttest.ConcurrentAgent("explode", "waiting"), supervision[struct{}]{OnRunEnd: recorded.onRunEnd})
+		_, err := execute(concurrentAgent("explode", "waiting"), supervision[struct{}]{OnRunEnd: recorded.onRunEnd})
 		require.ErrorContains(t, err, "panic in the run: kaboom")
 		require.Equal(t, errPanicked.Error(), clientText(itself, err), "a client is not told what panicked")
 
@@ -1443,10 +1442,10 @@ func Test_runSupervised(t *testing.T) {
 
 	t.Run("the first panic in a tool is the one that is reported", func(t *testing.T) {
 		// Not parallel: CaptureLog replaces the global log.
-		logs := agenttest.CaptureLog(t)
+		logs := captureLog(t)
 
 		// The failure of the first tool cancels the run, and the second tool panics when it notices.
-		_, err := execute(agenttest.ConcurrentAgent("explode", "aftershock"), supervision[struct{}]{})
+		_, err := execute(concurrentAgent("explode", "aftershock"), supervision[struct{}]{})
 		require.ErrorContains(t, err, "panic in the run: kaboom in explode")
 		require.NotContains(t, err.Error(), "aftershock")
 		require.Contains(t, logs.String(), "kaboom in aftershock", "the second panic is logged all the same")
@@ -1454,7 +1453,7 @@ func Test_runSupervised(t *testing.T) {
 
 	t.Run("a panic that the run survived does not explain a later failure", func(t *testing.T) {
 		// Not parallel: CaptureLog replaces the global log.
-		logs := agenttest.CaptureLog(t)
+		logs := captureLog(t)
 
 		// The agent retries a tool that outlasted its timeout, so the run goes on after the panic.
 		failure := errors.New("the model failed")
@@ -1488,7 +1487,7 @@ func Test_runSupervised(t *testing.T) {
 		t.Parallel()
 
 		var recorded ends[struct{}]
-		agent := ai.NewAgent[struct{}, string](agenttest.Panicking("model bug"))
+		agent := ai.NewAgent[struct{}, string](panickingModel("model bug"))
 		require.PanicsWithValue(t, "model bug", func() {
 			_, _ = execute(agent, supervision[struct{}]{OnRunEnd: recorded.onRunEnd})
 		})
@@ -1501,15 +1500,15 @@ func Test_runSupervised(t *testing.T) {
 	t.Run("a panic in the model without a callback goes on", func(t *testing.T) {
 		t.Parallel()
 
-		agent := ai.NewAgent[struct{}, string](agenttest.Panicking("model bug"))
+		agent := ai.NewAgent[struct{}, string](panickingModel("model bug"))
 		require.PanicsWithValue(t, "model bug", func() { _, _ = execute(agent, supervision[struct{}]{}) })
 	})
 
 	t.Run("a panic in OnRunEnd is recovered", func(t *testing.T) {
 		// Not parallel: CaptureLog replaces the global log.
-		logs := agenttest.CaptureLog(t)
+		logs := captureLog(t)
 
-		agent := ai.NewAgent[struct{}, string](agenttest.Answering("hello"))
+		agent := ai.NewAgent[struct{}, string](answeringModel("hello"))
 		result, err := execute(agent, supervision[struct{}]{
 			OnRunEnd: func(struct{}, *ai.RunInfo, error) { panic("bug in OnRunEnd") },
 		})
@@ -1523,7 +1522,7 @@ func Test_runSupervised(t *testing.T) {
 
 		synctest.Test(t, func(t *testing.T) {
 			var recorded ends[struct{}]
-			model, _, _ := agenttest.Blocking()
+			model, _, _ := blockingModel()
 			agent := ai.NewAgent[struct{}, string](model)
 			_, err := execute(agent, supervision[struct{}]{OnRunEnd: recorded.onRunEnd, Timeout: time.Hour})
 			require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -1546,10 +1545,10 @@ func Test_runSupervised(t *testing.T) {
 			t.Run(test.name, func(t *testing.T) {
 				t.Parallel()
 
-				model, deadlines := agenttest.DeadlineProbe()
+				model, deadlines := deadlineProbe()
 				_, err := execute(ai.NewAgent[struct{}, string](model), supervision[struct{}]{Timeout: test.timeout})
 				require.NoError(t, err)
-				agenttest.Receive(t, deadlines, "the model call").Require(t, test.timeout)
+				receive(t, deadlines, "the model call").Require(t, test.timeout)
 			})
 		}
 	})
@@ -1562,7 +1561,7 @@ func Test_runSupervised(t *testing.T) {
 				t.Parallel()
 
 				var recorded ends[struct{}]
-				model, started, _ := agenttest.Blocking()
+				model, started, _ := blockingModel()
 				shutdown := make(chan struct{})
 				go func() {
 					<-started
@@ -1582,7 +1581,7 @@ func Test_runSupervised(t *testing.T) {
 	t.Run("a context that was canceled by someone else", func(t *testing.T) {
 		t.Parallel()
 
-		model, started, _ := agenttest.Blocking()
+		model, started, _ := blockingModel()
 		agent := ai.NewAgent[struct{}, string](model)
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() {
@@ -1599,7 +1598,7 @@ func Test_runSupervised(t *testing.T) {
 
 		// As for supervise: synctest.Test fails the test if the goroutine that waits for the shutdown is left.
 		synctest.Test(t, func(t *testing.T) {
-			agent := ai.NewAgent[struct{}, string](agenttest.Answering("hello"))
+			agent := ai.NewAgent[struct{}, string](answeringModel("hello"))
 			_, err := execute(agent, supervision[struct{}]{Shutdown: make(chan struct{})})
 			require.NoError(t, err)
 		})
@@ -1642,7 +1641,7 @@ func Test_runSupervised(t *testing.T) {
 		t.Parallel()
 
 		var recorded ends[struct{}]
-		agent := ai.NewAgent[struct{}, string](agenttest.Answering("hello"))
+		agent := ai.NewAgent[struct{}, string](answeringModel("hello"))
 		_, err := runSupervised(context.Background(), agent, "Hi",
 			[]ai.RunOption{ai.WithRunMetadata(map[string]any{"k": "v"})},
 			supervision[struct{}]{OnRunEnd: recorded.onRunEnd})
