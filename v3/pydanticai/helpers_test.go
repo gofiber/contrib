@@ -1,4 +1,4 @@
-package pydanticai_test
+package pydanticai
 
 import (
 	"context"
@@ -19,7 +19,6 @@ import (
 	"github.com/Kludex/pydantic-ai-go/ai/models/fakes"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
-	"github.com/gofiber/contrib/v3/pydanticai"
 	"github.com/gofiber/contrib/v3/pydanticai/internal/agenttest"
 	"github.com/gofiber/contrib/v3/pydanticai/pydanticaitest"
 	"github.com/gofiber/fiber/v3"
@@ -329,11 +328,11 @@ func (l adapterLimits) vercel() vercel.Config {
 }
 
 // streamConfig is the config of a streaming handler of either protocol.
-type streamConfig[Deps any] = pydanticai.StreamConfig[Deps, adapterLimits]
+type streamConfig[Deps any] = StreamConfig[Deps, adapterLimits]
 
 // withAdapter turns a streamConfig into the config of a protocol.
-func withAdapter[Deps, A any](c streamConfig[Deps], adapter A) pydanticai.StreamConfig[Deps, A] {
-	return pydanticai.StreamConfig[Deps, A]{
+func withAdapter[Deps, A any](c streamConfig[Deps], adapter A) StreamConfig[Deps, A] {
+	return StreamConfig[Deps, A]{
 		Next: c.Next, Deps: c.Deps, RunOptions: c.RunOptions, ErrorMessage: c.ErrorMessage,
 		OnClose: c.OnClose, OnRunEnd: c.OnRunEnd, Adapter: adapter, Timeout: c.Timeout,
 		HeartbeatInterval: c.HeartbeatInterval, DisableHeartbeat: c.DisableHeartbeat,
@@ -371,7 +370,7 @@ func streamProtocols[Deps any]() []streamProtocol[Deps] {
 			encodeError: "encode AG-UI event", startRecord: `"type":"RUN_STARTED"`,
 			endRecord: `"type":"RUN_FINISHED"`, errorRecord: `"type":"RUN_ERROR"`, records: 5,
 			handler: func(agent *ai.Agent[Deps, string], c streamConfig[Deps]) fiber.Handler {
-				return pydanticai.AGUI(agent, withAdapter(c, c.Adapter.agui()))
+				return AGUI(agent, withAdapter(c, c.Adapter.agui()))
 			},
 			reference: func(agent *ai.Agent[Deps, string], l adapterLimits) http.Handler {
 				return agui.NewAdapter(agent, l.agui()).Handler(deps)
@@ -401,7 +400,7 @@ func streamProtocols[Deps any]() []streamProtocol[Deps] {
 			endRecord: "[DONE]", errorRecord: `"type":"error"`, records: 8,
 			uiMessageStream: "v1", timeoutReason: "The agent run timed out.",
 			handler: func(agent *ai.Agent[Deps, string], c streamConfig[Deps]) fiber.Handler {
-				return pydanticai.Vercel(agent, withAdapter(c, c.Adapter.vercel()))
+				return Vercel(agent, withAdapter(c, c.Adapter.vercel()))
 			},
 			reference: func(agent *ai.Agent[Deps, string], l adapterLimits) http.Handler {
 				return vercel.NewAdapter(agent, l.vercel()).Handler(deps)

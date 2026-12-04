@@ -1,4 +1,4 @@
-package pydanticai_test
+package pydanticai
 
 import (
 	"bufio"
@@ -25,7 +25,6 @@ import (
 	"github.com/Kludex/pydantic-ai-go/ai/models/fakes"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
-	"github.com/gofiber/contrib/v3/pydanticai"
 	"github.com/gofiber/contrib/v3/pydanticai/internal/agenttest"
 	"github.com/gofiber/contrib/v3/pydanticai/pydanticaitest"
 	"github.com/gofiber/fiber/v3"
@@ -47,7 +46,7 @@ func withoutTimestamps(events []agui.Event) []agui.Event {
 func Test_AGUI_StreamsRun(t *testing.T) {
 	t.Parallel()
 
-	app := newApp("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel())))
+	app := newApp("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel())))
 
 	resp, body := post(t, app, "/agui", aguiBody)
 	require.Equal(t, fiber.StatusOK, resp.StatusCode)
@@ -85,7 +84,7 @@ func Test_AGUI_MatchesNetHTTPHandler(t *testing.T) {
 	want := withoutTimestamps(aguiEvents(t, recorder.Body.String()))
 	require.Greater(t, len(want), 5)
 
-	_, body := post(t, newApp("/agui", pydanticai.AGUI(agent)), "/agui", aguiBody)
+	_, body := post(t, newApp("/agui", AGUI(agent)), "/agui", aguiBody)
 	got := withoutTimestamps(aguiEvents(t, body))
 
 	require.Equal(t, want, got)
@@ -505,18 +504,18 @@ func Test_Stream_Panics(t *testing.T) {
 		}, protocol.name)
 	}
 	require.Panics(t, func() {
-		pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{Adapter: agui.Config{Version: "not-a-version"}})
+		AGUI(agent, AGUIConfig[struct{}]{Adapter: agui.Config{Version: "not-a-version"}})
 	})
 	require.Panics(t, func() {
-		pydanticai.Vercel(agent, pydanticai.VercelConfig[struct{}]{Adapter: vercel.Config{SDKVersion: 4}})
+		Vercel(agent, VercelConfig[struct{}]{Adapter: vercel.Config{SDKVersion: 4}})
 	})
 	// An invalid sanitization fails here, and no longer every request.
 	sanitization := ai.MessageSanitizationOptions{AllowedFileURLSchemes: []string{"not a scheme"}}
 	require.Panics(t, func() {
-		pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{Adapter: agui.Config{Sanitization: sanitization}})
+		AGUI(agent, AGUIConfig[struct{}]{Adapter: agui.Config{Sanitization: sanitization}})
 	})
 	require.Panics(t, func() {
-		pydanticai.Vercel(agent, pydanticai.VercelConfig[struct{}]{Adapter: vercel.Config{Sanitization: sanitization}})
+		Vercel(agent, VercelConfig[struct{}]{Adapter: vercel.Config{Sanitization: sanitization}})
 	})
 }
 
@@ -540,7 +539,7 @@ func Test_AGUI_ToolsSeeTheRequestContextAndItsCancellation(t *testing.T) {
 		c.SetContext(context.WithValue(c.Context(), ctxKey{}, "trace-1"))
 		return c.Next()
 	})
-	app.Post("/agui", pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{
+	app.Post("/agui", AGUI(agent, AGUIConfig[struct{}]{
 		HeartbeatInterval: 20 * time.Millisecond,
 	}))
 
@@ -579,7 +578,7 @@ func Test_AGUI_DepsThatReceiveTheInput(t *testing.T) {
 			last := (*rc.Deps.inputs)[len(*rc.Deps.inputs)-1]
 			return "ok", last.Events.EmitCustom("state", last.State)
 		})
-		app := newApp("/agui", pydanticai.AGUI(agent, pydanticai.AGUIConfig[receiverDeps]{
+		app := newApp("/agui", AGUI(agent, AGUIConfig[receiverDeps]{
 			Deps: func(fiber.Ctx) (receiverDeps, error) { return receiverDeps{inputs: &inputs}, nil },
 		}))
 
@@ -602,7 +601,7 @@ func Test_AGUI_DepsThatReceiveTheInput(t *testing.T) {
 		refused := errors.New("no state for this user")
 		model, called := unreachableModel()
 		ends := make(chan runEnd, 1)
-		app := newApp("/agui", pydanticai.AGUI(ai.NewAgent[receiverDeps, string](model), pydanticai.AGUIConfig[receiverDeps]{
+		app := newApp("/agui", AGUI(ai.NewAgent[receiverDeps, string](model), AGUIConfig[receiverDeps]{
 			Deps:     func(fiber.Ctx) (receiverDeps, error) { return receiverDeps{inputs: &inputs, err: refused}, nil },
 			OnRunEnd: func(_ receiverDeps, run *ai.RunInfo, err error) { ends <- runEnd{run: run, err: err} },
 		}))
@@ -624,7 +623,7 @@ func Test_AGUI_APanicWhileTheRequestIsCheckedEndsTheStreamWithAnError(t *testing
 	var calls atomic.Int32
 	model, called := unreachableModel()
 	closed := make(chan error, 1)
-	app := newApp("/agui", pydanticai.AGUI(ai.NewAgent[panickingReceiver, string](model), pydanticai.AGUIConfig[panickingReceiver]{
+	app := newApp("/agui", AGUI(ai.NewAgent[panickingReceiver, string](model), AGUIConfig[panickingReceiver]{
 		Deps:    func(fiber.Ctx) (panickingReceiver, error) { return panickingReceiver{calls: &calls}, nil },
 		OnClose: func(_ panickingReceiver, err error) { closed <- err },
 	}))
@@ -659,7 +658,7 @@ func Test_AGUI_UsesTheAppErrorHandler(t *testing.T) {
 			return c.SendStatus(fiber.StatusInternalServerError)
 		},
 	})
-	app.Post("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel())))
+	app.Post("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel())))
 
 	resp, body := do(t, app, fiber.MethodPost, "/agui", fiber.MIMETextPlain, aguiBody)
 	require.Equal(t, fiber.StatusUnsupportedMediaType, resp.StatusCode)
@@ -677,7 +676,7 @@ func chunkTypes(chunks []vercel.Chunk) []vercel.ChunkType {
 func Test_Vercel_StreamsRun(t *testing.T) {
 	t.Parallel()
 
-	app := newApp("/chat", pydanticai.Vercel(ai.NewAgent[struct{}, string](fakes.NewTestModel())))
+	app := newApp("/chat", Vercel(ai.NewAgent[struct{}, string](fakes.NewTestModel())))
 
 	resp, body := post(t, app, "/chat", vercelBody)
 	require.Equal(t, fiber.StatusOK, resp.StatusCode)
@@ -713,7 +712,7 @@ func Test_Vercel_MatchesNetHTTPHandler(t *testing.T) {
 	require.True(t, wantDone)
 	require.Greater(t, len(want), 7)
 
-	app := newApp("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[struct{}]{Adapter: config}))
+	app := newApp("/chat", Vercel(agent, VercelConfig[struct{}]{Adapter: config}))
 	_, body := post(t, app, "/chat", vercelBody)
 	got, gotDone := vercelChunks(t, body)
 
@@ -898,9 +897,9 @@ func Test_RejectsEncodedBodiesWhateverTheSpellingOfTheHeader(t *testing.T) {
 		body    string
 		handler fiber.Handler
 	}{
-		{"AG-UI", "/agui", aguiBody, pydanticai.AGUI(agent)},
-		{"Vercel", "/chat", vercelBody, pydanticai.Vercel(agent)},
-		{"Run", "/ask", runBody, pydanticai.Run(agent)},
+		{"AG-UI", "/agui", aguiBody, AGUI(agent)},
+		{"Vercel", "/chat", vercelBody, Vercel(agent)},
+		{"Run", "/ask", runBody, Run(agent)},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -939,9 +938,9 @@ func Test_Next(t *testing.T) {
 		body    string
 		served  string // what the handler writes when it does not skip
 	}{
-		{"AGUI", pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{Next: skip}), aguiBody, "RUN_FINISHED"},
-		{"Vercel", pydanticai.Vercel(agent, pydanticai.VercelConfig[struct{}]{Next: skip}), vercelBody, "[DONE]"},
-		{"Run", pydanticai.Run(agent, pydanticai.RunConfig[struct{}, string]{Next: skip}), runBody, `"output"`},
+		{"AGUI", AGUI(agent, AGUIConfig[struct{}]{Next: skip}), aguiBody, "RUN_FINISHED"},
+		{"Vercel", Vercel(agent, VercelConfig[struct{}]{Next: skip}), vercelBody, "[DONE]"},
+		{"Run", Run(agent, RunConfig[struct{}, string]{Next: skip}), runBody, `"output"`},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -985,7 +984,7 @@ func streamingApp(handler fiber.Handler) *fiber.App {
 func Test_AGUI_StreamedBodiesAreReadUpToTheLimitOnly(t *testing.T) {
 	t.Parallel()
 
-	handler := pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.AGUIConfig[struct{}]{
+	handler := AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
 		Adapter: agui.Config{MaxRequestBytes: 1 << 10},
 	})
 	addr := strings.TrimPrefix(listen(t, streamingApp(handler)), "http://")
@@ -1001,7 +1000,7 @@ func Test_AGUI_StreamedBodiesAreReadUpToTheLimitOnly(t *testing.T) {
 	t.Run("declared length above a limit that the body has not reached", func(t *testing.T) {
 		t.Parallel()
 		// Only the announced length is above the limit: the answer must not wait for the rest.
-		large := pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.AGUIConfig[struct{}]{
+		large := AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
 			Adapter: agui.Config{MaxRequestBytes: 1 << 20},
 		})
 		line := statusLine(t, strings.TrimPrefix(listen(t, streamingApp(large)), "http://"),
@@ -1028,7 +1027,7 @@ func Test_AGUI_StreamedBodiesAreReadUpToTheLimitOnly(t *testing.T) {
 
 	t.Run("a streamed body that fits", func(t *testing.T) {
 		t.Parallel()
-		app := newApp("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel())),
+		app := newApp("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel())),
 			fiber.Config{StreamRequestBody: true, BodyLimit: 64})
 		response, _ := openStream(t, listen(t, app)+"/agui", aguiBody)
 		require.Equal(t, fiber.StatusOK, response.StatusCode)
@@ -1041,7 +1040,7 @@ func Test_AGUI_StreamedBodiesAreReadUpToTheLimitOnly(t *testing.T) {
 func Test_AGUI_StreamedBodiesWaitForDeps(t *testing.T) {
 	t.Parallel()
 
-	handler := pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.AGUIConfig[struct{}]{
+	handler := AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
 		Deps: func(fiber.Ctx) (struct{}, error) { return struct{}{}, fiber.ErrUnauthorized },
 	})
 	addr := strings.TrimPrefix(listen(t, streamingApp(handler)), "http://")
@@ -1057,7 +1056,7 @@ func Test_AGUI_AStreamedBodyThatDoesNotArriveIsABadRequest(t *testing.T) {
 	t.Parallel()
 
 	failed := make(chan error, 1)
-	app := newApp("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel())), fiber.Config{
+	app := newApp("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel())), fiber.Config{
 		StreamRequestBody: true,
 		BodyLimit:         1 << 10,
 		ReadTimeout:       300 * time.Millisecond,
@@ -1108,7 +1107,7 @@ func Test_AGUI_ReleasesTheBufferOfLargeBodies(t *testing.T) {
 			length.Store(int64(len(c.Body())))
 			return err
 		})
-		app.Post("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel())))
+		app.Post("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel())))
 		resp, _ := post(t, app, "/agui", body)
 		require.Equal(t, fiber.StatusOK, resp.StatusCode)
 		return int(length.Load())
@@ -1131,13 +1130,13 @@ func Test_MaxRequestBytesOfMaxInt64(t *testing.T) {
 	for _, streamed := range []bool{false, true} {
 		config := fiber.Config{StreamRequestBody: streamed}
 
-		app := newApp("/agui", pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{
+		app := newApp("/agui", AGUI(agent, AGUIConfig[struct{}]{
 			Adapter: agui.Config{MaxRequestBytes: math.MaxInt64},
 		}), config)
 		resp, _ := post(t, app, "/agui", aguiBody)
 		require.Equal(t, fiber.StatusOK, resp.StatusCode, "AGUI, StreamRequestBody: %v", streamed)
 
-		app = newApp("/ask", pydanticai.Run(agent, pydanticai.RunConfig[struct{}, string]{
+		app = newApp("/ask", Run(agent, RunConfig[struct{}, string]{
 			MaxRequestBytes: math.MaxInt64,
 		}), config)
 		resp, _ = post(t, app, "/ask", runBody)
@@ -1176,7 +1175,7 @@ func Test_AGUI_StringsFromTheRequestSurviveAClientThatLeft(t *testing.T) {
 		c.Locals("tenant", "tenant-A")
 		return c.Next()
 	})
-	app.Post("/agui", pydanticai.AGUI(agent, pydanticai.AGUIConfig[userDeps]{
+	app.Post("/agui", AGUI(agent, AGUIConfig[userDeps]{
 		HeartbeatInterval: 20 * time.Millisecond,
 		Deps: func(c fiber.Ctx) (userDeps, error) {
 			request = c
@@ -1222,7 +1221,7 @@ func Test_AGUI_APanicInOnCloseIsRecovered(t *testing.T) {
 	logs := agenttest.CaptureLog(t)
 
 	called := make(chan struct{}, 2)
-	handler := pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.AGUIConfig[struct{}]{
+	handler := AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
 		OnClose: func(struct{}, error) {
 			called <- struct{}{}
 			panic("bug in OnClose")
@@ -1251,9 +1250,9 @@ func Test_ARequestWithoutCallbacksLogsNothing(t *testing.T) {
 		handler fiber.Handler
 		body    string
 	}{
-		{"AGUI", pydanticai.AGUI(agent), aguiBody},
-		{"Vercel", pydanticai.Vercel(agent), vercelBody},
-		{"Run", pydanticai.Run(agent), runBody},
+		{"AGUI", AGUI(agent), aguiBody},
+		{"Vercel", Vercel(agent), vercelBody},
+		{"Run", Run(agent), runBody},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			resp, _ := post(t, newApp("/", test.handler), "/", test.body)
@@ -1271,7 +1270,7 @@ func runBehindRecover(agent *ai.Agent[struct{}, string]) (app *fiber.App, ends c
 		recovered <- r
 		return fiber.ErrInternalServerError
 	}}))
-	app.Post("/ask", pydanticai.Run(agent, pydanticai.RunConfig[struct{}, string]{
+	app.Post("/ask", Run(agent, RunConfig[struct{}, string]{
 		OnRunEnd: func(_ struct{}, run *ai.RunInfo, err error) { ends <- runEnd{run: run, err: err} },
 	}))
 	return app, ends, recovered
@@ -1364,7 +1363,7 @@ func Test_AGUI_RunOutlivesAMiddlewareThatCancelsTheRequestContext(t *testing.T) 
 				defer close(returned)
 				return c.Next()
 			})
-			register(app, pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{
+			register(app, AGUI(agent, AGUIConfig[struct{}]{
 				OnClose: func(_ struct{}, err error) { closed <- err },
 			}))
 
@@ -1398,19 +1397,19 @@ func Test_ARequestThatATimeoutMiddlewareGaveUpOnStartsNoRun(t *testing.T) {
 		{
 			name: "AG-UI", path: "/agui", body: aguiBody,
 			handle: func(agent *ai.Agent[struct{}, string]) fiber.Handler {
-				return pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{Deps: slowDeps})
+				return AGUI(agent, AGUIConfig[struct{}]{Deps: slowDeps})
 			},
 		},
 		{
 			name: "Vercel", path: "/chat", body: vercelBody,
 			handle: func(agent *ai.Agent[struct{}, string]) fiber.Handler {
-				return pydanticai.Vercel(agent, pydanticai.VercelConfig[struct{}]{Deps: slowDeps})
+				return Vercel(agent, VercelConfig[struct{}]{Deps: slowDeps})
 			},
 		},
 		{
 			name: "Run", path: "/run", body: runBody,
 			handle: func(agent *ai.Agent[struct{}, string]) fiber.Handler {
-				return pydanticai.Run(agent, pydanticai.RunConfig[struct{}, string]{Deps: slowDeps})
+				return Run(agent, RunConfig[struct{}, string]{Deps: slowDeps})
 			},
 		},
 		{
@@ -1421,7 +1420,7 @@ func Test_ARequestThatATimeoutMiddlewareGaveUpOnStartsNoRun(t *testing.T) {
 				"Mcp-Method": "tools/call", "Mcp-Name": "ask",
 			},
 			handle: func(agent *ai.Agent[struct{}, string]) fiber.Handler {
-				return pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{Deps: slowDeps})
+				return MCP(agent, MCPConfig[struct{}]{Deps: slowDeps})
 			},
 		},
 	}
@@ -1482,20 +1481,20 @@ func Test_ARequestWhoseContextEndedIsAnsweredWithItsStatus(t *testing.T) {
 		handle func(agent *ai.Agent[struct{}, string], end onRunEnd) fiber.Handler
 	}{
 		"AG-UI": {aguiBody, func(agent *ai.Agent[struct{}, string], end onRunEnd) fiber.Handler {
-			return pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{
+			return AGUI(agent, AGUIConfig[struct{}]{
 				OnRunEnd: end, OnClose: func(struct{}, error) { end(struct{}{}, nil, nil) },
 			})
 		}},
 		"Vercel": {vercelBody, func(agent *ai.Agent[struct{}, string], end onRunEnd) fiber.Handler {
-			return pydanticai.Vercel(agent, pydanticai.VercelConfig[struct{}]{
+			return Vercel(agent, VercelConfig[struct{}]{
 				OnRunEnd: end, OnClose: func(struct{}, error) { end(struct{}{}, nil, nil) },
 			})
 		}},
 		"Run": {runBody, func(agent *ai.Agent[struct{}, string], end onRunEnd) fiber.Handler {
-			return pydanticai.Run(agent, pydanticai.RunConfig[struct{}, string]{OnRunEnd: end})
+			return Run(agent, RunConfig[struct{}, string]{OnRunEnd: end})
 		}},
 		"MCP": {callMessage, func(agent *ai.Agent[struct{}, string], end onRunEnd) fiber.Handler {
-			return pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{OnRunEnd: end})
+			return MCP(agent, MCPConfig[struct{}]{OnRunEnd: end})
 		}},
 	}
 	for name, handler := range handlers {
@@ -1534,12 +1533,12 @@ func Test_AWriteThatFailsAfterTheRunCompletedDoesNotFailTheStream(t *testing.T) 
 	t.Parallel()
 
 	closed := make(chan error, 1)
-	cfg := &pydanticai.StreamConfig[struct{}, struct{}]{
+	cfg := &StreamConfig[struct{}, struct{}]{
 		HeartbeatInterval: 20 * time.Millisecond,
 		OnClose:           func(_ struct{}, err error) { closed <- err },
 	}
 	app := newApp("/", func(c fiber.Ctx) error {
-		return pydanticai.ServeStream(c, cfg, func(ctx context.Context, send func(data []byte) error) error {
+		return serveTestStream(c, cfg, func(ctx context.Context, send func(data []byte) error) error {
 			if err := send([]byte("the run completed")); err != nil {
 				return err
 			}
@@ -1580,7 +1579,7 @@ func Test_AFailedRunTellsTheClientItsKind(t *testing.T) {
 	t.Run("MCP", func(t *testing.T) {
 		t.Parallel()
 		ends := make(chan error, 1)
-		app := mcpApp(pydanticai.MCP(weatherAgent(), pydanticai.MCPConfig[struct{}]{
+		app := mcpApp(MCP(weatherAgent(), MCPConfig[struct{}]{
 			RunOptions: limited,
 			OnRunEnd:   func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
 		}))
@@ -1702,7 +1701,7 @@ func Test_Run_OnRunEnd(t *testing.T) {
 		t.Parallel()
 
 		ends := make(chan runEnd, 1)
-		app := newApp("/ask", pydanticai.Run(ai.NewAgent[userDeps, string](fakes.NewTestModel()), pydanticai.RunConfig[userDeps, string]{
+		app := newApp("/ask", Run(ai.NewAgent[userDeps, string](fakes.NewTestModel()), RunConfig[userDeps, string]{
 			Deps:     userFromQuery,
 			OnRunEnd: func(deps userDeps, run *ai.RunInfo, err error) { ends <- runEnd{deps: deps, run: run, err: err} },
 		}))
@@ -1720,7 +1719,7 @@ func Test_Run_OnRunEnd(t *testing.T) {
 		t.Parallel()
 
 		ends := make(chan runEnd, 1)
-		app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](agenttest.Failing(secret)), pydanticai.RunConfig[struct{}, string]{
+		app := newApp("/ask", Run(ai.NewAgent[struct{}, string](agenttest.Failing(secret)), RunConfig[struct{}, string]{
 			OnRunEnd: func(_ struct{}, run *ai.RunInfo, err error) { ends <- runEnd{run: run, err: err} },
 		}))
 
@@ -1749,7 +1748,7 @@ func Test_Run_OnRunEnd(t *testing.T) {
 		t.Parallel()
 
 		var called bool
-		app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.RunConfig[struct{}, string]{
+		app := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), RunConfig[struct{}, string]{
 			OnRunEnd: func(struct{}, *ai.RunInfo, error) { called = true },
 		}))
 
@@ -1764,7 +1763,7 @@ func Test_OnRunEnd_APanicIsRecovered(t *testing.T) {
 	logs := agenttest.CaptureLog(t)
 
 	closed := make(chan error, 1)
-	handler := pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.AGUIConfig[struct{}]{
+	handler := AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
 		OnRunEnd: func(struct{}, *ai.RunInfo, error) { panic("bug in OnRunEnd") },
 		OnClose:  func(_ struct{}, err error) { closed <- err },
 	})
@@ -1774,7 +1773,7 @@ func Test_OnRunEnd_APanicIsRecovered(t *testing.T) {
 	require.NoError(t, agenttest.Receive(t, closed, "OnClose"), "the panic in OnRunEnd does not take OnClose with it")
 	require.Contains(t, logs.String(), "panic in OnRunEnd: bug in OnRunEnd")
 
-	app := newApp("/ask", pydanticai.Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.RunConfig[struct{}, string]{
+	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), RunConfig[struct{}, string]{
 		OnRunEnd: func(struct{}, *ai.RunInfo, error) { panic("bug in OnRunEnd of Run") },
 	}))
 	resp, body := post(t, app, "/ask", runBody)
@@ -1820,7 +1819,7 @@ func Test_OnRunEnd_ARunThatACapabilityOfTheAgentFailed(t *testing.T) {
 
 		var seen atomic.Value
 		ends := make(chan runEnd, 1)
-		app := newApp("/ask", pydanticai.Run(guarded(&seen), pydanticai.RunConfig[userDeps, string]{
+		app := newApp("/ask", Run(guarded(&seen), RunConfig[userDeps, string]{
 			OnRunEnd: func(deps userDeps, run *ai.RunInfo, err error) { ends <- runEnd{deps: deps, run: run, err: err} },
 		}))
 		post(t, app, "/ask", runBody)
@@ -2007,7 +2006,7 @@ func Test_AnAdapterThatStopsEarlyWhileAToolEmitsLater(t *testing.T) {
 		return "ok", rc.Emit(ai.NewCustomEvent("late", "x"))
 	})
 	closed := make(chan error, 1)
-	handler := pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{
+	handler := AGUI(agent, AGUIConfig[struct{}]{
 		ErrorMessage: tellError,
 		OnClose:      func(_ struct{}, err error) { closed <- err },
 	})
@@ -2037,7 +2036,7 @@ func Test_AnAdapterThatStopsEarlyWhileToolsEmitManyEventsLater(t *testing.T) {
 		})
 	}
 	closed := make(chan error, 1)
-	handler := pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{
+	handler := AGUI(agent, AGUIConfig[struct{}]{
 		ErrorMessage: tellError,
 		OnClose:      func(_ struct{}, err error) { closed <- err },
 	})
@@ -2073,7 +2072,7 @@ func Test_ARunStopsWhenItsStreamFailed(t *testing.T) {
 		return "ok", rc.Emit(ai.NewCustomEvent("progress", unencodable{}))
 	})
 	closed := make(chan error, 1)
-	handler := pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{
+	handler := AGUI(agent, AGUIConfig[struct{}]{
 		ErrorMessage: tellError,
 		OnClose:      func(_ struct{}, err error) { closed <- err },
 	})
@@ -2161,7 +2160,7 @@ func Test_APanicWhileValidatingTheArgumentsOfAToolCallEndsTheRunWithAnError(t *t
 
 			t.Run("MCP: "+name, func(t *testing.T) {
 				ends := make(chan runEnd, 1)
-				app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+				app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 					OnRunEnd: func(_ struct{}, run *ai.RunInfo, err error) { ends <- runEnd{run: run, err: err} },
 				}))
 
@@ -2241,7 +2240,7 @@ func Test_ACapabilityOfTheApplicationThatEndsTheStreamWhileAToolEmitsLater(t *te
 		return "ok", rc.Emit(ai.NewCustomEvent("progress", "late"))
 	})
 	closed := make(chan error, 1)
-	handler := pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{
+	handler := AGUI(agent, AGUIConfig[struct{}]{
 		RunOptions: func(fiber.Ctx) ([]ai.RunOption, error) {
 			return []ai.RunOption{ai.WithRunCapabilities(&rejectingProcessor{stopped: stopped})}, nil
 		},
@@ -2296,7 +2295,7 @@ func Test_CancelOnShutdown_ARunThatEndsFirst(t *testing.T) {
 	t.Parallel()
 
 	closed := make(chan error, 1)
-	app := newApp("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.AGUIConfig[struct{}]{
+	app := newApp("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
 		CancelOnShutdown: true,
 		OnClose:          func(_ struct{}, err error) { closed <- err },
 	}))
@@ -2312,7 +2311,7 @@ func Test_ShutdownWaitsForARunByDefault(t *testing.T) {
 	t.Parallel()
 
 	model, started, canceled := agenttest.Blocking()
-	app := newApp("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](model), pydanticai.AGUIConfig[struct{}]{
+	app := newApp("/agui", AGUI(ai.NewAgent[struct{}, string](model), AGUIConfig[struct{}]{
 		HeartbeatInterval: 20 * time.Millisecond, // notices the client that leaves at the end
 	}))
 	response, closeConnection := openStream(t, listen(t, app)+"/agui", aguiBody)
@@ -2336,7 +2335,7 @@ func Test_CancelOnShutdownDoesNotWaitForAClientThatStoppedReading(t *testing.T) 
 
 	closed := make(chan error, 1)
 	app := fiber.New()
-	app.Post("/agui", pydanticai.AGUI(talkativeAgent(), pydanticai.WithStreamEndGrace(pydanticai.AGUIConfig[struct{}]{
+	app.Post("/agui", AGUI(talkativeAgent(), withStreamEndGrace(AGUIConfig[struct{}]{
 		CancelOnShutdown: true,
 		OnClose:          func(_ struct{}, err error) { closed <- err },
 	}, 100*time.Millisecond)))
@@ -2355,7 +2354,7 @@ func Test_AShutdownAfterTheRunCompletedDoesNotFailIt(t *testing.T) {
 
 	model := newLingeringModel()
 	closed := make(chan error, 1)
-	app := newApp("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](model), pydanticai.AGUIConfig[struct{}]{
+	app := newApp("/agui", AGUI(ai.NewAgent[struct{}, string](model), AGUIConfig[struct{}]{
 		CancelOnShutdown: true,
 		OnClose:          func(_ struct{}, err error) { closed <- err },
 	}))
@@ -2379,7 +2378,7 @@ func Test_ARequestCtxWithoutAServer(t *testing.T) {
 			t.Parallel()
 
 			closed := make(chan error, 1)
-			app := newApp("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.AGUIConfig[struct{}]{
+			app := newApp("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
 				CancelOnShutdown: cancelOnShutdown,
 				OnClose:          func(_ struct{}, err error) { closed <- err },
 			}))
@@ -2399,7 +2398,7 @@ func Test_ARequestCtxWithoutAServer(t *testing.T) {
 		t.Run(fmt.Sprintf("Vercel, CancelOnShutdown: %v", cancelOnShutdown), func(t *testing.T) {
 			t.Parallel()
 
-			handler := pydanticai.Vercel(ai.NewAgent[struct{}, string](fakes.NewTestModel()), pydanticai.VercelConfig[struct{}]{
+			handler := Vercel(ai.NewAgent[struct{}, string](fakes.NewTestModel()), VercelConfig[struct{}]{
 				CancelOnShutdown: cancelOnShutdown,
 			})
 			ctx := &fasthttp.RequestCtx{}
@@ -2458,7 +2457,7 @@ func Test_AGUI_FlushesEventsWhileTheRunIsStillWorking(t *testing.T) {
 	t.Parallel()
 
 	model, release := gatedModel("late answer")
-	url := listen(t, newApp("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](model)))) + "/agui"
+	url := listen(t, newApp("/agui", AGUI(ai.NewAgent[struct{}, string](model)))) + "/agui"
 
 	response, _ := openStream(t, url, aguiBody)
 	require.Equal(t, fiber.StatusOK, response.StatusCode)
@@ -2482,7 +2481,7 @@ func Test_AGUI_StreamsThroughCompress(t *testing.T) {
 	closed := make(chan error, 1)
 	app := fiber.New()
 	app.Use(compress.New())
-	app.Post("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](model), pydanticai.AGUIConfig[struct{}]{
+	app.Post("/agui", AGUI(ai.NewAgent[struct{}, string](model), AGUIConfig[struct{}]{
 		OnClose: func(_ struct{}, err error) { closed <- err },
 	}))
 
@@ -2549,7 +2548,7 @@ func Test_AGUI_ClosedSocketCancelsRunBehindCompress(t *testing.T) {
 	closed := make(chan error, 1)
 	app := fiber.New()
 	app.Use(compress.New())
-	app.Post("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](model), pydanticai.AGUIConfig[struct{}]{
+	app.Post("/agui", AGUI(ai.NewAgent[struct{}, string](model), AGUIConfig[struct{}]{
 		HeartbeatInterval: 20 * time.Millisecond,
 		OnClose:           func(_ struct{}, err error) { closed <- err },
 	}))
@@ -2620,7 +2619,7 @@ func Test_ARewrittenResponseOfAnAbandonedRequestLeavesItsConnectionAlone(t *test
 	const timeout, grace = 100 * time.Millisecond, 20 * time.Millisecond
 	model, called := unreachableModel()
 	closed := make(chan error, 1)
-	stream := pydanticai.AGUI(ai.NewAgent[struct{}, string](model), pydanticai.WithStreamEndGrace(pydanticai.AGUIConfig[struct{}]{
+	stream := AGUI(ai.NewAgent[struct{}, string](model), withStreamEndGrace(AGUIConfig[struct{}]{
 		Timeout: timeout,
 		OnClose: func(_ struct{}, err error) { closed <- err },
 	}, grace))
@@ -2675,7 +2674,7 @@ func Test_TimeoutEndsAStreamWhoseClientStoppedReading(t *testing.T) {
 
 	ends, closed := make(chan error, 1), make(chan error, 1)
 	app := fiber.New()
-	app.Post("/agui", pydanticai.AGUI(talkativeAgent(), pydanticai.WithStreamEndGrace(pydanticai.AGUIConfig[struct{}]{
+	app.Post("/agui", AGUI(talkativeAgent(), withStreamEndGrace(AGUIConfig[struct{}]{
 		Timeout:  200 * time.Millisecond,
 		OnRunEnd: func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
 		OnClose:  func(_ struct{}, err error) { closed <- err },
@@ -2727,7 +2726,7 @@ func Test_CompressKeepsTheCutOfAClientThatStoppedReading(t *testing.T) {
 			t.Parallel()
 
 			closed := make(chan error, 1)
-			config := pydanticai.AGUIConfig[struct{}]{
+			config := AGUIConfig[struct{}]{
 				CancelOnShutdown: shutdown,
 				OnClose:          func(_ struct{}, err error) { closed <- err },
 			}
@@ -2736,8 +2735,8 @@ func Test_CompressKeepsTheCutOfAClientThatStoppedReading(t *testing.T) {
 			}
 			app := fiber.New()
 			app.Use(compress.New())
-			app.Post("/agui", pydanticai.AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()),
-				pydanticai.WithStreamEndGrace(config, 50*time.Millisecond)))
+			app.Post("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()),
+				withStreamEndGrace(config, 50*time.Millisecond)))
 
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
@@ -2775,7 +2774,7 @@ func Test_TimeoutLeavesTheClientOfARunThatIsSlowToEnd(t *testing.T) {
 		return textResponse("late"), nil
 	}))
 	closed := make(chan error, 1)
-	app := newApp("/agui", pydanticai.AGUI(agent, pydanticai.WithStreamEndGrace(pydanticai.AGUIConfig[struct{}]{
+	app := newApp("/agui", AGUI(agent, withStreamEndGrace(AGUIConfig[struct{}]{
 		Timeout: 200 * time.Millisecond,
 		OnClose: func(_ struct{}, err error) { closed <- err },
 	}, 100*time.Millisecond)))
@@ -2800,8 +2799,8 @@ func Test_AConnectionServesTheNextRequestAfterAStreamThatTimedOut(t *testing.T) 
 			if compressed {
 				app.Use(compress.New())
 			}
-			app.Post("/agui", pydanticai.AGUI(slowAgent(), pydanticai.WithStreamEndGrace(
-				pydanticai.AGUIConfig[struct{}]{Timeout: 50 * time.Millisecond}, 100*time.Millisecond)))
+			app.Post("/agui", AGUI(slowAgent(), withStreamEndGrace(
+				AGUIConfig[struct{}]{Timeout: 50 * time.Millisecond}, 100*time.Millisecond)))
 			url := listen(t, app) + "/agui"
 			client := &http.Client{Transport: &http.Transport{}} // asks for gzip, and decodes it
 			t.Cleanup(client.CloseIdleConnections)
@@ -2848,9 +2847,9 @@ func benchmarkStream[Config any](
 }
 
 func Benchmark_AGUI(b *testing.B) {
-	benchmarkStream(b, "/agui", aguiBody, pydanticai.AGUI[struct{}, string])
+	benchmarkStream(b, "/agui", aguiBody, AGUI[struct{}, string])
 }
 
 func Benchmark_Vercel(b *testing.B) {
-	benchmarkStream(b, "/chat", vercelBody, pydanticai.Vercel[struct{}, string])
+	benchmarkStream(b, "/chat", vercelBody, Vercel[struct{}, string])
 }

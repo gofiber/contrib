@@ -1,4 +1,4 @@
-package pydanticai_test
+package pydanticai
 
 import (
 	"bufio"
@@ -26,7 +26,6 @@ import (
 	"github.com/Kludex/pydantic-ai-go/ai/models/openai"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
-	"github.com/gofiber/contrib/v3/pydanticai"
 	"github.com/gofiber/contrib/v3/pydanticai/internal/agenttest"
 	"github.com/gofiber/contrib/v3/pydanticai/pydanticaitest"
 	"github.com/gofiber/fiber/v3"
@@ -169,7 +168,7 @@ func Test_MCP_ToolsOfAServer(t *testing.T) {
 
 	// Neither subtest is parallel: the calls of both runs are counted after them.
 	t.Run("AG-UI", func(t *testing.T) {
-		_, body := post(t, newApp("/agui", pydanticai.AGUI(agent)), "/agui", aguiBody)
+		_, body := post(t, newApp("/agui", AGUI(agent)), "/agui", aguiBody)
 		events := aguiEvents(t, body)
 		require.Equal(t, agui.EventRunFinished, events[len(events)-1].Type)
 
@@ -185,7 +184,7 @@ func Test_MCP_ToolsOfAServer(t *testing.T) {
 	})
 
 	t.Run("Vercel", func(t *testing.T) {
-		_, body := post(t, newApp("/chat", pydanticai.Vercel(agent)), "/chat", vercelBody)
+		_, body := post(t, newApp("/chat", Vercel(agent)), "/chat", vercelBody)
 		chunks, done := vercelChunks(t, body)
 		require.True(t, done)
 		var inputs, outputs int
@@ -225,7 +224,7 @@ func Test_MCP_ToolsActOnBehalfOfTheUser(t *testing.T) {
 		c.Locals("mcp-token", token)
 		return c.Next()
 	})
-	app.Post("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[struct{}]{
+	app.Post("/chat", Vercel(agent, VercelConfig[struct{}]{
 		RunOptions: func(c fiber.Ctx) ([]ai.RunOption, error) {
 			token := fiber.Locals[string](c, "mcp-token")
 			catalog := aimcp.NewHTTPToolset[struct{}](aimcp.HTTPToolsetConfig{
@@ -298,7 +297,7 @@ func Test_MCP_CredentialsStayWithTheServer(t *testing.T) {
 		Headers: map[string]string{"Authorization": "Bearer secret"},
 	}, aimcp.WithID("catalog")))
 
-	_, body := post(t, newApp("/agui", pydanticai.AGUI(agent)), "/agui", aguiBody)
+	_, body := post(t, newApp("/agui", AGUI(agent)), "/agui", aguiBody)
 	require.Equal(t, []string{"search", "weather"}, toolCallNames(aguiEvents(t, body)), "the redirect was followed")
 
 	requests := catalog.authorizations()
@@ -331,7 +330,7 @@ func Test_MCP_ASessionThatAllRequestsShare(t *testing.T) {
 	}
 	closed := make(chan error, 1)
 	app := fiber.New()
-	app.Post("/agui", pydanticai.AGUI(agent, pydanticai.AGUIConfig[struct{}]{
+	app.Post("/agui", AGUI(agent, AGUIConfig[struct{}]{
 		CancelOnShutdown: true, // the runs stop before the session closes
 		OnClose:          func(_ struct{}, err error) { step("the run ended"); closed <- err },
 	}))
@@ -372,7 +371,7 @@ func Test_MCP_ProviderHostedServerWithALocalFallback(t *testing.T) {
 	})
 	agent := ai.NewAgent[struct{}, string](fakes.NewTestModel(), ai.WithCapabilities(capability))
 
-	_, body := post(t, newApp("/agui", pydanticai.AGUI(agent)), "/agui", aguiBody)
+	_, body := post(t, newApp("/agui", AGUI(agent)), "/agui", aguiBody)
 	require.Equal(t, []string{"search"}, toolCallNames(aguiEvents(t, body)), "only the allowed tool is offered")
 	require.Equal(t, []mcpCall{{tool: "search", authorization: "Bearer service-token"}}, catalog.called())
 }
@@ -398,7 +397,7 @@ func Test_MCP_ServersOfAConfigFile(t *testing.T) {
 		agent.AddToolset(toolset)
 	}
 
-	_, body := post(t, newApp("/agui", pydanticai.AGUI(agent)), "/agui", aguiBody)
+	_, body := post(t, newApp("/agui", AGUI(agent)), "/agui", aguiBody)
 	names := toolCallNames(aguiEvents(t, body))
 	require.Len(t, names, 2)
 	for _, name := range names {
@@ -421,7 +420,7 @@ func Test_MCP_Apps(t *testing.T) {
 	t.Run("AG-UI", func(t *testing.T) {
 		t.Parallel()
 
-		_, body := post(t, newApp("/agui", pydanticai.AGUI(agent)), "/agui", aguiBody)
+		_, body := post(t, newApp("/agui", AGUI(agent)), "/agui", aguiBody)
 		var snapshots []agui.Event
 		for _, event := range aguiEvents(t, body) {
 			if event.Type == agui.EventActivitySnapshot {
@@ -441,7 +440,7 @@ func Test_MCP_Apps(t *testing.T) {
 	t.Run("Vercel", func(t *testing.T) {
 		t.Parallel()
 
-		_, body := post(t, newApp("/chat", pydanticai.Vercel(agent)), "/chat", vercelBody)
+		_, body := post(t, newApp("/chat", Vercel(agent)), "/chat", vercelBody)
 		chunks, done := vercelChunks(t, body)
 		require.True(t, done)
 		var apps []vercel.Chunk
@@ -539,7 +538,7 @@ func Test_MCP_ServerInMemory(t *testing.T) {
 	}, aimcp.WithID("catalog")))
 
 	app := fiber.New()
-	app.Post("/chat", pydanticai.AGUI(agent))
+	app.Post("/chat", AGUI(agent))
 
 	request := newRequest(fiber.MethodPost, "/chat", fiber.MIMEApplicationJSON, aguiBody)
 	response, err := app.Test(request, testConfig)
@@ -669,7 +668,7 @@ func Test_MCPHandler_RunsTheAgent(t *testing.T) {
 	t.Parallel()
 
 	agent := ai.NewAgent[struct{}, string](agenttest.Answering("Paris."))
-	session := mcpConnect(t, mcpServe(t, mcpApp(pydanticai.MCP(agent))), "")
+	session := mcpConnect(t, mcpServe(t, mcpApp(MCP(agent))), "")
 
 	ctx, cancel := context.WithTimeout(context.Background(), observeTimeout)
 	defer cancel()
@@ -706,14 +705,14 @@ func Test_MCPHandler_Identity(t *testing.T) {
 	t.Run("the name of the agent", func(t *testing.T) {
 		t.Parallel()
 
-		session := mcpConnect(t, mcpServe(t, mcpApp(pydanticai.MCP(agent))), "")
+		session := mcpConnect(t, mcpServe(t, mcpApp(MCP(agent))), "")
 		require.Equal(t, "support", session.InitializeResult().ServerInfo.Name)
 	})
 
 	t.Run("configured", func(t *testing.T) {
 		t.Parallel()
 
-		app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+		app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 			Name: "helpdesk", Version: "2.3.4", Tool: "consult.agent", Description: "Consult the support agent",
 		}))
 		session := mcpConnect(t, mcpServe(t, app), "")
@@ -752,7 +751,7 @@ func Test_MCPHandler_Output(t *testing.T) {
 		t.Parallel()
 
 		agent := ai.NewAgent[struct{}, forecast](fakes.NewTestModel())
-		session := mcpConnect(t, mcpServe(t, mcpApp(pydanticai.MCP(agent))), "")
+		session := mcpConnect(t, mcpServe(t, mcpApp(MCP(agent))), "")
 
 		result := mcpAsk(t, session, "Weather in Paris?")
 		require.False(t, result.IsError)
@@ -768,7 +767,7 @@ func Test_MCPHandler_Output(t *testing.T) {
 		t.Parallel()
 
 		agent := ai.NewAgent[struct{}, listing](fakes.NewTestModel())
-		session := mcpConnect(t, mcpServe(t, mcpApp(pydanticai.MCP(agent))), "")
+		session := mcpConnect(t, mcpServe(t, mcpApp(MCP(agent))), "")
 
 		result := mcpAsk(t, session, "List the cities")
 		require.False(t, result.IsError)
@@ -782,7 +781,7 @@ func Test_MCPHandler_Output(t *testing.T) {
 
 		ends := make(chan error, 1)
 		agent := ai.NewAgent[struct{}, unwritable](fakes.NewTestModel())
-		app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+		app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 			OnRunEnd: func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
 		}))
 		result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
@@ -796,7 +795,7 @@ func Test_MCPHandler_Output(t *testing.T) {
 
 		var seen atomic.Value
 		agent := ai.NewAgent[struct{}, unwritable](fakes.NewTestModel())
-		app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+		app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 			ErrorMessage: func(err error) string {
 				seen.Store(err.Error())
 				return "The assistant is not available."
@@ -857,7 +856,7 @@ func Test_MCPHandler_DepsAreThoseOfTheRequest(t *testing.T) {
 		c.Locals("user", name)
 		return c.Next()
 	})
-	app.All("/mcp", pydanticai.MCP(agent, pydanticai.MCPConfig[user]{
+	app.All("/mcp", MCP(agent, MCPConfig[user]{
 		Deps: func(c fiber.Ctx) (user, error) { return user{Name: fiber.Locals[string](c, "user")}, nil },
 		OnRunEnd: func(deps user, _ *ai.RunInfo, _ error) {
 			count, _ := seen.LoadOrStore(deps.Name, new(atomic.Int32))
@@ -900,7 +899,7 @@ func Test_MCPHandler_ToolsActOnBehalfOfTheUser(t *testing.T) {
 		c.Locals("user", strings.TrimPrefix(c.Get("Authorization"), "Bearer "))
 		return c.Next()
 	})
-	app.All("/mcp", pydanticai.MCP(mcpUserAgent(), pydanticai.MCPConfig[user]{
+	app.All("/mcp", MCP(mcpUserAgent(), MCPConfig[user]{
 		Deps: func(c fiber.Ctx) (user, error) { return user{Name: fiber.Locals[string](c, "user")}, nil },
 	}))
 	endpoint := mcpServe(t, app)
@@ -942,7 +941,7 @@ func Test_MCPHandler_RequestContextValuesAreAvailableToTools(t *testing.T) {
 		c.SetContext(context.WithValue(c.Context(), traceKey{}, "trace-42"))
 		return c.Next()
 	})
-	app.All("/mcp", pydanticai.MCP(agent))
+	app.All("/mcp", MCP(agent))
 
 	require.False(t, mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello").IsError)
 	require.Equal(t, "trace-42", seen.Load())
@@ -975,7 +974,7 @@ func Test_MCPHandler_ToolContextOutlivesTheCall(t *testing.T) {
 		c.Locals("user", "alice")
 		return c.Next()
 	})
-	app.All("/mcp", pydanticai.MCP(agent))
+	app.All("/mcp", MCP(agent))
 	session := mcpConnect(t, mcpServe(t, app), "")
 
 	for range 200 {
@@ -998,7 +997,7 @@ func Test_MCPHandler_RunOptions(t *testing.T) {
 		}
 		return &ai.ModelResponse{Parts: []ai.ResponsePart{ai.TextPart{Content: "ok"}}}, nil
 	}))
-	app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+	app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 		RunOptions: func(fiber.Ctx) ([]ai.RunOption, error) {
 			return []ai.RunOption{ai.WithRunInstructions("Answer in French.")}, nil
 		},
@@ -1012,7 +1011,7 @@ func Test_MCPHandler_FailedCallbacksAnswerTheRequest(t *testing.T) {
 	t.Parallel()
 
 	agent := ai.NewAgent[struct{}, string](agenttest.Answering("ok"))
-	for name, config := range map[string]pydanticai.MCPConfig[struct{}]{
+	for name, config := range map[string]MCPConfig[struct{}]{
 		"Deps": {Deps: func(fiber.Ctx) (struct{}, error) { return struct{}{}, fiber.ErrForbidden }},
 		"RunOptions": {RunOptions: func(fiber.Ctx) ([]ai.RunOption, error) {
 			return nil, fiber.ErrForbidden
@@ -1021,7 +1020,7 @@ func Test_MCPHandler_FailedCallbacksAnswerTheRequest(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			endpoint := mcpServe(t, mcpApp(pydanticai.MCP(agent, config)))
+			endpoint := mcpServe(t, mcpApp(MCP(agent, config)))
 			response, _ := mcpPost(t, endpoint, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil)
 			require.Equal(t, fiber.StatusForbidden, response.StatusCode, "the error is returned from the handler")
 		})
@@ -1032,7 +1031,7 @@ func Test_MCPHandler_Next(t *testing.T) {
 	t.Parallel()
 
 	app := fiber.New()
-	app.All("/mcp", pydanticai.MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")), pydanticai.MCPConfig[struct{}]{
+	app.All("/mcp", MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")), MCPConfig[struct{}]{
 		Next: func(c fiber.Ctx) bool { return c.Get("X-Skip") != "" },
 	}), func(c fiber.Ctx) error {
 		return c.SendString("skipped")
@@ -1047,16 +1046,16 @@ func Test_MCPHandler_Next(t *testing.T) {
 func Test_MCPHandler_Panics(t *testing.T) {
 	t.Parallel()
 
-	require.Panics(t, func() { pydanticai.MCP[struct{}, string](nil) })
+	require.Panics(t, func() { MCP[struct{}, string](nil) })
 	agent := ai.NewAgent[struct{}, string](agenttest.Answering("ok"))
 	for _, name := range []string{"has space", "", strings.Repeat("a", 129), "ask?"} {
 		if name == "" {
-			require.NotPanics(t, func() { pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{Tool: name}) }, "the default")
+			require.NotPanics(t, func() { MCP(agent, MCPConfig[struct{}]{Tool: name}) }, "the default")
 			continue
 		}
-		require.Panics(t, func() { pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{Tool: name}) }, name)
+		require.Panics(t, func() { MCP(agent, MCPConfig[struct{}]{Tool: name}) }, name)
 	}
-	require.NotPanics(t, func() { pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{Tool: "Ask_the-agent.v1"}) })
+	require.NotPanics(t, func() { MCP(agent, MCPConfig[struct{}]{Tool: "Ask_the-agent.v1"}) })
 }
 
 func Test_MCPHandler_Errors(t *testing.T) {
@@ -1069,7 +1068,7 @@ func Test_MCPHandler_Errors(t *testing.T) {
 
 		ends := make(chan error, 1)
 		agent := ai.NewAgent[struct{}, string](agenttest.Failing(secret))
-		app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+		app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 			OnRunEnd: func(_ struct{}, run *ai.RunInfo, err error) {
 				if run != nil {
 					ends <- err
@@ -1087,7 +1086,7 @@ func Test_MCPHandler_Errors(t *testing.T) {
 
 		var seen atomic.Value
 		agent := ai.NewAgent[struct{}, string](agenttest.Failing(secret))
-		app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+		app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 			ErrorMessage: func(err error) string {
 				seen.Store(err)
 				return "The assistant is not available."
@@ -1103,7 +1102,7 @@ func Test_MCPHandler_Errors(t *testing.T) {
 		t.Parallel()
 
 		model := agenttest.Answering("must not be called")
-		session := mcpConnect(t, mcpServe(t, mcpApp(pydanticai.MCP(ai.NewAgent[struct{}, string](model)))), "")
+		session := mcpConnect(t, mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](model)))), "")
 		for _, question := range []string{"", "  \n\t"} {
 			result := mcpAsk(t, session, question)
 			require.True(t, result.IsError)
@@ -1114,7 +1113,7 @@ func Test_MCPHandler_Errors(t *testing.T) {
 	t.Run("a missing question", func(t *testing.T) {
 		t.Parallel()
 
-		session := mcpConnect(t, mcpServe(t, mcpApp(pydanticai.MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok"))))), "")
+		session := mcpConnect(t, mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok"))))), "")
 		ctx, cancel := context.WithTimeout(context.Background(), observeTimeout)
 		defer cancel()
 		result, err := session.CallTool(ctx, &mcpsdk.CallToolParams{Name: "ask", Arguments: map[string]any{}})
@@ -1130,7 +1129,7 @@ func Test_MCPHandler_Errors(t *testing.T) {
 			return "deleted", nil
 		}, ai.WithApprovalRequired())
 		ends := make(chan error, 1)
-		app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+		app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 			OnRunEnd: func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
 		}))
 		result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Delete it")
@@ -1151,7 +1150,7 @@ func Test_MCPHandler_Timeout(t *testing.T) {
 		canceled <- ctx.Err()
 		return nil, ctx.Err()
 	}))
-	app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{Timeout: 50 * time.Millisecond}))
+	app := mcpApp(MCP(agent, MCPConfig[struct{}]{Timeout: 50 * time.Millisecond}))
 
 	result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
 	require.True(t, result.IsError)
@@ -1169,7 +1168,7 @@ func Test_MCPHandler_TimeoutDefaults(t *testing.T) {
 
 			model, deadlines := agenttest.DeadlineProbe()
 			agent := ai.NewAgent[struct{}, string](model)
-			app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{Timeout: tc.timeout}))
+			app := mcpApp(MCP(agent, MCPConfig[struct{}]{Timeout: tc.timeout}))
 
 			require.False(t, mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello").IsError)
 			agenttest.Receive(t, deadlines, "the model call").Require(t, tc.want)
@@ -1186,7 +1185,7 @@ func Test_MCPHandler_OnRunEnd(t *testing.T) {
 	}
 	ends := make(chan end, 1)
 	agent := ai.NewAgent[struct{}, string](agenttest.Answering("ok"))
-	app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+	app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 		OnRunEnd: func(_ struct{}, run *ai.RunInfo, err error) { ends <- end{run: run, err: err} },
 	}))
 	require.False(t, mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello").IsError)
@@ -1223,7 +1222,7 @@ func Test_MCPHandler_Panics_AreErrorsOfTheTool(t *testing.T) {
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			ends := make(chan error, 1)
-			app := mcpApp(pydanticai.MCP(test.agent, pydanticai.MCPConfig[struct{}]{
+			app := mcpApp(MCP(test.agent, MCPConfig[struct{}]{
 				OnRunEnd: func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
 			}))
 			result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
@@ -1237,7 +1236,7 @@ func Test_MCPHandler_Panics_AreErrorsOfTheTool(t *testing.T) {
 
 	t.Run("ErrorMessage", func(t *testing.T) {
 		var seen atomic.Value
-		app := mcpApp(pydanticai.MCP(model, pydanticai.MCPConfig[struct{}]{
+		app := mcpApp(MCP(model, MCPConfig[struct{}]{
 			ErrorMessage: func(err error) string {
 				seen.Store(err.Error())
 				return "The assistant is not available."
@@ -1254,7 +1253,7 @@ func Test_MCPHandler_PanicsInCallbacksAreLogged(t *testing.T) {
 	logs := agenttest.CaptureLog(t)
 
 	agent := ai.NewAgent[struct{}, string](agenttest.Answering("ok"))
-	app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+	app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 		OnRunEnd: func(struct{}, *ai.RunInfo, error) { panic("bug in OnRunEnd") },
 	}))
 	result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
@@ -1273,7 +1272,7 @@ func Test_MCPHandler_PanicWhileEncodingTheOutput(t *testing.T) {
 
 	ends := make(chan error, 1)
 	agent := ai.NewAgent[struct{}, explosive](fakes.NewTestModel())
-	app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+	app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 		OnRunEnd: func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
 	}))
 	result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
@@ -1287,7 +1286,7 @@ func Test_MCPHandler_Methods(t *testing.T) {
 	t.Parallel()
 
 	// The specification has a GET answered with 405, which Fiber does for a route of POST only.
-	handler := pydanticai.MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")))
+	handler := MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")))
 	postOnly := fiber.New()
 	postOnly.Post("/mcp", handler)
 	for name, app := range map[string]*fiber.App{"mounted with All": mcpApp(handler), "mounted with Post": postOnly} {
@@ -1330,7 +1329,7 @@ func Test_MCPHandler_Origin(t *testing.T) {
 			t.Parallel()
 
 			var resolved atomic.Int32
-			handler := pydanticai.MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")), pydanticai.MCPConfig[struct{}]{
+			handler := MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")), MCPConfig[struct{}]{
 				AllowedOrigins: test.allowed,
 				Deps: func(fiber.Ctx) (struct{}, error) {
 					resolved.Add(1)
@@ -1365,14 +1364,14 @@ func Test_MCPHandler_AllowedOriginsMustBeOrigins(t *testing.T) {
 		"https://app.example.com:", "https://bücher.example", "https://:443", "https://:8443",
 	} {
 		require.Panics(t, func() {
-			pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{AllowedOrigins: []string{"https://ok.example", origin}})
+			MCP(agent, MCPConfig[struct{}]{AllowedOrigins: []string{"https://ok.example", origin}})
 		}, "%q", origin)
 	}
 	for _, origin := range []string{
 		"https://app.example.com", "http://localhost:3000", "https://[::1]:8443", "http://[::1]", "http://app.example.com:80",
 	} {
 		require.NotPanics(t, func() {
-			pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{AllowedOrigins: []string{origin}})
+			MCP(agent, MCPConfig[struct{}]{AllowedOrigins: []string{origin}})
 		}, "%q", origin)
 	}
 }
@@ -1396,7 +1395,7 @@ func Test_MCPHandler_SubscriptionsDoNotKeepRequestsOpen(t *testing.T) {
 		mu.Unlock()
 		return c.Next()
 	})
-	app.All("/mcp", pydanticai.MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok"))))
+	app.All("/mcp", MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok"))))
 	endpoint := mcpServe(t, app)
 
 	// The server has nothing to tell, so the response ends with its result. The test subscribes
@@ -1458,7 +1457,7 @@ func Test_MCPHandler_CancelOnShutdown(t *testing.T) {
 		canceled <- context.Cause(ctx)
 		return nil, ctx.Err()
 	}))
-	app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+	app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 		CancelOnShutdown: true,
 		OnRunEnd:         func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
 	}))
@@ -1492,7 +1491,7 @@ func Test_MCPHandler_CancelOnShutdownWithATimeout(t *testing.T) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}))
-	app := mcpApp(pydanticai.MCP(agent, pydanticai.MCPConfig[struct{}]{
+	app := mcpApp(MCP(agent, MCPConfig[struct{}]{
 		CancelOnShutdown: true,
 		Timeout:          time.Minute,
 	}))
@@ -1526,7 +1525,7 @@ func Test_MCPHandler_ShutdownWaitsForARunByDefault(t *testing.T) {
 			return &ai.ModelResponse{Parts: []ai.ResponsePart{ai.TextPart{Content: "late"}}}, nil
 		}
 	}))
-	app := mcpApp(pydanticai.MCP(agent))
+	app := mcpApp(MCP(agent))
 	session := mcpConnect(t, mcpServe(t, app), "")
 
 	answered := mcpCallAsync(session, "Hello")
@@ -1555,7 +1554,7 @@ func Test_MCPHandler_AnotherAgentUsesTheServer(t *testing.T) {
 		}
 		return c.Next()
 	})
-	app.Post("/mcp", pydanticai.MCP(support))
+	app.Post("/mcp", MCP(support))
 	endpoint := mcpServe(t, app)
 
 	assistant := ai.NewAgent[struct{}, string](fakes.NewTestModel()) // calls every tool once
@@ -1613,7 +1612,7 @@ func Test_MCPHandler_StreamedBodiesAreReadUpToTheLimitOnly(t *testing.T) {
 	t.Parallel()
 
 	const limit = mcpsdk.DefaultMaxRequestBodyBytes
-	handler := pydanticai.MCP(ai.NewAgent[struct{}, string](agenttest.Answering("Paris.")))
+	handler := MCP(ai.NewAgent[struct{}, string](agenttest.Answering("Paris.")))
 	url := listen(t, newApp("/mcp", handler, fiber.Config{StreamRequestBody: true, BodyLimit: 1 << 10}))
 	addr := strings.TrimPrefix(url, "http://")
 	const (
@@ -1690,7 +1689,7 @@ func Test_MCPHandler_StreamedBodiesAreReadUpToTheLimitOnly(t *testing.T) {
 func Test_MCPHandler_StreamedBodiesWaitForDeps(t *testing.T) {
 	t.Parallel()
 
-	handler := pydanticai.MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")), pydanticai.MCPConfig[struct{}]{
+	handler := MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")), MCPConfig[struct{}]{
 		Deps: func(fiber.Ctx) (struct{}, error) { return struct{}{}, fiber.ErrUnauthorized },
 	})
 	addr := strings.TrimPrefix(listen(t, newApp("/mcp", handler, fiber.Config{StreamRequestBody: true, BodyLimit: 1 << 10})), "http://")
@@ -1712,7 +1711,7 @@ func Test_MCPHandler_RejectsBatches(t *testing.T) {
 		runs.Add(1)
 		return textResponse("ok"), nil
 	})
-	handler := pydanticai.MCP(ai.NewAgent[struct{}, string](model))
+	handler := MCP(ai.NewAgent[struct{}, string](model))
 	call := func(id int) string {
 		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"ask","arguments":{"question":"Hello"}}}`, id)
 	}
@@ -1767,7 +1766,7 @@ func Test_MCPHandler_RejectsBatches(t *testing.T) {
 func Test_MCPHandler_AnswersWithJSON(t *testing.T) {
 	t.Parallel()
 
-	endpoint := mcpServe(t, mcpApp(pydanticai.MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")))))
+	endpoint := mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok")))))
 	for name, test := range map[string]struct {
 		message string
 		headers map[string]string
@@ -1789,7 +1788,7 @@ func Test_MCPHandler_AnswersWithJSON(t *testing.T) {
 func Test_MCPHandler_ClientsOfEarlierVersions(t *testing.T) {
 	t.Parallel()
 
-	endpoint := mcpServe(t, mcpApp(pydanticai.MCP(ai.NewAgent[struct{}, string](agenttest.Answering("Paris.")))))
+	endpoint := mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](agenttest.Answering("Paris.")))))
 	headers := map[string]string{"Mcp-Protocol-Version": "2025-06-18"}
 
 	response, body := mcpPost(t, endpoint, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{`+
@@ -1826,7 +1825,7 @@ func ExampleMCP() {
 		c.Locals("user", c.Get("X-User"))
 		return c.Next()
 	})
-	app.Post("/mcp", pydanticai.MCP(agent, pydanticai.MCPConfig[supportDeps]{
+	app.Post("/mcp", MCP(agent, MCPConfig[supportDeps]{
 		Deps: func(c fiber.Ctx) (supportDeps, error) {
 			return supportDeps{UserID: fiber.Locals[string](c, "user")}, nil
 		},
@@ -1845,7 +1844,7 @@ const (
 
 func Benchmark_MCP(b *testing.B) {
 	app := fiber.New()
-	app.Post("/mcp", pydanticai.MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok"))))
+	app.Post("/mcp", MCP(ai.NewAgent[struct{}, string](agenttest.Answering("ok"))))
 	handler := app.Handler()
 
 	// The headers tell which method a message calls, without parsing the body.
