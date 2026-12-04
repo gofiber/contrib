@@ -8,11 +8,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	lognoop "go.opentelemetry.io/otel/log/noop"
@@ -74,6 +75,22 @@ func (l *recordingLogger) Emit(ctx context.Context, record otellog.Record) {
 	l.provider.mu.Unlock()
 }
 
+type panickingLoggerProvider struct {
+	lognoop.LoggerProvider
+}
+
+func (panickingLoggerProvider) Logger(string, ...otellog.LoggerOption) otellog.Logger {
+	return panickingLogger{}
+}
+
+type panickingLogger struct {
+	lognoop.Logger
+}
+
+func (panickingLogger) Enabled(context.Context, otellog.EnabledParameters) bool { return true }
+
+func (panickingLogger) Emit(context.Context, otellog.Record) { panic("exporter failed") }
+
 func Test_LoggerProvider_EmitsCorrelatedRecords(t *testing.T) {
 	t.Parallel()
 
@@ -120,7 +137,6 @@ func Test_LoggerProvider_EmitsCorrelatedRecords(t *testing.T) {
 	require.Equal(t, int64(len("payload")), got.attrs["http.request.body.size"].AsInt64())
 	require.Equal(t, int64(len("created")), got.attrs["http.response.body.size"].AsInt64())
 	require.Equal(t, int64(8080), got.attrs["server.port"].AsInt64())
-	require.GreaterOrEqual(t, got.attrs[MetricNameHTTPServerRequestDuration].AsFloat64(), float64(0))
 	_, hasErrType := got.attrs["error.type"]
 	require.False(t, hasErrType)
 }
@@ -160,6 +176,7 @@ func Test_LoggerProvider_SeveritiesAndErrors(t *testing.T) {
 	require.Equal(t, otellog.SeverityError, recs[1].record.Severity())
 	require.Equal(t, "ERROR", recs[1].record.SeverityText())
 	require.Equal(t, "500", recs[1].attrs["error.type"].AsString())
+	require.Equal(t, "*errors.errorString", recs[1].attrs["exception.type"].AsString())
 	excMsg := recs[1].attrs["exception.message"].AsString()
 	require.True(t, utf8.ValidString(excMsg))
 	require.Contains(t, excMsg, "boom ")
@@ -198,17 +215,10 @@ func Test_LoggerProvider_PanicEmitsErrorRecord(t *testing.T) {
 func Test_LoggerProvider_DisabledAndNoop(t *testing.T) {
 	t.Parallel()
 
-	t.Run("WithoutLogs skips emission", func(t *testing.T) {
+	t.Run("no logger provider leaves logger nil", func(t *testing.T) {
 		t.Parallel()
-		lp := &recordingLoggerProvider{}
-		app := fiber.New()
-		app.Use(New(WithLoggerProvider(lp), WithoutLogs(true)))
-		app.Get("/ok", func(c fiber.Ctx) error { return c.SendString("ok") })
-
-		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/ok", nil))
-		require.NoError(t, err)
-		require.NoError(t, resp.Body.Close())
-		require.Empty(t, lp.records())
+		m := newMiddleware(config{})
+		require.Nil(t, m.logger)
 	})
 
 	t.Run("noop logger provider leaves logger nil", func(t *testing.T) {
@@ -243,23 +253,76 @@ func Test_LoggerProvider_DisabledAndNoop(t *testing.T) {
 	})
 }
 
-func Test_LoggerProvider_UsesGlobalProviderByDefault(t *testing.T) {
-	prev := otel.GetLoggerProvider()
+func Test_LoggerProvider_ServerPortFromHost(t *testing.T) {
+	t.Parallel()
+
 	lp := &recordingLoggerProvider{}
-	otel.SetLoggerProvider(lp)
-	t.Cleanup(func() {
-		otel.SetLoggerProvider(prev)
-	})
-
 	app := fiber.New()
-	app.Use(New())
-	app.Get("/global", func(c fiber.Ctx) error { return c.SendString("ok") })
+	app.Use(New(WithLoggerProvider(lp)))
+	app.Get("/ok", func(c fiber.Ctx) error { return c.SendString("ok") })
 
-	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/global", nil))
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "http://example.com:9090/ok", nil))
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 
 	recs := lp.records()
 	require.Len(t, recs, 1)
-	require.Equal(t, "GET /global", recs[0].record.Body().AsString())
+	require.Equal(t, int64(9090), recs[0].attrs["server.port"].AsInt64())
+}
+
+func Test_LoggerProvider_TimedOutHandlerKeepsRequestValues(t *testing.T) {
+	t.Parallel()
+
+	lp := &recordingLoggerProvider{}
+	done := make(chan struct{})
+	app := fiber.New()
+	app.Use(New(WithLoggerProvider(lp)))
+	app.Get("/slow", timeout.New(func(c fiber.Ctx) error {
+		defer close(done)
+		<-c.Context().Done()
+		for range 1000 {
+			c.Path("/rewritten")
+		}
+		return nil
+	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/slow", nil))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
+	<-done
+
+	recs := lp.records()
+	require.Len(t, recs, 1)
+	require.Equal(t, "/slow", recs[0].attrs["url.path"].AsString())
+	require.Equal(t, "GET /slow", recs[0].record.Body().AsString())
+}
+
+func Test_LoggerProvider_PanicInEmitKeepsCleanup(t *testing.T) {
+	t.Parallel()
+
+	var parent, restored, handlerCtx context.Context
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) (err error) {
+		parent = c.Context()
+		defer func() {
+			if recover() != nil {
+				restored = c.Context()
+				err = c.SendStatus(fiber.StatusInternalServerError)
+			}
+		}()
+		return c.Next()
+	})
+	app.Use(New(WithLoggerProvider(panickingLoggerProvider{})))
+	app.Get("/ok", func(c fiber.Ctx) error {
+		handlerCtx = c.Context()
+		return c.SendString("ok")
+	})
+
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/ok", nil))
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.True(t, restored == parent, "the outer middleware gets its context back")
+	require.ErrorIs(t, handlerCtx.Err(), context.Canceled)
 }

@@ -93,7 +93,7 @@ type middleware struct {
 	// tracing is false for an explicit no-op tracer provider.
 	tracing bool
 	metrics *serverMetrics // nil with WithoutMetrics
-	logger  otellog.Logger // nil with WithoutLogs or noop provider
+	logger  otellog.Logger // nil without WithLoggerProvider or with a no-op one
 
 	serverPortAttr attribute.KeyValue
 
@@ -139,19 +139,14 @@ func newMiddleware(cfg config) *middleware {
 		m.metrics.cacheable = m.CustomMetricAttributes == nil && m.CustomResponseMetricAttributes == nil
 	}
 
-	if !m.withoutLogs {
-		if m.LoggerProvider == nil {
-			m.LoggerProvider = otel.GetLoggerProvider()
-		}
-		switch m.LoggerProvider.(type) {
-		case lognoop.LoggerProvider, *lognoop.LoggerProvider:
-		default:
-			m.logger = m.LoggerProvider.Logger(
-				instrumentationName,
-				otellog.WithInstrumentationVersion(otelcontrib.Version()),
-				otellog.WithSchemaURL(semconv.SchemaURL),
-			)
-		}
+	switch m.LoggerProvider.(type) {
+	case nil, lognoop.LoggerProvider, *lognoop.LoggerProvider:
+	default:
+		m.logger = m.LoggerProvider.Logger(
+			instrumentationName,
+			otellog.WithInstrumentationVersion(otelcontrib.Version()),
+			otellog.WithSchemaURL(semconv.SchemaURL),
+		)
 	}
 
 	if m.Propagators == nil {
@@ -200,7 +195,11 @@ type request struct {
 	chainErr error
 	naming   bool // set while SpanNameFormatter runs, so one that panics is not called again
 
-	// The fields below are set only when metrics is true.
+	// Set at start only with logs.
+	path       string
+	serverPort attribute.KeyValue
+
+	// The fields below are set only when metrics is true; method and scheme also with logs.
 	metrics           bool
 	method            string
 	scheme            string
@@ -266,6 +265,9 @@ func (m *middleware) handle(c fiber.Ctx) error {
 	// Deferred before any callback or handler runs, so a panic still ends the telemetry.
 	defer m.end(c, &r)
 
+	if m.logger != nil {
+		m.startLog(c, &r)
+	}
 	if m.metrics != nil && m.metrics.enabled(ctx) {
 		m.startMetrics(c, &r)
 	}
@@ -418,9 +420,6 @@ func (m *middleware) end(c fiber.Ctx, r *request) {
 	}
 
 	ctx := r.ctx
-	if m.logger != nil {
-		m.emitLog(ctx, c, r)
-	}
 	// A timed-out handler keeps the context it was given.
 	if timedOutResponse(c) == nil {
 		if r.phase != phaseDone {
@@ -435,7 +434,7 @@ func (m *middleware) end(c fiber.Ctx, r *request) {
 	}
 
 	if r.phase != phaseDone {
-		// Last: the propagators and the formatter are application code and may panic.
+		// After the cleanup: the propagators and the formatter are application code and may panic.
 		m.setTraceHeaders(c, ctx, r)
 		if r.span.IsRecording() {
 			format := m.SpanNameFormatter
@@ -444,6 +443,11 @@ func (m *middleware) end(c fiber.Ctx, r *request) {
 			}
 			r.span.SetName(validString(format(c)))
 		}
+	}
+
+	if m.logger != nil {
+		// Last: Enabled and Emit run the SDK's processors, application code too.
+		m.emitLog(context.WithoutCancel(r.ctx), r)
 	}
 }
 

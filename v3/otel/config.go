@@ -31,7 +31,6 @@ type config struct {
 	RedactedQueryParams            []string
 	clientIP                       bool
 	withoutMetrics                 bool
-	withoutLogs                    bool
 }
 
 // Option specifies instrumentation configuration options.
@@ -86,9 +85,8 @@ func WithMeterProvider(provider otelmetric.MeterProvider) Option {
 	})
 }
 
-// WithLoggerProvider specifies a logger provider to use for emitting HTTP
-// request log records. If none is specified, the global provider is used.
-// A noop provider emits no log records.
+// WithLoggerProvider turns on one log record per request, emitted with provider.
+// Without it no records are emitted; pass otel.GetLoggerProvider() for the global one.
 func WithLoggerProvider(provider otellog.LoggerProvider) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.LoggerProvider = provider
@@ -225,12 +223,5 @@ func WithCollectClientIP(collect bool) Option {
 func WithoutMetrics(withoutMetrics bool) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.withoutMetrics = withoutMetrics
-	})
-}
-
-// WithoutLogs disables OpenTelemetry log record emission when set to true.
-func WithoutLogs(withoutLogs bool) Option {
-	return optionFunc(func(cfg *config) {
-		cfg.withoutLogs = withoutLogs
 	})
 }
