@@ -326,3 +326,35 @@ func Test_LoggerProvider_PanicInEmitKeepsCleanup(t *testing.T) {
 	require.True(t, restored == parent, "the outer middleware gets its context back")
 	require.ErrorIs(t, handlerCtx.Err(), context.Canceled)
 }
+
+func Test_LoggerProvider_PanicInFormatterKeepsRecord(t *testing.T) {
+	t.Parallel()
+
+	lp := &recordingLoggerProvider{}
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) (err error) {
+		defer func() {
+			if recover() != nil {
+				err = c.SendStatus(fiber.StatusInternalServerError)
+			}
+		}()
+		return c.Next()
+	})
+	app.Use(New(
+		WithTracerProvider(sdktrace.NewTracerProvider()),
+		WithLoggerProvider(lp),
+		WithSpanNameFormatter(func(fiber.Ctx) string { panic("formatter failed") }),
+	))
+	app.Get("/panic", func(fiber.Ctx) error {
+		panic("kaboom")
+	})
+
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/panic", nil))
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	recs := lp.records()
+	require.Len(t, recs, 1)
+	require.Equal(t, otellog.SeverityError, recs[0].record.Severity())
+	require.Equal(t, "panic", recs[0].attrs["error.type"].AsString())
+}

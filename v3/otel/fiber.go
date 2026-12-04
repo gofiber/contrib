@@ -433,6 +433,11 @@ func (m *middleware) end(c fiber.Ctx, r *request) {
 		r.cancel()
 	}
 
+	if m.logger != nil {
+		// Deferred: runs last, also when the formatter or a propagator below panics.
+		defer m.emitLog(context.WithoutCancel(r.ctx), r)
+	}
+
 	if r.phase != phaseDone {
 		// After the cleanup: the propagators and the formatter are application code and may panic.
 		m.setTraceHeaders(c, ctx, r)
@@ -443,11 +448,6 @@ func (m *middleware) end(c fiber.Ctx, r *request) {
 			}
 			r.span.SetName(validString(format(c)))
 		}
-	}
-
-	if m.logger != nil {
-		// Last: Enabled and Emit run the SDK's processors, application code too.
-		m.emitLog(context.WithoutCancel(r.ctx), r)
 	}
 }
 
