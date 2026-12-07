@@ -3,7 +3,7 @@ module github.com/gofiber/contrib/v3/casbin/v2
 go 1.26.0
 
 require (
-	github.com/casbin/casbin/v3 v3.11.0
+	github.com/casbin/casbin/v3 v3.12.0
 	github.com/gofiber/fiber/v3 v3.7.0
 	github.com/gofiber/utils/v2 v2.6.6
 	github.com/valyala/fasthttp v1.81.0
