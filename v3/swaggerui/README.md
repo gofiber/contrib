@@ -137,8 +137,12 @@ app.Use("/swagger-ui", static.New("swagger-ui", static.Config{
 
 `SwaggerDistURL` can also be the URL of your own CDN or an internal server, such as `https://cdn.example.com/swagger-ui-dist`. To load one asset from elsewhere, set its own field (`SwaggerURL`, `SwaggerPresetURL`, `SwaggerStylesURL`, `Favicon32` or `Favicon16`), which takes precedence over `SwaggerDistURL`. Without `SwaggerDistURL`, each of these fields left empty still loads from `unpkg.com`, except that a favicon given for one size only is used for both sizes.
 
+Serving the assets yourself does not turn off Swagger UI's online validator. The badge it adds to the default page sends the spec's URL to `validator.swagger.io`, unless the page is served from `localhost` or `127.0.0.1`. To keep that address private too, use a [custom template](#custom-template) that sets `validatorUrl: null`, such as the one below.
+
 ### Custom template
 `Template` replaces the page that loads Swagger UI, for example to change the options passed to `SwaggerUIBundle`. It is a Go [html/template](https://pkg.go.dev/html/template) and can use `.Title`, `.SpecURL`, `.AssetsURL` (the `SwaggerURL` value), `.SwaggerPresetURL`, `.SwaggerStylesURL`, `.Favicon32`, `.Favicon16`, `.OAuth2CallbackURL`, `.BasePath` and `.Path`. `New` panics if the template does not parse or execute.
+
+This template keeps the default page's layout and turns off the online validator:
 ```go
 const swaggerUITemplate = `<!DOCTYPE html>
 <html lang="en">
@@ -147,16 +151,20 @@ const swaggerUITemplate = `<!DOCTYPE html>
     <title>{{ .Title }}</title>
     <link rel="stylesheet" href="{{ .SwaggerStylesURL }}">
     <link rel="icon" type="image/png" href="{{ .Favicon32 }}" sizes="32x32">
+    <link rel="icon" type="image/png" href="{{ .Favicon16 }}" sizes="16x16">
   </head>
   <body>
     <div id="swagger-ui"></div>
     <script src="{{ .AssetsURL }}"></script>
+    <script src="{{ .SwaggerPresetURL }}"></script>
     <script>
       window.onload = () => {
         window.ui = SwaggerUIBundle({
           url: "{{ .SpecURL }}",
           dom_id: "#swagger-ui",
-          tryItOutEnabled: true,
+          presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],
+          layout: "StandaloneLayout",
+          validatorUrl: null,
         })
       }
     </script>
