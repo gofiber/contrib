@@ -40,6 +40,8 @@ type mcpSearchArgs struct {
 
 type mcpSearchResult struct {
 	Hits []string `json:"hits"`
+	// Caller is the Authorization header of the search, if it had one.
+	Caller string `json:"caller,omitempty"`
 }
 
 type mcpWeatherArgs struct {
@@ -103,7 +105,7 @@ func newMCPCatalog(t *testing.T, block ...bool) *mcpCatalog {
 				<-ctx.Done()
 				return nil, mcpSearchResult{}, ctx.Err()
 			}
-			return nil, mcpSearchResult{Hits: []string{"guide for " + in.Query}}, nil
+			return nil, mcpSearchResult{Hits: []string{"guide for " + in.Query}, Caller: req.Extra.Header.Get("Authorization")}, nil
 		})
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name: "weather", Description: "Show the weather",
@@ -257,11 +259,19 @@ func Test_MCP_ToolsActOnBehalfOfTheUser(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	for i := range users {
+	for i, user := range users {
 		require.NoError(t, errs[i])
 		require.Equal(t, fiber.StatusOK, statuses[i])
 		_, done := vercelChunks(t, bodies[i])
 		require.True(t, done)
+		// The search answers with the credentials that it got, and each caller reads its own.
+		for name, token := range tokens {
+			if name == user {
+				require.Contains(t, bodies[i], token, user)
+			} else {
+				require.NotContains(t, bodies[i], token, user)
+			}
+		}
 	}
 
 	var seen []string
@@ -1360,6 +1370,8 @@ func Test_MCPHandler_AllowedOriginsMustBeOrigins(t *testing.T) {
 		"", "*", "app.example.com", "https://", "ftp://app.example.com", "https://app.example.com/",
 		"https://app.example.com/path", "https://app.example.com?x=1", "https://user@app.example.com",
 		"https://app.example.com:", "https://bücher.example", "https://:443", "https://:8443",
+		"https://app.example.com?", "https://app.example.com#", "https://app.example.com:0",
+		"https://app.example.com:65536", "https://app.example.com:99999", "https://app.example.com:08443",
 	} {
 		require.Panics(t, func() {
 			MCP(agent, MCPConfig[struct{}]{AllowedOrigins: []string{"https://ok.example", origin}})
@@ -1367,6 +1379,7 @@ func Test_MCPHandler_AllowedOriginsMustBeOrigins(t *testing.T) {
 	}
 	for _, origin := range []string{
 		"https://app.example.com", "http://localhost:3000", "https://[::1]:8443", "http://[::1]", "http://app.example.com:80",
+		"HTTPS://App.Example.COM", "https://app.example.com:443", "http://localhost:65535",
 	} {
 		require.NotPanics(t, func() {
 			MCP(agent, MCPConfig[struct{}]{AllowedOrigins: []string{origin}})
@@ -1699,6 +1712,26 @@ func Test_MCPHandler_StreamedBodiesWaitForDeps(t *testing.T) {
 	require.Contains(t, line, "401")
 }
 
+// A message of more than 4 MiB gets 413 whatever it holds, also when the BodyLimit of the app
+// lets it in whole. With StreamRequestBody its declared length is enough, as tested above.
+func Test_MCPHandler_LargeMessagesAreTooLarge(t *testing.T) {
+	t.Parallel()
+
+	model, called := unreachableModel()
+	endpoint := mcpServe(t, newApp("/mcp", MCP(ai.NewAgent[struct{}, string](model)), fiber.Config{BodyLimit: 8 << 20}))
+	padding := strings.Repeat(" ", mcpsdk.DefaultMaxRequestBodyBytes)
+	for name, message := range map[string]string{
+		"a batch":          "[" + callMessage + padding + "]",
+		"a single message": callMessage + padding,
+	} {
+		response, answer := mcpPost(t, endpoint, message, map[string]string{
+			"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "ask",
+		})
+		require.Equal(t, fiber.StatusRequestEntityTooLarge, response.StatusCode, "%s: %s", name, answer)
+	}
+	require.False(t, called.Load())
+}
+
 // A batch starts all of its calls behind the one request that a limiter counts. Versions since
 // 2025-06-18 have no batches, and the SDK takes a request without a version for 2025-03-26.
 func Test_MCPHandler_RejectsBatches(t *testing.T) {
@@ -1813,19 +1846,20 @@ func Test_MCPHandler_ClientsOfEarlierVersions(t *testing.T) {
 
 type supportDeps struct{ UserID string }
 
-// MCP serves an agent at one route, behind the authentication middleware, with the
-// dependencies of the authenticated user.
+// MCP serves an agent at one route, with the dependencies of the user that the
+// authentication middleware of the application verified, and turns away a request
+// without one.
 func ExampleMCP() {
 	agent := ai.NewAgent[supportDeps, string](openai.NewModel("gpt-5-mini"))
 
 	app := fiber.New()
-	app.Use("/mcp", func(c fiber.Ctx) error { // your authentication middleware
-		c.Locals("user", c.Get("X-User"))
-		return c.Next()
-	})
 	app.Post("/mcp", MCP(agent, MCPConfig[supportDeps]{
 		Deps: func(c fiber.Ctx) (supportDeps, error) {
-			return supportDeps{UserID: fiber.Locals[string](c, "user")}, nil
+			user, ok := c.Locals("user").(string) // set by your authentication middleware
+			if !ok {
+				return supportDeps{}, fiber.ErrUnauthorized
+			}
+			return supportDeps{UserID: user}, nil
 		},
 		Description: "Ask the support agent about orders and refunds.",
 		Timeout:     2 * time.Minute,

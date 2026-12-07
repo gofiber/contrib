@@ -94,8 +94,9 @@ type RunConfig[Deps, Output any] struct {
 }
 
 type runRequest struct {
-	Prompt         string `json:"prompt"`
-	ConversationID string `json:"conversation_id"`
+	Prompt string `json:"prompt"`
+	// ConversationID is nil when the field is missing or null.
+	ConversationID *string `json:"conversation_id"`
 }
 
 type runResponse[Output any] struct {
@@ -148,11 +149,11 @@ func Run[Deps, Output any](agent *ai.Agent[Deps, Output], config ...RunConfig[De
 				return fiber.NewError(fiber.StatusBadRequest, "prompt is required")
 			}
 			prompt, deps, options = request.input.Prompt, request.deps, request.options
-			if id := request.input.ConversationID; id != "" {
-				if utils.TrimSpace(id) == "" {
+			if id := request.input.ConversationID; id != nil {
+				if utils.TrimSpace(*id) == "" {
 					return fiber.NewError(fiber.StatusBadRequest, "conversation_id must not be blank")
 				}
-				options = append([]ai.RunOption{ai.WithConversationID(id)}, options...)
+				options = append([]ai.RunOption{ai.WithConversationID(*id)}, options...)
 			}
 		}
 
@@ -236,11 +237,11 @@ func (e *Error) Is(target error) bool {
 	return ok && status != nil && status.Code == e.Code
 }
 
-// StatusCode returns the HTTP status code that describes err best: that of a
-// *fiber.Error in the chain, else 400 for input that the AG-UI or the Vercel AI
-// adapter rejects, 429 for a usage limit, 504 for a deadline, 503 for a
-// cancellation, 422 for a content filter, 502 for a failing model and 500; 200
-// for nil.
+// StatusCode returns the HTTP status code that describes err best: that of the
+// first *fiber.Error in the chain if it is an error status, else 400 for input
+// that the AG-UI or the Vercel AI adapter rejects, 429 for a usage limit, 504 for
+// a deadline, 503 for a cancellation, 422 for a content filter, 502 for a failing
+// model and 500; 200 for nil.
 func StatusCode(err error) int {
 	if err == nil {
 		return fiber.StatusOK
@@ -375,25 +376,33 @@ func (l requestLimits) check(c fiber.Ctx) error {
 	return nil
 }
 
+// read returns the body if it has at most maxBytes. A streamed body that it reads
+// stays the body of the request, as a buffered one does, for Respond and the
+// middleware.
 func (l requestLimits) read(c fiber.Ctx) ([]byte, error) {
-	var body []byte
-	if stream := c.BodyStream(); stream != nil {
-		// Like the adapters, read at most one byte beyond the limit, to keep a huge
-		// body out of memory.
-		if int64(c.ContentLength()) > l.maxBytes {
-			return nil, errBodyTooLarge
+	stream := c.BodyStream()
+	if stream == nil {
+		if body := c.BodyRaw(); int64(len(body)) <= l.maxBytes {
+			return body, nil
 		}
-		// No +1 on math.MaxInt64: it would wrap around and read nothing.
-		var err error
-		if body, err = io.ReadAll(io.LimitReader(stream, min(l.maxBytes, math.MaxInt64-1)+1)); err != nil {
-			return nil, fiber.NewError(fiber.StatusBadRequest, "read request body")
-		}
-	} else {
-		body = c.BodyRaw()
+		return nil, errBodyTooLarge
+	}
+	// Like the adapters, read at most one byte beyond the limit, to keep a huge
+	// body out of memory.
+	if int64(c.ContentLength()) > l.maxBytes {
+		return nil, errBodyTooLarge
+	}
+	// No +1 on math.MaxInt64: it would wrap around and read nothing.
+	body, err := io.ReadAll(io.LimitReader(stream, min(l.maxBytes, math.MaxInt64-1)+1))
+	if err != nil {
+		return nil, fiber.NewError(fiber.StatusBadRequest, "read request body")
 	}
 	if int64(len(body)) > l.maxBytes {
 		return nil, errBodyTooLarge
 	}
+	// Only for a streamed body: SetBodyRaw puts the buffer of a buffered one back in
+	// the pool, while the body would still point into it.
+	c.Request().SetBodyRaw(body)
 	return body, nil
 }
 

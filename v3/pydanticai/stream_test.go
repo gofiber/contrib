@@ -1874,9 +1874,9 @@ func Test_AGUI_AStreamedBodyThatDoesNotArriveIsABadRequest(t *testing.T) {
 func Test_AGUI_ReleasesTheBufferOfLargeBodies(t *testing.T) {
 	t.Parallel()
 
-	bodyLength := func(body string) int {
+	bodyLength := func(body string, config fiber.Config) int {
 		var length atomic.Int64
-		app := fiber.New()
+		app := fiber.New(config)
 		app.Use(func(c fiber.Ctx) error {
 			err := c.Next()
 			length.Store(int64(len(c.Body())))
@@ -1888,13 +1888,18 @@ func Test_AGUI_ReleasesTheBufferOfLargeBodies(t *testing.T) {
 		return int(length.Load())
 	}
 
-	// A small body stays where it is for the middleware that runs after the handler.
-	require.Equal(t, len(aguiBody), bodyLength(aguiBody))
-
-	// A large one is not kept for as long as the run takes.
 	large := aguiBody[:len(aguiBody)-len(`"Hello"}]}`)] + `"` + strings.Repeat("x", 100<<10) + `"}]}`
 	require.Greater(t, len(large), 100<<10)
-	require.Zero(t, bodyLength(large))
+	for name, config := range map[string]fiber.Config{
+		"buffered": {},
+		// Above the BodyLimit, fasthttp streams the body, and the handler reads it.
+		"streamed": {StreamRequestBody: true, BodyLimit: 64},
+	} {
+		// A small body stays where it is for the middleware that runs after the handler.
+		require.Equal(t, len(aguiBody), bodyLength(aguiBody, config), name)
+		// A large one is not kept for as long as the run takes.
+		require.Zero(t, bodyLength(large, config), name)
+	}
 }
 
 // The limit is checked against the body plus one byte, which must not overflow.
@@ -2301,6 +2306,71 @@ func Test_ARequestWhoseContextEndedIsAnsweredWithItsStatus(t *testing.T) {
 		}
 	}
 }
+
+// A request whose context ends while its body arrives starts no run either: every handler
+// checks the context once it has read the body.
+func Test_ARequestWhoseContextEndsWhileItsBodyArrivesStartsNoRun(t *testing.T) {
+	t.Parallel()
+
+	type handle = func(agent *ai.Agent[struct{}, string]) fiber.Handler
+	handlers := map[string]struct {
+		body    string
+		headers map[string]string
+		handle  handle
+	}{
+		"AG-UI":  {body: aguiBody, handle: func(agent *ai.Agent[struct{}, string]) fiber.Handler { return AGUI(agent) }},
+		"Vercel": {body: vercelBody, handle: func(agent *ai.Agent[struct{}, string]) fiber.Handler { return Vercel(agent) }},
+		"Run":    {body: runBody, handle: func(agent *ai.Agent[struct{}, string]) fiber.Handler { return Run(agent) }},
+		"MCP": {
+			body: callMessage,
+			headers: map[string]string{
+				"Accept": "application/json, text/event-stream", "Mcp-Protocol-Version": "2026-07-28",
+				"Mcp-Method": "tools/call", "Mcp-Name": "ask",
+			},
+			handle: func(agent *ai.Agent[struct{}, string]) fiber.Handler { return MCP(agent) },
+		},
+	}
+	for name, handler := range handlers {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			model, called := unreachableModel()
+			var cancel context.CancelFunc
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				var ctx context.Context
+				ctx, cancel = context.WithCancel(c.Context())
+				defer cancel()
+				c.SetContext(ctx)
+				return c.Next()
+			})
+			app.Post("/", handler.handle(ai.NewAgent[struct{}, string](model)))
+
+			// The body is streamed, and the middleware gives up on the request as the handler reads it.
+			ctx := new(fasthttp.RequestCtx)
+			ctx.Request.Header.SetMethod(fiber.MethodPost)
+			ctx.Request.SetRequestURI("/")
+			ctx.Request.Header.SetContentType(fiber.MIMEApplicationJSON)
+			for name, value := range handler.headers {
+				ctx.Request.Header.Set(name, value)
+			}
+			body := strings.NewReader(handler.body)
+			ctx.Request.SetBodyStream(readFunc(func(p []byte) (int, error) {
+				cancel()
+				return body.Read(p)
+			}), body.Len())
+			app.Handler()(ctx)
+
+			require.Equal(t, fiber.StatusServiceUnavailable, ctx.Response.StatusCode(), "%s", ctx.Response.Body())
+			require.False(t, called.Load(), "the agent ran for a request whose context had ended")
+		})
+	}
+}
+
+// readFunc is an io.Reader that calls itself.
+type readFunc func(p []byte) (int, error)
+
+func (f readFunc) Read(p []byte) (int, error) { return f(p) }
 
 // The sse middleware reports a write that failed when the handler of the stream returns
 // no error: for a run that completed, a heartbeat that its client no longer took.

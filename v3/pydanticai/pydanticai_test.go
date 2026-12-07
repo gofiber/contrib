@@ -82,6 +82,11 @@ func Test_Run_ConversationID(t *testing.T) {
 	_, body := post(t, app, "/ask", `{"prompt":"Hello","conversation_id":"conversation-1"}`)
 	require.Equal(t, "conversation-1", decodeObject(t, body)["conversation_id"])
 
+	// null is no ID, as a missing field is: the agent generates one.
+	resp, body := post(t, app, "/ask", `{"prompt":"Hello","conversation_id":null}`)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode, body)
+	require.NotEmpty(t, decodeObject(t, body)["conversation_id"])
+
 	// Options chosen by the server win over what the client sent.
 	app = newApp("/ask", Run(agent, RunConfig[struct{}, string]{
 		RunOptions: func(fiber.Ctx) ([]ai.RunOption, error) {
@@ -153,6 +158,7 @@ func Test_Run_RejectsInvalidRequests(t *testing.T) {
 		{"missing prompt", fiber.MethodPost, fiber.MIMEApplicationJSON, `{}`, fiber.StatusBadRequest},
 		{"empty prompt", fiber.MethodPost, fiber.MIMEApplicationJSON, `{"prompt":""}`, fiber.StatusBadRequest},
 		{"blank prompt", fiber.MethodPost, fiber.MIMEApplicationJSON, `{"prompt":" \n\t"}`, fiber.StatusBadRequest},
+		{"empty conversation id", fiber.MethodPost, fiber.MIMEApplicationJSON, `{"prompt":"Hello","conversation_id":""}`, fiber.StatusBadRequest},
 		{"blank conversation id", fiber.MethodPost, fiber.MIMEApplicationJSON, `{"prompt":"Hello","conversation_id":" \t"}`, fiber.StatusBadRequest},
 		{"invalid json", fiber.MethodPost, fiber.MIMEApplicationJSON, `{`, fiber.StatusBadRequest},
 		{"wrong content type", fiber.MethodPost, fiber.MIMETextPlain, runBody, fiber.StatusUnsupportedMediaType},
@@ -283,14 +289,20 @@ func Test_Run_RespondReadsALargeBody(t *testing.T) {
 	t.Parallel()
 
 	request := `{"prompt":"` + strings.Repeat("a", 128<<10) + `"}`
-	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), RunConfig[struct{}, string]{
-		Respond: func(c fiber.Ctx, _ *ai.RunResult[string]) error {
-			return c.SendString(strconv.Itoa(len(c.Body())))
-		},
-	}))
+	for name, config := range map[string]fiber.Config{
+		"buffered": {},
+		// Above the BodyLimit, fasthttp streams the body, and Run reads it.
+		"streamed": {StreamRequestBody: true, BodyLimit: 1 << 10},
+	} {
+		app := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), RunConfig[struct{}, string]{
+			Respond: func(c fiber.Ctx, _ *ai.RunResult[string]) error {
+				return c.SendString(strconv.Itoa(len(c.Body())))
+			},
+		}), config)
 
-	_, body := post(t, app, "/ask", request)
-	require.Equal(t, strconv.Itoa(len(request)), body, "Run keeps the body for Respond")
+		_, body := post(t, app, "/ask", request)
+		require.Equal(t, strconv.Itoa(len(request)), body, "%s: Run keeps the body for Respond", name)
+	}
 }
 
 func Test_Run_AgentErrorsAreMappedAndHidden(t *testing.T) {

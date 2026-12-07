@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -125,9 +126,9 @@ type mcpAskInput struct {
 // MCP returns a handler that serves agent as an MCP server over Streamable HTTP,
 // with one tool that runs the agent with the question of the caller (see
 // ExampleMCP). It has no sessions: each request is answered with one JSON
-// response, a message of more than 4 MiB gets 413 and a JSON-RPC batch gets 400.
-// It panics when agent is nil, the tool name is invalid or an allowed origin is
-// malformed.
+// response. A message of more than 4 MiB gets 413, whatever it holds, and a
+// JSON-RPC batch gets 400. It panics when agent is nil, the tool name is invalid
+// or an allowed origin is malformed.
 func MCP[Deps, Output any](agent *ai.Agent[Deps, Output], config ...MCPConfig[Deps]) fiber.Handler {
 	if agent == nil {
 		panic("pydanticai: agent must not be nil")
@@ -168,20 +169,17 @@ func MCP[Deps, Output any](agent *ai.Agent[Deps, Output], config ...MCPConfig[De
 		if err != nil {
 			return err
 		}
-		// A request that a middleware gave up on is never answered, so run nothing.
-		if err = context.Cause(c.Context()); err != nil {
-			return newError(err)
-		}
-
 		// With StreamRequestBody the body is still on the connection and the BodyLimit of the
 		// app does not apply, while the adaptor reads all of it before the SDK checks its
-		// limit: read what the SDK accepts, and no more.
-		if c.BodyStream() != nil {
-			body, err := limits.read(c)
-			if err != nil {
-				return err
-			}
-			c.Request().SetBodyRaw(body)
+		// limit: read what the SDK accepts, and no more. The size is checked first, also for
+		// a buffered body that a larger BodyLimit let in, so a large batch gets 413 too.
+		if _, err = limits.read(c); err != nil {
+			return err
+		}
+		// A request that a middleware gave up on, also while its body arrived, is never
+		// answered, so run nothing.
+		if err = context.Cause(c.Context()); err != nil {
+			return newError(err)
 		}
 
 		shutdown := shutdownSignal(c, cfg.CancelOnShutdown)
@@ -208,18 +206,17 @@ func MCP[Deps, Output any](agent *ai.Agent[Deps, Output], config ...MCPConfig[De
 // without Mcp-Protocol-Version) would start all of its calls at once, behind the
 // one request that a limiter in front of the route counts. It reports whether it
 // answered. It consumes only the whitespace before the first byte, which JSON
-// ignores, and reads no more than the SDK would.
+// ignores. The handler has checked the size of the body before.
 func rejectBatch(w http.ResponseWriter, r *http.Request) bool {
-	body := http.MaxBytesReader(w, r.Body, maxMCPRequestBytes)
 	// Buffered: a body of blank space would otherwise cost one Read per byte.
-	buffered := bufio.NewReaderSize(body, 512)
+	buffered := bufio.NewReaderSize(r.Body, 512)
 	r.Body = struct {
 		io.Reader
 		io.Closer
-	}{buffered, body}
+	}{buffered, r.Body}
 	for {
 		first, err := buffered.ReadByte()
-		if err != nil { // empty, blank or too large: the handler of the SDK answers it
+		if err != nil { // empty or blank: the handler of the SDK answers it
 			return false
 		}
 		switch first {
@@ -235,15 +232,17 @@ func rejectBatch(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // mcpOrigins returns the allowed origins as browsers send them (lower case, no
-// default port). It panics on one that is not an origin, and on one that no
-// browser sends: an empty port, or a host that is not in its ASCII form.
+// default port). It panics on one that is not an origin, also with an empty query
+// or fragment, and on one that no browser sends: a port that is empty, outside 1
+// to 65535 or with leading zeros, or a host that is not in its ASCII form.
 func mcpOrigins(allowed []string) []string {
 	origins := make([]string, len(allowed))
 	for i, origin := range allowed {
 		parsed, err := url.Parse(origin)
+		// The scheme and the host must be all there is: no path, user, query or fragment.
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" ||
-			parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil ||
-			strings.HasSuffix(parsed.Host, ":") || strings.ContainsFunc(parsed.Host, func(r rune) bool { return r > unicode.MaxASCII }) {
+			!strings.EqualFold(parsed.Scheme+"://"+parsed.Host, origin) || !browserPort(parsed) ||
+			strings.ContainsFunc(parsed.Host, func(r rune) bool { return r > unicode.MaxASCII }) {
 			panic(fmt.Sprintf("pydanticai: invalid MCP origin %q, want a scheme, a host and an optional port", origin))
 		}
 		host := parsed.Host
@@ -253,6 +252,17 @@ func mcpOrigins(allowed []string) []string {
 		origins[i] = strings.ToLower(parsed.Scheme + "://" + host)
 	}
 	return origins
+}
+
+// browserPort reports whether origin has no port or one that browsers send: a
+// number from 1 to 65535 without leading zeros.
+func browserPort(origin *url.URL) bool {
+	port := origin.Port()
+	if port == "" {
+		return !strings.HasSuffix(origin.Host, ":")
+	}
+	number, err := strconv.Atoi(port)
+	return err == nil && number >= 1 && number <= 65535 && strconv.Itoa(number) == port
 }
 
 func mcpOriginAllowed(allowed []string, origin string) bool {
