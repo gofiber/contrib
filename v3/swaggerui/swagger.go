@@ -1,6 +1,7 @@
 package swaggerui
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -53,18 +54,50 @@ type Config struct {
 	// Optional. Default: 3600 (1 hour)
 	CacheAge int
 
-	// The three components needed to embed swagger-ui
+	// SwaggerDistURL is the URL of a folder that holds the Swagger UI dist
+	// files, such as "/swagger-ui" for a copy that the application serves
+	// itself. It fills each asset URL below that is left empty with the
+	// matching file in that folder, so that no asset is loaded from unpkg.com.
+	//
+	// Optional. Default: ""
+	SwaggerDistURL string
 
 	// SwaggerURL points to the js that generates the SwaggerUI site.
 	//
-	// Defaults to: https://unpkg.com/swagger-ui-dist/swagger-ui-bundle.js
+	// Optional. Default: https://unpkg.com/swagger-ui-dist/swagger-ui-bundle.js,
+	// or swagger-ui-bundle.js in SwaggerDistURL if that is set
 	SwaggerURL string
 
+	// SwaggerPresetURL points to the js of the Swagger UI standalone preset.
+	//
+	// Optional. Default: https://unpkg.com/swagger-ui-dist/swagger-ui-standalone-preset.js,
+	// or swagger-ui-standalone-preset.js in SwaggerDistURL if that is set
 	SwaggerPresetURL string
+
+	// SwaggerStylesURL points to the Swagger UI style sheet.
+	//
+	// Optional. Default: https://unpkg.com/swagger-ui-dist/swagger-ui.css,
+	// or swagger-ui.css in SwaggerDistURL if that is set
 	SwaggerStylesURL string
 
+	// Favicon32 and Favicon16 point to the 32x32 and 16x16 favicons. When only
+	// one of them is set and SwaggerDistURL is not, it is used for both sizes.
+	//
+	// Optional. Default: https://unpkg.com/swagger-ui-dist/favicon-32x32.png and
+	// https://unpkg.com/swagger-ui-dist/favicon-16x16.png, or favicon-32x32.png
+	// and favicon-16x16.png in SwaggerDistURL if that is set
 	Favicon32 string
 	Favicon16 string
+
+	// Template is a custom html/template that renders the Swagger UI page in
+	// place of the default one. It can use .Title, .SpecURL, .AssetsURL (the
+	// SwaggerURL value), .SwaggerPresetURL, .SwaggerStylesURL, .Favicon32,
+	// .Favicon16, .OAuth2CallbackURL, .BasePath and .Path.
+	//
+	// New panics if the template does not parse or execute.
+	//
+	// Optional. Default: "" (the default Swagger UI page)
+	Template string
 }
 
 // ConfigDefault is the default config
@@ -161,6 +194,9 @@ func New(config ...Config) fiber.Handler {
 		}
 	})
 
+	// Resolve the Swagger UI asset URLs
+	resolveAssetURLs(&cfg)
+
 	// Define UI Options
 	uiOpts := []docui.Option{
 		docui.WithUIBasePath(cfg.BasePath),
@@ -170,6 +206,9 @@ func New(config ...Config) fiber.Handler {
 	}
 	if cfg.SwaggerURL != "" {
 		uiOpts = append(uiOpts, docui.WithUIAssetsURL(cfg.SwaggerURL))
+	}
+	if cfg.Template != "" {
+		uiOpts = append(uiOpts, docui.WithUITemplate(cfg.Template))
 	}
 
 	swaggerOpts := docui.SwaggerUIOptions{
@@ -200,4 +239,22 @@ func New(config ...Config) fiber.Handler {
 		// Pass Fiber context to handler
 		return middlewareHandler(c)
 	}
+}
+
+// resolveAssetURLs fills the asset URLs left empty with the matching file in
+// SwaggerDistURL, if set, and uses a favicon given for one size only for both.
+func resolveAssetURLs(cfg *Config) {
+	if cfg.SwaggerDistURL != "" {
+		// Concatenate: path.Join would turn "https://" into "https:/"
+		base := strings.TrimRight(cfg.SwaggerDistURL, "/") + "/"
+		cfg.SwaggerURL = cmp.Or(cfg.SwaggerURL, base+"swagger-ui-bundle.js")
+		cfg.SwaggerPresetURL = cmp.Or(cfg.SwaggerPresetURL, base+"swagger-ui-standalone-preset.js")
+		cfg.SwaggerStylesURL = cmp.Or(cfg.SwaggerStylesURL, base+"swagger-ui.css")
+		cfg.Favicon32 = cmp.Or(cfg.Favicon32, base+"favicon-32x32.png")
+		cfg.Favicon16 = cmp.Or(cfg.Favicon16, base+"favicon-16x16.png")
+	}
+
+	// docui loads both favicons from unpkg.com unless both are set
+	cfg.Favicon16 = cmp.Or(cfg.Favicon16, cfg.Favicon32)
+	cfg.Favicon32 = cmp.Or(cfg.Favicon32, cfg.Favicon16)
 }
