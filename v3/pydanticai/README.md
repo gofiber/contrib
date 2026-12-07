@@ -10,11 +10,6 @@ id: pydanticai
 
 [pydantic-ai-go](https://github.com/Kludex/pydantic-ai-go) support for Fiber. The handlers serve an agent to a chat frontend over the [AG-UI](https://docs.ag-ui.com) or the [Vercel AI SDK](https://ai-sdk.dev) protocol, as a JSON endpoint, or as an [MCP](https://modelcontextprotocol.io) server.
 
-- The dependencies and run options of the agent come from the `fiber.Ctx` of each request, so tools can act on behalf of the authenticated user.
-- A streamed run is canceled when its client disconnects or its `Timeout` elapses.
-- `OnRunEnd` reports what every run consumed, including runs that failed or lost their client.
-- A panic in a tool fails the run and not the process, also when tools run concurrently.
-
 **Compatible with Fiber v3.**
 
 ## Go version support
@@ -49,8 +44,6 @@ pydanticai.StatusCode(err error) int
 | `Vercel` | the UI message stream of the Vercel AI SDK 5 to 7            | the `useChat` hook of the AI SDK                        |
 | `Run`    | one JSON response                                            | server-to-server calls and structured output            |
 | `MCP`    | [MCP](https://modelcontextprotocol.io) over Streamable HTTP  | MCP clients, such as desktop assistants or other agents |
-
-The handlers answer `POST` requests, so mount them with `app.Post`.
 
 ## Examples
 
@@ -358,29 +351,11 @@ app.Post("/mcp", pydanticai.MCP(agent, pydanticai.MCPConfig[Deps]{
 - **Callers.** Derive `Deps` from the authenticated request, never from the arguments of the tool. `Deps` and `RunOptions` are called for every message of a client, also for those that only list the tool, so keep them cheap.
 - **Browsers.** A request with an `Origin` header gets `403` unless `AllowedOrigins` lists that origin. A client that is not a browser sends none.
 - **Messages.** The server keeps no session and answers every message with one JSON response, so it cannot send progress, sampling or elicitation requests. A JSON-RPC batch gets `400`, and a message of more than 4 MiB `413`.
-- **Errors.** A failed run is an error of the tool, with the text described under [Errors, logging and usage](#errors-logging-and-usage).
+- **Errors.** A failed run is an error of the tool, with the text described under [Errors, logging and usage](#errors-logging-and-usage). A run that ends with deferred tool calls, such as a tool that needs approval, fails too (`Not Implemented` by default).
 
 ## Model providers
 
-The handlers work with every model of pydantic-ai-go: the provider is chosen by the model that you pass to `ai.NewAgent`. Each provider is a package under `github.com/Kludex/pydantic-ai-go/ai/models/`, among them OpenAI, Azure OpenAI, Anthropic, Google Gemini and Vertex AI, Amazon Bedrock, Mistral, Groq, DeepSeek, xAI, OpenRouter, Ollama and vLLM. A model reads its credentials from the environment, or takes them as options:
-
-```go
-// name is the name of the model at the provider.
-hosted := anthropic.NewModel(name, anthropic.WithAPIKey(apiKey))
-
-// Any OpenAI-compatible service.
-gateway := openai.NewModel("my-model", openai.WithProvider(openai.ProviderConfig{
-    Name:    "my-gateway",
-    BaseURL: "https://gateway.example.com/v1",
-    APIKey:  apiKey,
-}))
-
-// The provider from configuration, for example MODEL=openai:gpt-5-mini.
-// Package github.com/Kludex/pydantic-ai-go/ai/models/infer.
-configured, err := infer.Model(os.Getenv("MODEL"))
-```
-
-[Provider configuration](https://github.com/Kludex/pydantic-ai-go/blob/main/docs/providers.md) in the documentation of pydantic-ai-go lists every provider with its environment variables and options.
+The handlers work with every model of pydantic-ai-go: the provider is chosen by the model that you pass to `ai.NewAgent`. Each provider is a package under `github.com/Kludex/pydantic-ai-go/ai/models/`. A model reads its credentials from the environment, or takes them as options. [Provider configuration](https://github.com/Kludex/pydantic-ai-go/blob/main/docs/providers.md) in the documentation of pydantic-ai-go lists every provider with its environment variables and options.
 
 ## Config
 
@@ -434,7 +409,7 @@ Both are forms of one type, `StreamConfig`, whose `Adapter` is an `agui.Config` 
 ## Timeouts, disconnects and shutdown
 
 - **Disconnects.** While a stream is open, `AGUI` and `Vercel` write a comment line every `HeartbeatInterval`. A write that fails cancels the run, so a client that closed its connection is noticed within a few heartbeats.
-- **Timeout.** `Timeout` ends a run that takes longer. `AGUI` and `Vercel` have none by default: set one to bound a run whose client keeps its connection open without reading, which nothing else notices. `Run` and `MCP` cannot notice a client that left at all, so their default is 5 minutes.
+- **Timeout.** `AGUI` and `Vercel` have none by default: set one to bound a run whose client keeps its connection open without reading, which nothing else notices. `Run` and `MCP` cannot notice a client that left at all, so their default is 5 minutes.
 - **Shutdown.** A shutdown waits for the runs in flight. With `CancelOnShutdown`, the handlers cancel them when the server starts shutting down, and `OnRunEnd` and `OnClose` receive an error that wraps `ai.ErrRunCancelled`.
 - **`WriteTimeout`.** `fiber.Config.WriteTimeout` applies to a whole response and cuts every stream that takes longer. Leave it at zero, or set it above the longest run that you accept.
 
@@ -446,7 +421,7 @@ How a stream ends:
 | `Timeout` elapses, or the server shuts down with `CancelOnShutdown` | `RUN_FINISHED` without an outcome | `abort` chunk, then `[DONE]`  |
 | The run fails or panics                                             | `RUN_ERROR`                       | `error` chunk, then `[DONE]`  |
 
-The status of the response is `200` in all of these cases, because it is sent before the run starts. When the client disconnects, the run is canceled and nothing more is sent.
+The status of the response is `200` in all of these cases, because it is sent before the run starts.
 
 ## Middleware
 
