@@ -500,3 +500,56 @@ func TestNewWithFileContent(t *testing.T) {
 		require.Equal(t, "success", string(bodyBytes))
 	})
 }
+
+func TestSelfHostedAssetsAndTemplate(t *testing.T) {
+	t.Run("Self-hosted asset URLs and OAuth2CallbackURL", func(t *testing.T) {
+		app := fiber.New()
+
+		app.Use(New(Config{
+			FileContent:       swaggerJSON,
+			FilePath:          "swagger.json",
+			SwaggerURL:        "/assets/swagger-ui-bundle.js",
+			SwaggerPresetURL:  "/assets/swagger-ui-standalone-preset.js",
+			SwaggerStylesURL:  "/assets/swagger-ui.css",
+			Favicon32:         "/assets/favicon-32x32.png",
+			Favicon16:         "/assets/favicon-16x16.png",
+			OAuth2CallbackURL: "/oauth2-redirect.html",
+		}))
+
+		resp := performRequest("GET", "/docs", app)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		html := string(body)
+
+		require.Contains(t, html, "/assets/swagger-ui-bundle.js")
+		require.Contains(t, html, "/assets/swagger-ui-standalone-preset.js")
+		require.Contains(t, html, "/assets/swagger-ui.css")
+		require.Contains(t, html, "/assets/favicon-32x32.png")
+		require.Contains(t, html, "/assets/favicon-16x16.png")
+		require.Contains(t, html, "/oauth2-redirect.html")
+		require.NotContains(t, html, "unpkg.com")
+	})
+
+	t.Run("Custom Template overrides default HTML", func(t *testing.T) {
+		app := fiber.New()
+
+		customTpl := `<!DOCTYPE html><html><head><title>{{ .Title }}</title></head><body>custom:{{ .SpecURL }}</body></html>`
+		app.Use(New(Config{
+			FileContent: swaggerJSON,
+			FilePath:    "swagger.json",
+			Title:       "Self Hosted Docs",
+			Template:    customTpl,
+		}))
+
+		resp := performRequest("GET", "/docs", app)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		html := string(body)
+
+		require.Contains(t, html, "<title>Self Hosted Docs</title>")
+		require.Contains(t, html, "custom:/swagger.json")
+		require.NotContains(t, html, "unpkg.com")
+	})
+}

@@ -65,6 +65,16 @@ type Config struct {
 
 	Favicon32 string
 	Favicon16 string
+
+	// OAuth2CallbackURL sets the URL called after OAuth2 login.
+	//
+	// Optional. Default: ""
+	OAuth2CallbackURL string
+
+	// Template overrides the default SwaggerUI HTML template.
+	//
+	// Optional. Default: ""
+	Template string
 }
 
 // ConfigDefault is the default config
@@ -171,12 +181,16 @@ func New(config ...Config) fiber.Handler {
 	if cfg.SwaggerURL != "" {
 		uiOpts = append(uiOpts, docui.WithUIAssetsURL(cfg.SwaggerURL))
 	}
+	if cfg.Template != "" {
+		uiOpts = append(uiOpts, docui.WithUITemplate(cfg.Template))
+	}
 
 	swaggerOpts := docui.SwaggerUIOptions{
-		SwaggerPresetURL: cfg.SwaggerPresetURL,
-		SwaggerStylesURL: cfg.SwaggerStylesURL,
-		Favicon32:        cfg.Favicon32,
-		Favicon16:        cfg.Favicon16,
+		OAuth2CallbackURL: cfg.OAuth2CallbackURL,
+		SwaggerPresetURL:  cfg.SwaggerPresetURL,
+		SwaggerStylesURL:  cfg.SwaggerStylesURL,
+		Favicon32:         cfg.Favicon32,
+		Favicon16:         cfg.Favicon16,
 	}
 	if swaggerOpts != (docui.SwaggerUIOptions{}) {
 		uiOpts = append(uiOpts, docui.WithSwaggerUIOptions(swaggerOpts))

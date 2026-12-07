@@ -101,6 +101,30 @@ app.Use(swaggerui.New(swaggerui.Config{
 }))
 ```
 
+Self-hosting Swagger UI assets (offline / air-gapped):
+1. Download the `dist/` files from [swagger-api/swagger-ui](https://github.com/swagger-api/swagger-ui/releases) into `./public/swagger-ui`.
+2. Serve them with Fiber's `static` middleware and point `swaggerui.Config` to those local paths:
+```go
+import (
+    "github.com/gofiber/contrib/v3/swaggerui"
+    "github.com/gofiber/fiber/v3"
+    "github.com/gofiber/fiber/v3/middleware/static"
+)
+
+app.Get("/swagger-assets/*", static.New("./public/swagger-ui"))
+
+app.Use(swaggerui.New(swaggerui.Config{
+    BasePath:         "/",
+    FilePath:         "./docs/swagger.json",
+    Path:             "docs",
+    SwaggerURL:       "/swagger-assets/swagger-ui-bundle.js",
+    SwaggerPresetURL: "/swagger-assets/swagger-ui-standalone-preset.js",
+    SwaggerStylesURL: "/swagger-assets/swagger-ui.css",
+    Favicon32:        "/swagger-assets/favicon-32x32.png",
+    Favicon16:        "/swagger-assets/favicon-16x16.png",
+}))
+```
+
 ### Config
 ```go
 type Config struct {
@@ -139,6 +163,41 @@ type Config struct {
     //
     // Optional. Default: 3600 (1 hour)
     CacheAge int
+
+    // SwaggerURL points to the JS bundle that generates the SwaggerUI site.
+    //
+    // Optional. Default: https://unpkg.com/swagger-ui-dist/swagger-ui-bundle.js
+    SwaggerURL string
+
+    // SwaggerPresetURL points to the SwaggerUI standalone preset JS.
+    //
+    // Optional. Default: https://unpkg.com/swagger-ui-dist/swagger-ui-standalone-preset.js
+    SwaggerPresetURL string
+
+    // SwaggerStylesURL points to the SwaggerUI CSS stylesheet.
+    //
+    // Optional. Default: https://unpkg.com/swagger-ui-dist/swagger-ui.css
+    SwaggerStylesURL string
+
+    // Favicon32 points to the 32x32 favicon.
+    //
+    // Optional. Default: https://unpkg.com/swagger-ui-dist/favicon-32x32.png
+    Favicon32 string
+
+    // Favicon16 points to the 16x16 favicon.
+    //
+    // Optional. Default: https://unpkg.com/swagger-ui-dist/favicon-16x16.png
+    Favicon16 string
+
+    // OAuth2CallbackURL sets the URL called after OAuth2 login.
+    //
+    // Optional. Default: ""
+    OAuth2CallbackURL string
+
+    // Template overrides the default SwaggerUI HTML template.
+    //
+    // Optional. Default: ""
+    Template string
 }
 ```
 
