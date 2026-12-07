@@ -242,7 +242,7 @@ app := fiber.New(fiber.Config{
 
 ### Testing
 
-pydantic-ai-go ships fake models, so the handlers can be tested without a network or an API key. The `pydanticaitest` package decodes the streams of `AGUI` and `Vercel`:
+pydantic-ai-go ships fake models, so the handlers can be tested without a network or an API key. The response of `Vercel` is a stream of server-sent events: each `data:` line holds one `vercel.Chunk` as JSON, and `data: [DONE]` ends it.
 
 ```go
 func TestChat(t *testing.T) {
@@ -258,13 +258,25 @@ func TestChat(t *testing.T) {
     resp, err := app.Test(req)
     require.NoError(t, err)
 
-    chunks, done := pydanticaitest.VercelChunks(t, resp.Body) // github.com/gofiber/contrib/v3/pydanticai/pydanticaitest
-    require.True(t, done)
-    require.Equal(t, "success (no tool calls)", pydanticaitest.VercelText(chunks))
+    var text strings.Builder
+    scanner := bufio.NewScanner(resp.Body)
+    for scanner.Scan() {
+        data, ok := strings.CutPrefix(scanner.Text(), "data: ")
+        if !ok || data == "[DONE]" {
+            continue
+        }
+        var chunk vercel.Chunk // github.com/Kludex/pydantic-ai-go/ai/ui/vercel
+        require.NoError(t, json.Unmarshal([]byte(data), &chunk))
+        if chunk.Type == vercel.ChunkTextDelta {
+            text.WriteString(chunk.Delta)
+        }
+    }
+    require.NoError(t, scanner.Err())
+    require.Equal(t, "success (no tool calls)", text.String())
 }
 ```
 
-`AGUIEvents` and `AGUIText` do the same for AG-UI, and `NewReader` reads a stream record by record while the handler still writes it. `fakes.NewFunctionModel` is a model that answers what a test needs.
+`AGUI` streams `agui.Event` values the same way, without `[DONE]`. `fakes.NewFunctionModel` is a model that answers what a test needs.
 
 ## MCP
 

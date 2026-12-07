@@ -24,13 +24,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	ai "github.com/Kludex/pydantic-ai-go/ai"
 	"github.com/Kludex/pydantic-ai-go/ai/models/fakes"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
-	"github.com/gofiber/contrib/v3/pydanticai/pydanticaitest"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/fiber/v3/middleware/compress"
@@ -254,8 +254,134 @@ func concurrently(t *testing.T, app *fiber.App, target, body string) []string {
 	return bodies
 }
 
+// sseRecord is one record of a server-sent events stream.
+type sseRecord struct {
+	// Data is the data lines of the record, joined by a newline.
+	Data string
+
+	// Heartbeat is true for a record without data lines, such as a comment line.
+	Heartbeat bool
+}
+
+// sseReader reads the records of a server-sent events stream one at a time.
+type sseReader struct{ scanner *bufio.Scanner }
+
+func newSSEReader(stream io.Reader) *sseReader {
+	scanner := bufio.NewScanner(stream)
+	scanner.Buffer(make([]byte, 0, 64<<10), math.MaxInt)
+	return &sseReader{scanner: scanner}
+}
+
+// Next returns the next record, or false at the end or on an error (see Err).
+func (r *sseReader) Next() (sseRecord, bool) {
+	var (
+		data  []string
+		lines int
+	)
+	for r.scanner.Scan() {
+		line := r.scanner.Text()
+		if line == "" {
+			if lines == 0 {
+				continue
+			}
+			return sseRecord{Data: strings.Join(data, "\n"), Heartbeat: len(data) == 0}, true
+		}
+		lines++
+		// Field parsing follows the server-sent events format.
+		if name, value, _ := strings.Cut(line, ":"); name == "data" {
+			data = append(data, strings.TrimPrefix(value, " "))
+		}
+	}
+	return sseRecord{}, false
+}
+
+// NextData is Next for the data of the records that have any, skipping heartbeats.
+func (r *sseReader) NextData() (string, bool) {
+	for {
+		record, ok := r.Next()
+		if !ok {
+			return "", false
+		}
+		if !record.Heartbeat {
+			return record.Data, true
+		}
+	}
+}
+
+// Err returns the error that ended the stream, if any.
+func (r *sseReader) Err() error { return r.scanner.Err() }
+
+// readAGUIEvents decodes the events in the body of an AG-UI response, and fails the
+// test on an error.
+func readAGUIEvents(t testing.TB, body io.Reader) []agui.Event {
+	t.Helper()
+
+	reader := newSSEReader(body)
+	var events []agui.Event
+	for data, ok := reader.NextData(); ok; data, ok = reader.NextData() {
+		var event agui.Event
+		if err := json.Unmarshal([]byte(data), &event); err != nil {
+			t.Fatalf("decode AG-UI event %q: %v", data, err)
+		}
+		events = append(events, event)
+	}
+	if err := reader.Err(); err != nil {
+		t.Fatalf("read the stream: %v", err)
+	}
+	return events
+}
+
+// aguiText joins the text of the messages in events.
+func aguiText(events []agui.Event) string {
+	var text strings.Builder
+	for _, event := range events {
+		if event.Type == agui.EventTextMessageContent {
+			delta, _ := event.Delta.(string)
+			text.WriteString(delta)
+		}
+	}
+	return text.String()
+}
+
+// readVercelChunks decodes the chunks in the body of a Vercel AI response; done
+// reports whether [DONE] ended it. It fails the test on an error.
+func readVercelChunks(t testing.TB, body io.Reader) (chunks []vercel.Chunk, done bool) {
+	t.Helper()
+
+	reader := newSSEReader(body)
+	for data, ok := reader.NextData(); ok; data, ok = reader.NextData() {
+		if done {
+			t.Fatalf("chunk after [DONE]: %s", data)
+		}
+		if data == "[DONE]" {
+			done = true
+			continue
+		}
+		var chunk vercel.Chunk
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			t.Fatalf("decode Vercel AI chunk %q: %v", data, err)
+		}
+		chunks = append(chunks, chunk)
+	}
+	if err := reader.Err(); err != nil {
+		t.Fatalf("read the stream: %v", err)
+	}
+	return chunks, done
+}
+
+// vercelText joins the text of the chunks.
+func vercelText(chunks []vercel.Chunk) string {
+	var text strings.Builder
+	for _, chunk := range chunks {
+		if chunk.Type == vercel.ChunkTextDelta {
+			text.WriteString(chunk.Delta)
+		}
+	}
+	return text.String()
+}
+
 func parseSSE(body string) (data []string, heartbeats int) {
-	reader := pydanticaitest.NewReader(strings.NewReader(body))
+	reader := newSSEReader(strings.NewReader(body))
 	for record, ok := reader.Next(); ok; record, ok = reader.Next() {
 		if record.Heartbeat {
 			heartbeats++
@@ -268,13 +394,13 @@ func parseSSE(body string) (data []string, heartbeats int) {
 
 func aguiEvents(t *testing.T, body string) []agui.Event {
 	t.Helper()
-	return pydanticaitest.AGUIEvents(t, strings.NewReader(body))
+	return readAGUIEvents(t, strings.NewReader(body))
 }
 
 // vercelChunks decodes the chunks of a body, and reports whether [DONE] ended it.
 func vercelChunks(t *testing.T, body string) ([]vercel.Chunk, bool) {
 	t.Helper()
-	return pydanticaitest.VercelChunks(t, strings.NewReader(body))
+	return readVercelChunks(t, strings.NewReader(body))
 }
 
 // aguiFailure returns the message of the RUN_ERROR event that ends the stream.
@@ -301,7 +427,7 @@ func vercelFailure(t *testing.T, body string) string {
 // tellError sends the client the error itself, so that tests can tell failures apart.
 func tellError(err error) string { return err.Error() }
 
-func drain(reader *pydanticaitest.Reader) []string {
+func drain(reader *sseReader) []string {
 	var rest []string
 	for data, ok := reader.NextData(); ok; data, ok = reader.NextData() {
 		rest = append(rest, data)
@@ -388,7 +514,7 @@ func streamProtocols[Deps any]() []streamProtocol[Deps] {
 			reference: func(agent *ai.Agent[Deps, string], l adapterLimits) http.Handler {
 				return agui.NewAdapter(agent, l.agui()).Handler(deps)
 			},
-			text:    func(t *testing.T, body string) string { return pydanticaitest.AGUIText(aguiEvents(t, body)) },
+			text:    func(t *testing.T, body string) string { return aguiText(aguiEvents(t, body)) },
 			failure: aguiFailure,
 			completed: func(t *testing.T, body string) {
 				outcome := aguiFinish(t, body).Outcome
@@ -421,7 +547,7 @@ func streamProtocols[Deps any]() []streamProtocol[Deps] {
 			text: func(t *testing.T, body string) string {
 				chunks, done := vercelChunks(t, body)
 				require.True(t, done, "the stream ends with [DONE]")
-				return pydanticaitest.VercelText(chunks)
+				return vercelText(chunks)
 			},
 			failure: vercelFailure,
 			completed: func(t *testing.T, body string) {
@@ -682,7 +808,7 @@ func Test_AGUI_StreamsRun(t *testing.T) {
 	}, types)
 	require.Equal(t, "thread-1", events[0].ThreadID)
 	require.Equal(t, "run-1", events[0].RunID)
-	require.Equal(t, "success (no tool calls)", pydanticaitest.AGUIText(events))
+	require.Equal(t, "success (no tool calls)", aguiText(events))
 }
 
 func Test_AGUI_MatchesNetHTTPHandler(t *testing.T) {
@@ -988,9 +1114,9 @@ func Test_RunOptions_ChooseTheModelPerRequest(t *testing.T) {
 			return text
 		}
 
-		require.Equal(t, plan.answer, pydanticaitest.AGUIText(aguiEvents(t, body("/agui", aguiBody))), "AG-UI")
+		require.Equal(t, plan.answer, aguiText(aguiEvents(t, body("/agui", aguiBody))), "AG-UI")
 		chunks, _ := vercelChunks(t, body("/chat", vercelBody))
-		require.Equal(t, plan.answer, pydanticaitest.VercelText(chunks), "Vercel")
+		require.Equal(t, plan.answer, vercelText(chunks), "Vercel")
 		require.Contains(t, body("/ask", runBody), plan.answer, "Run")
 	}
 }
@@ -1193,7 +1319,7 @@ func Test_AGUI_ToolsSeeTheRequestContextAndItsCancellation(t *testing.T) {
 	}))
 
 	response, closeConnection := openStream(t, listen(t, app)+"/agui", aguiBody)
-	_, ok := pydanticaitest.NewReader(response.Body).NextData()
+	_, ok := newSSEReader(response.Body).NextData()
 	require.True(t, ok)
 	receive(t, started, "the tool call")
 	closeConnection()
@@ -1344,7 +1470,7 @@ func Test_Vercel_StreamsRun(t *testing.T) {
 		vercel.ChunkFinishStep,
 		vercel.ChunkFinish,
 	}, chunkTypes(chunks))
-	require.Equal(t, "success (no tool calls)", pydanticaitest.VercelText(chunks))
+	require.Equal(t, "success (no tool calls)", vercelText(chunks))
 	require.True(t, strings.HasSuffix(body, "data: [DONE]\n\n"))
 }
 
@@ -1680,7 +1806,7 @@ func Test_AGUI_StreamedBodiesAreReadUpToTheLimitOnly(t *testing.T) {
 			fiber.Config{StreamRequestBody: true, BodyLimit: 64})
 		response, _ := openStream(t, listen(t, app)+"/agui", aguiBody)
 		require.Equal(t, fiber.StatusOK, response.StatusCode)
-		record, ok := pydanticaitest.NewReader(response.Body).NextData()
+		record, ok := newSSEReader(response.Body).NextData()
 		require.True(t, ok)
 		require.Contains(t, record, `"type":"RUN_STARTED"`)
 	})
@@ -1841,7 +1967,7 @@ func Test_AGUI_StringsFromTheRequestSurviveAClientThatLeft(t *testing.T) {
 		"Content-Type: application/json\r\nX-Request-ID: request-A-0000000001\r\nContent-Length: %d\r\n\r\n%s",
 		len(aguiBody), aguiBody)
 	require.NoError(t, err)
-	_, ok := pydanticaitest.NewReader(conn).NextData()
+	_, ok := newSSEReader(conn).NextData()
 	require.True(t, ok)
 	receive(t, started, "the tool call")
 	require.NoError(t, conn.Close())
@@ -2023,7 +2149,7 @@ func Test_AGUI_RunOutlivesAMiddlewareThatCancelsTheRequestContext(t *testing.T) 
 			require.Equal(t, agui.EventRunFinished, last.Type, body)
 			require.NotNil(t, last.Outcome)
 			require.Equal(t, "success", last.Outcome.Type)
-			require.Equal(t, "done", pydanticaitest.AGUIText(events))
+			require.Equal(t, "done", aguiText(events))
 			require.NoError(t, receive(t, closed, "OnClose"))
 		})
 	}
@@ -2197,7 +2323,7 @@ func Test_AWriteThatFailsAfterTheRunCompletedDoesNotFailTheStream(t *testing.T) 
 	})
 
 	response, closeConnection := openStream(t, listen(t, app)+"/", "")
-	_, ok := pydanticaitest.NewReader(response.Body).NextData()
+	_, ok := newSSEReader(response.Body).NextData()
 	require.True(t, ok)
 	closeConnection()
 	require.NoError(t, receive(t, closed, "OnClose"))
@@ -2517,7 +2643,7 @@ func Test_AClientThatLeavesWhileToolsRunConcurrently(t *testing.T) {
 			}))
 
 			response, closeConnection := openStream(t, listen(t, app)+protocol.path, protocol.body)
-			_, ok := pydanticaitest.NewReader(response.Body).NextData()
+			_, ok := newSSEReader(response.Body).NextData()
 			require.True(t, ok)
 			receive(t, started, "the first tool call")
 			receive(t, started, "the second tool call")
@@ -2853,7 +2979,7 @@ func Test_CancelOnShutdown(t *testing.T) {
 				OnClose:          func(_ struct{}, err error) { closed <- err },
 			}))
 			response, _ := openStream(t, listen(t, app)+protocol.path, protocol.body)
-			scanner := pydanticaitest.NewReader(response.Body)
+			scanner := newSSEReader(response.Body)
 			_, ok := scanner.NextData()
 			require.True(t, ok)
 			receive(t, started, "the model call")
@@ -2885,7 +3011,7 @@ func Test_CancelOnShutdown_ARunThatEndsFirst(t *testing.T) {
 
 	// A server that is not shutting down leaves the run alone.
 	response, _ := openStream(t, listen(t, app)+"/agui", aguiBody)
-	events := pydanticaitest.AGUIEvents(t, response.Body)
+	events := readAGUIEvents(t, response.Body)
 	require.Equal(t, agui.EventRunFinished, events[len(events)-1].Type)
 	require.NoError(t, receive(t, closed, "OnClose"))
 }
@@ -2898,7 +3024,7 @@ func Test_ShutdownWaitsForARunByDefault(t *testing.T) {
 		HeartbeatInterval: 20 * time.Millisecond, // notices the client that leaves at the end
 	}))
 	response, closeConnection := openStream(t, listen(t, app)+"/agui", aguiBody)
-	_, ok := pydanticaitest.NewReader(response.Body).NextData()
+	_, ok := newSSEReader(response.Body).NextData()
 	require.True(t, ok)
 	receive(t, started, "the model call")
 
@@ -2945,7 +3071,7 @@ func Test_AShutdownAfterTheRunCompletedDoesNotFailIt(t *testing.T) {
 	receive(t, model.closing, "the close of the model")
 	require.NoError(t, app.ShutdownWithTimeout(observeTimeout))
 
-	events := pydanticaitest.AGUIEvents(t, response.Body)
+	events := readAGUIEvents(t, response.Body)
 	last := events[len(events)-1]
 	require.Equal(t, agui.EventRunFinished, last.Type)
 	require.NotNil(t, last.Outcome, "the client was told that the run completed")
@@ -3045,7 +3171,7 @@ func Test_AGUI_FlushesEventsWhileTheRunIsStillWorking(t *testing.T) {
 	response, _ := openStream(t, url, aguiBody)
 	require.Equal(t, fiber.StatusOK, response.StatusCode)
 	require.Contains(t, response.TransferEncoding, "chunked")
-	scanner := pydanticaitest.NewReader(response.Body)
+	scanner := newSSEReader(response.Body)
 
 	record, ok := scanner.NextData()
 	require.True(t, ok)
@@ -3074,7 +3200,7 @@ func Test_AGUI_StreamsThroughCompress(t *testing.T) {
 	require.Equal(t, "gzip", response.Header.Get(fiber.HeaderContentEncoding))
 	reader, err := gzip.NewReader(response.Body)
 	require.NoError(t, err)
-	scanner := pydanticaitest.NewReader(reader)
+	scanner := newSSEReader(reader)
 
 	record, ok := scanner.NextData()
 	require.True(t, ok)
@@ -3105,7 +3231,7 @@ func Test_ClosedSocketCancelsRun(t *testing.T) {
 
 			response, closeConnection := openStream(t, url, protocol.body)
 			require.Equal(t, protocol.uiMessageStream, response.Header.Get("x-vercel-ai-ui-message-stream"))
-			record, ok := pydanticaitest.NewReader(response.Body).NextData()
+			record, ok := newSSEReader(response.Body).NextData()
 			require.True(t, ok)
 			require.Contains(t, record, protocol.startRecord)
 			receive(t, started, "the model call")
@@ -3141,7 +3267,7 @@ func Test_AGUI_ClosedSocketCancelsRunBehindCompress(t *testing.T) {
 	})
 	reader, err := gzip.NewReader(response.Body)
 	require.NoError(t, err)
-	record, ok := pydanticaitest.NewReader(reader).NextData()
+	record, ok := newSSEReader(reader).NextData()
 	require.True(t, ok)
 	require.Contains(t, record, `"type":"RUN_STARTED"`)
 	receive(t, started, "the model call")
@@ -3364,7 +3490,7 @@ func Test_TimeoutLeavesTheClientOfARunThatIsSlowToEnd(t *testing.T) {
 
 	// The client reads, so nothing blocks: the stream is not cut.
 	response, _ := openStream(t, listen(t, app)+"/agui", aguiBody)
-	events := pydanticaitest.AGUIEvents(t, response.Body)
+	events := readAGUIEvents(t, response.Body)
 	last := events[len(events)-1]
 	require.Equal(t, agui.EventRunFinished, last.Type)
 	require.Nil(t, last.Outcome, "the run timed out")
@@ -3400,7 +3526,7 @@ func Test_AConnectionServesTheNextRequestAfterAStreamThatTimedOut(t *testing.T) 
 				require.NoError(t, err)
 				defer func() { _ = response.Body.Close() }()
 				require.Equal(t, compressed, response.Uncompressed, "the transport decoded the stream if it was compressed")
-				events := pydanticaitest.AGUIEvents(t, response.Body)
+				events := readAGUIEvents(t, response.Body)
 				require.Equal(t, agui.EventRunFinished, events[len(events)-1].Type)
 				return reused
 			}
@@ -4009,6 +4135,187 @@ func serveTestStream(
 func withStreamEndGrace[Deps, A any](cfg StreamConfig[Deps, A], grace time.Duration) StreamConfig[Deps, A] {
 	cfg.grace = grace
 	return cfg
+}
+
+// fatalRecorder is a testing.TB that records how a test failed, instead of failing.
+type fatalRecorder struct {
+	testing.TB
+	failure string
+}
+
+func (r *fatalRecorder) Helper() {}
+
+func (r *fatalRecorder) Fatalf(format string, args ...any) {
+	r.failure = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+
+func fatalMessage(fn func(t testing.TB)) string {
+	r := new(fatalRecorder)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn(r)
+	}()
+	<-done
+	return r.failure
+}
+
+func Test_sseReader(t *testing.T) {
+	t.Parallel()
+
+	stream := ": heartbeat\n\n" +
+		"\n\n" + // empty lines between records are not records
+		"data: a\n\n" +
+		"event: custom\ndata: b1\ndata: b2\n\n" +
+		"retry: 100\n\n" +
+		"data:c1\ndata\ndata:  c2\nData: ignored\n\n" + // the space after the colon is optional
+		"data: d\r\n\r\n" +
+		"data: cut off"
+	reader := newSSEReader(strings.NewReader(stream))
+
+	record, ok := reader.Next()
+	require.True(t, ok)
+	require.Equal(t, sseRecord{Heartbeat: true}, record)
+
+	record, ok = reader.Next()
+	require.True(t, ok)
+	require.Equal(t, sseRecord{Data: "a"}, record)
+
+	record, ok = reader.Next()
+	require.True(t, ok)
+	require.Equal(t, sseRecord{Data: "b1\nb2"}, record, "the data lines of a record are joined")
+
+	data, ok := reader.NextData()
+	require.True(t, ok)
+	require.Equal(t, "c1\n\n c2", data, "a field without a value, and one space after the colon, are as in the format")
+
+	data, ok = reader.NextData()
+	require.True(t, ok)
+	require.Equal(t, "d", data, "lines can end with CRLF")
+
+	data, ok = reader.NextData()
+	require.False(t, ok, "heartbeats are skipped, and the record that was cut off is dropped")
+	require.Empty(t, data)
+	require.NoError(t, reader.Err())
+}
+
+func Test_sseReader_LongRecords(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("x", 5<<20) // one event is one line, however large it is
+	reader := newSSEReader(strings.NewReader("data: " + long + "\n\n"))
+
+	data, ok := reader.NextData()
+	require.True(t, ok)
+	require.Equal(t, long, data)
+}
+
+func Test_sseReader_Err(t *testing.T) {
+	t.Parallel()
+
+	boom := errors.New("connection reset")
+	reader := newSSEReader(iotest.ErrReader(boom))
+
+	_, ok := reader.Next()
+	require.False(t, ok)
+	require.ErrorIs(t, reader.Err(), boom)
+}
+
+func Test_readAGUIEvents(t *testing.T) {
+	t.Parallel()
+
+	body := `: heartbeat
+
+data: {"type":"RUN_STARTED","threadId":"t","runId":"r"}
+
+data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"m","delta":"Hel"}
+
+data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"m","delta":"lo"}
+
+data: {"type":"RUN_FINISHED"}
+
+`
+	events := readAGUIEvents(t, strings.NewReader(body))
+	require.Len(t, events, 4, "the heartbeat is not an event")
+	require.Equal(t, agui.EventRunStarted, events[0].Type)
+	require.Equal(t, agui.EventRunFinished, events[3].Type)
+	require.Equal(t, "Hello", aguiText(events))
+
+	require.Empty(t, readAGUIEvents(t, strings.NewReader("")))
+	require.Empty(t, aguiText(nil))
+}
+
+func Test_readAGUIEvents_Fails(t *testing.T) {
+	t.Parallel()
+
+	message := fatalMessage(func(t testing.TB) {
+		readAGUIEvents(t, strings.NewReader("data: {not json\n\n"))
+	})
+	require.Contains(t, message, "decode AG-UI event")
+	require.Contains(t, message, "{not json")
+
+	message = fatalMessage(func(t testing.TB) {
+		readAGUIEvents(t, iotest.ErrReader(errors.New("connection reset")))
+	})
+	require.Contains(t, message, "read the stream: connection reset")
+}
+
+func Test_readVercelChunks(t *testing.T) {
+	t.Parallel()
+
+	body := `data: {"type":"start"}
+
+data: {"type":"text-delta","id":"t","delta":"Hel"}
+
+: heartbeat
+
+data: {"type":"text-delta","id":"t","delta":"lo"}
+
+data: {"type":"finish"}
+
+data: [DONE]
+
+`
+	chunks, done := readVercelChunks(t, strings.NewReader(body))
+	require.True(t, done)
+	require.Len(t, chunks, 4)
+	require.Equal(t, vercel.ChunkStart, chunks[0].Type)
+	require.Equal(t, "Hello", vercelText(chunks))
+
+	chunks, done = readVercelChunks(t, strings.NewReader("data:"+`{"type":"start"}`+"\n\ndata:[DONE]\n\n"))
+	require.True(t, done, "the space after the colon is optional")
+	require.Len(t, chunks, 1)
+
+	chunks, done = readVercelChunks(t, strings.NewReader(`data: {"type":"abort"}`+"\n\n"))
+	require.False(t, done, "a stream without [DONE] is reported")
+	require.Len(t, chunks, 1)
+
+	require.Empty(t, vercelText(nil))
+}
+
+func Test_readVercelChunks_Fails(t *testing.T) {
+	t.Parallel()
+
+	message := fatalMessage(func(t testing.TB) {
+		readVercelChunks(t, strings.NewReader("data: {not json\n\n"))
+	})
+	require.Contains(t, message, "decode Vercel AI chunk")
+
+	message = fatalMessage(func(t testing.TB) {
+		readVercelChunks(t, strings.NewReader("data: [DONE]\n\ndata: {\"type\":\"start\"}\n\n"))
+	})
+	require.Contains(t, message, "chunk after [DONE]")
+
+	message = fatalMessage(func(t testing.TB) {
+		readVercelChunks(t, strings.NewReader("data: {\"type\":\"start\"}\n\ndata: [DONE]\n\ndata: [DONE]\n\n"))
+	})
+	require.Contains(t, message, "chunk after [DONE]", "a stream ends once")
+
+	message = fatalMessage(func(t testing.TB) {
+		readVercelChunks(t, iotest.ErrReader(errors.New("connection reset")))
+	})
+	require.Contains(t, message, "read the stream: connection reset")
 }
 
 // benchmarkStream runs whole requests: the admission, a run that streams deltas chunks, the events.

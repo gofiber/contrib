@@ -26,7 +26,6 @@ import (
 	"github.com/Kludex/pydantic-ai-go/ai/models/openai"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
-	"github.com/gofiber/contrib/v3/pydanticai/pydanticaitest"
 	"github.com/gofiber/fiber/v3"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
@@ -340,7 +339,7 @@ func Test_MCP_ASessionThatAllRequestsShare(t *testing.T) {
 	})
 
 	response, _ := openStream(t, listen(t, app)+"/agui", aguiBody)
-	_, ok := pydanticaitest.NewReader(response.Body).NextData()
+	_, ok := newSSEReader(response.Body).NextData()
 	require.True(t, ok)
 	receive(t, catalog.searching, "the tool call")
 
@@ -544,7 +543,7 @@ func Test_MCP_ServerInMemory(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = response.Body.Close() })
 
-	events := pydanticaitest.AGUIEvents(t, response.Body)
+	events := readAGUIEvents(t, response.Body)
 	require.Equal(t, []string{"search"}, toolCallNames(events))
 }
 
