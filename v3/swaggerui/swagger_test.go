@@ -641,13 +641,21 @@ func TestTemplate(t *testing.T) {
 	})
 
 	t.Run("Invalid template panics", func(t *testing.T) {
-		require.Panics(t, func() {
-			New(Config{Template: "{{ .Title "})
-		}, "template that does not parse")
+		// templatePanic returns the error New panics with for tpl
+		templatePanic := func(tpl string) (err error) {
+			defer func() {
+				r := recover()
+				require.NotNil(t, r, "New did not panic")
+				var ok bool
+				err, ok = r.(error)
+				require.True(t, ok, "New panicked with %v", r)
+			}()
+			New(Config{Template: tpl})
+			return nil
+		}
 
-		require.Panics(t, func() {
-			New(Config{Template: "{{ .Unknown }}"})
-		}, "template that does not execute")
+		require.ErrorContains(t, templatePanic("{{ .Title "), "template: swaggerui", "template that does not parse")
+		require.ErrorContains(t, templatePanic("{{ .Unknown }}"), "cannot execute template", "template that does not execute")
 	})
 }
 

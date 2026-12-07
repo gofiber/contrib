@@ -125,6 +125,8 @@ app.Use(swaggerui.New(swaggerui.Config{
 
 To build the files into the binary, embed the folder instead:
 ```go
+import "embed"
+
 //go:embed swagger-ui
 var swaggerUIFiles embed.FS
 
@@ -133,7 +135,7 @@ app.Use("/swagger-ui", static.New("swagger-ui", static.Config{
 }))
 ```
 
-`SwaggerDistURL` can also be the URL of your own CDN or an internal server, such as `https://cdn.example.com/swagger-ui-dist`. To load one asset from elsewhere, set its own field (`SwaggerURL`, `SwaggerPresetURL`, `SwaggerStylesURL`, `Favicon32` or `Favicon16`), which takes precedence over `SwaggerDistURL`. Without `SwaggerDistURL`, each of these fields left empty still loads from `unpkg.com`.
+`SwaggerDistURL` can also be the URL of your own CDN or an internal server, such as `https://cdn.example.com/swagger-ui-dist`. To load one asset from elsewhere, set its own field (`SwaggerURL`, `SwaggerPresetURL`, `SwaggerStylesURL`, `Favicon32` or `Favicon16`), which takes precedence over `SwaggerDistURL`. Without `SwaggerDistURL`, each of these fields left empty still loads from `unpkg.com`, except that a favicon given for one size only is used for both sizes.
 
 ### Custom template
 `Template` replaces the page that loads Swagger UI, for example to change the options passed to `SwaggerUIBundle`. It is a Go [html/template](https://pkg.go.dev/html/template) and can use `.Title`, `.SpecURL`, `.AssetsURL` (the `SwaggerURL` value), `.SwaggerPresetURL`, `.SwaggerStylesURL`, `.Favicon32`, `.Favicon16`, `.OAuth2CallbackURL`, `.BasePath` and `.Path`. `New` panics if the template does not parse or execute.
@@ -233,7 +235,7 @@ type Config struct {
     SwaggerStylesURL string
 
     // Favicon32 and Favicon16 point to the 32x32 and 16x16 favicons. When only
-    // one of them is set, it is used for both sizes.
+    // one of them is set and SwaggerDistURL is not, it is used for both sizes.
     //
     // Optional. Default: https://unpkg.com/swagger-ui-dist/favicon-32x32.png and
     // https://unpkg.com/swagger-ui-dist/favicon-16x16.png, or favicon-32x32.png

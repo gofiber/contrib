@@ -81,7 +81,7 @@ type Config struct {
 	SwaggerStylesURL string
 
 	// Favicon32 and Favicon16 point to the 32x32 and 16x16 favicons. When only
-	// one of them is set, it is used for both sizes.
+	// one of them is set and SwaggerDistURL is not, it is used for both sizes.
 	//
 	// Optional. Default: https://unpkg.com/swagger-ui-dist/favicon-32x32.png and
 	// https://unpkg.com/swagger-ui-dist/favicon-16x16.png, or favicon-32x32.png
