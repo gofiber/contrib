@@ -685,3 +685,84 @@ func TestSelfHostedAssets(t *testing.T) {
 		require.Equal(t, string(file.Data), body, assetURL)
 	}
 }
+
+func TestOAuth2Callback(t *testing.T) {
+	// Marker from the docui script that hands an OAuth2 login back to Swagger UI
+	const callbackMarker = "window.opener.swaggerUIRedirectOauth2"
+
+	requireCallback := func(t *testing.T, app *fiber.App, target string) {
+		t.Helper()
+
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, target, nil), fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, fiber.StatusOK, resp.StatusCode, target)
+		require.Equal(t, "text/html; charset=utf-8", resp.Header.Get(fiber.HeaderContentType), target)
+		require.Contains(t, string(body), callbackMarker, target)
+	}
+
+	t.Run("Callback page is served", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New())
+
+		requireCallback(t, app, "/docs/oauth2-callback")
+		requireCallback(t, app, "/docs/oauth2-callback?code=abc&state=xyz")
+	})
+
+	t.Run("Default page sends the callback path", func(t *testing.T) {
+		page := docsPage(t, Config{})
+
+		require.Contains(t, page, `oauth2RedirectUrl: '\/docs\/oauth2-callback'`)
+	})
+
+	t.Run("Callback follows BasePath and Path", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{BasePath: "/api/v1", Path: "swagger"}))
+
+		requireCallback(t, app, "/api/v1/swagger/oauth2-callback")
+
+		status, _ := getBody(t, app, "/docs/oauth2-callback")
+		require.Equal(t, fiber.StatusNotFound, status)
+	})
+
+	t.Run("Callback with multiple Swagger instances", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{BasePath: "/api/v1"}))
+		app.Use(New(Config{BasePath: "/api/v2"}))
+
+		requireCallback(t, app, "/api/v1/docs/oauth2-callback")
+		requireCallback(t, app, "/api/v2/docs/oauth2-callback")
+	})
+
+	t.Run("Template does not replace the callback page", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{Template: "<p>custom page</p>"}))
+
+		status, page := getBody(t, app, "/docs")
+		require.Equal(t, fiber.StatusOK, status)
+		require.Equal(t, "<p>custom page</p>", page)
+
+		requireCallback(t, app, "/docs/oauth2-callback")
+		_, callback := getBody(t, app, "/docs/oauth2-callback")
+		require.NotContains(t, callback, "custom page")
+	})
+
+	t.Run("OAuth2CallbackURL is sent to the provider and the callback keeps its path", func(t *testing.T) {
+		const callbackURL = "https://api.example.com/docs/oauth2-callback"
+
+		app := fiber.New()
+		app.Use(New(Config{OAuth2CallbackURL: callbackURL}))
+
+		status, page := getBody(t, app, "/docs")
+		require.Equal(t, fiber.StatusOK, status)
+		require.Contains(t, page, `oauth2RedirectUrl: 'https:\/\/api.example.com\/docs\/oauth2-callback'`)
+
+		requireCallback(t, app, "/docs/oauth2-callback")
+
+		page = docsPage(t, Config{OAuth2CallbackURL: callbackURL, Template: "{{ .OAuth2CallbackURL }}"})
+		require.Equal(t, callbackURL, page)
+	})
+}
