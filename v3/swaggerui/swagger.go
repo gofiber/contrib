@@ -98,6 +98,16 @@ type Config struct {
 	//
 	// Optional. Default: "" (the default Swagger UI page)
 	Template string
+
+	// OAuth2CallbackURL is the redirect URL that Swagger UI sends to an OAuth2
+	// provider. The middleware serves the page that completes an OAuth2 login
+	// at BasePath/Path/oauth2-callback. Set this to that page's absolute URL,
+	// as registered with the provider, such as
+	// "https://api.example.com/docs/oauth2-callback": providers expect an
+	// absolute URL.
+	//
+	// Optional. Default: BasePath/Path/oauth2-callback
+	OAuth2CallbackURL string
 }
 
 // ConfigDefault is the default config
@@ -167,9 +177,15 @@ func New(config ...Config) fiber.Handler {
 		panic(fmt.Errorf("Invalid Swagger spec file: %s", cfg.FilePath))
 	}
 
+	// Request paths start with "/", and docui adds it to BasePath too
+	if !strings.HasPrefix(cfg.BasePath, "/") {
+		cfg.BasePath = "/" + cfg.BasePath
+	}
+
 	// Generate URL path's for the middleware
 	specURL := path.Join(cfg.BasePath, cfg.FilePath)
 	swaggerUIPath := path.Join(cfg.BasePath, cfg.Path)
+	oauth2CallbackPath := path.Join(swaggerUIPath, "oauth2-callback")
 
 	// Serve the Swagger spec from memory
 	swaggerSpecHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -212,17 +228,27 @@ func New(config ...Config) fiber.Handler {
 	}
 
 	swaggerOpts := docui.SwaggerUIOptions{
-		SwaggerPresetURL: cfg.SwaggerPresetURL,
-		SwaggerStylesURL: cfg.SwaggerStylesURL,
-		Favicon32:        cfg.Favicon32,
-		Favicon16:        cfg.Favicon16,
+		OAuth2CallbackURL: cfg.OAuth2CallbackURL,
+		SwaggerPresetURL:  cfg.SwaggerPresetURL,
+		SwaggerStylesURL:  cfg.SwaggerStylesURL,
+		Favicon32:         cfg.Favicon32,
+		Favicon16:         cfg.Favicon16,
 	}
 	if swaggerOpts != (docui.SwaggerUIOptions{}) {
 		uiOpts = append(uiOpts, docui.WithSwaggerUIOptions(swaggerOpts))
 	}
 
+	// Serve the page that completes an OAuth2 login, given its path alone:
+	// with the page's options, docui would match requests against an absolute
+	// OAuth2CallbackURL and render Template instead of the callback script.
+	// The title stays out too, since docui renders this page with
+	// text/template.
+	oauth2CallbackHandler := docui.SwaggerUIOAuth2Callback(swaggerSpecHandler,
+		docui.WithSwaggerUIOptions(docui.SwaggerUIOptions{OAuth2CallbackURL: oauth2CallbackPath}),
+	)
+
 	// Create UI middleware
-	middlewareHandler := adaptor.HTTPHandler(docui.SwaggerUI(swaggerSpecHandler, uiOpts...))
+	middlewareHandler := adaptor.HTTPHandler(docui.SwaggerUI(oauth2CallbackHandler, uiOpts...))
 
 	// Return new handler
 	return func(c fiber.Ctx) error {
@@ -231,8 +257,8 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		// Only respond to requests to SwaggerUI and SpecURL (swagger.json)
-		if c.Path() != swaggerUIPath && c.Path() != specURL {
+		// Only respond to requests to SwaggerUI, SpecURL (swagger.json) and the OAuth2 callback
+		if p := c.Path(); p != swaggerUIPath && p != specURL && p != oauth2CallbackPath {
 			return c.Next()
 		}
 

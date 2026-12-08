@@ -25,6 +25,7 @@ We only support the latest two versions of Go. Visit [https://go.dev/doc/devel/r
 - [Examples](#examples)
 - [Self-hosting the Swagger UI assets](#self-hosting-the-swagger-ui-assets)
 - [Custom template](#custom-template)
+- [OAuth2](#oauth2)
 - [Config](#config)
 - [Default Config](#default-config)
 
@@ -142,7 +143,7 @@ Serving the assets yourself does not turn off Swagger UI's online validator. The
 ### Custom template
 `Template` replaces the page that loads Swagger UI, for example to change the options passed to `SwaggerUIBundle`. It is a Go [html/template](https://pkg.go.dev/html/template) and can use `.Title`, `.SpecURL`, `.AssetsURL` (the `SwaggerURL` value), `.SwaggerPresetURL`, `.SwaggerStylesURL`, `.Favicon32`, `.Favicon16`, `.OAuth2CallbackURL`, `.BasePath` and `.Path`. `New` panics if the template does not parse or execute.
 
-This template keeps the default page's layout and turns off the online validator:
+This template keeps the default page's layout, turns off the online validator, and turns the [OAuth2](#oauth2) callback path into an absolute URL in the browser:
 ```go
 const swaggerUITemplate = `<!DOCTYPE html>
 <html lang="en">
@@ -165,6 +166,7 @@ const swaggerUITemplate = `<!DOCTYPE html>
           presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],
           layout: "StandaloneLayout",
           validatorUrl: null,
+          oauth2RedirectUrl: new URL("{{ .OAuth2CallbackURL }}", location.href).href,
         })
       }
     </script>
@@ -176,6 +178,19 @@ app.Use(swaggerui.New(swaggerui.Config{
     Template:       swaggerUITemplate,
 }))
 ```
+
+### OAuth2
+When the spec has an OAuth2 security scheme with the authorization code or implicit flow, Swagger UI's Authorize button opens the provider's login page in a popup. After the login, the provider sends the browser back to a callback page, which the middleware serves at `<BasePath>/<Path>/oauth2-callback` (`/docs/oauth2-callback` with the default config). That page hands the result to Swagger UI and closes the popup.
+
+Providers expect the callback's absolute URL, and the default page sends only its path. Register the absolute URL with your provider and set `OAuth2CallbackURL` to it:
+```go
+app.Use(swaggerui.New(swaggerui.Config{
+    FilePath:          "./docs/swagger.json",
+    OAuth2CallbackURL: "https://api.example.com/docs/oauth2-callback",
+}))
+```
+
+A [custom template](#custom-template) can make the path absolute in the browser instead, as the example above does. Behind a proxy that changes the path, set `OAuth2CallbackURL` to the callback's public URL either way.
 
 ### Config
 ```go
@@ -260,6 +275,16 @@ type Config struct {
     //
     // Optional. Default: "" (the default Swagger UI page)
     Template string
+
+    // OAuth2CallbackURL is the redirect URL that Swagger UI sends to an OAuth2
+    // provider. The middleware serves the page that completes an OAuth2 login
+    // at BasePath/Path/oauth2-callback. Set this to that page's absolute URL,
+    // as registered with the provider, such as
+    // "https://api.example.com/docs/oauth2-callback": providers expect an
+    // absolute URL.
+    //
+    // Optional. Default: BasePath/Path/oauth2-callback
+    OAuth2CallbackURL string
 }
 ```
 
