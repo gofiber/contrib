@@ -728,6 +728,23 @@ func TestOAuth2Callback(t *testing.T) {
 		require.Equal(t, fiber.StatusNotFound, status)
 	})
 
+	t.Run("BasePath without a leading slash", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{BasePath: "api"}))
+
+		status, _ := getBody(t, app, "/api/docs")
+		require.Equal(t, fiber.StatusOK, status)
+		requireCallback(t, app, "/api/docs/oauth2-callback")
+	})
+
+	t.Run("Next skips the callback", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{Next: func(fiber.Ctx) bool { return true }}))
+
+		status, _ := getBody(t, app, "/docs/oauth2-callback")
+		require.Equal(t, fiber.StatusNotFound, status)
+	})
+
 	t.Run("Callback with multiple Swagger instances", func(t *testing.T) {
 		app := fiber.New()
 		app.Use(New(Config{BasePath: "/api/v1"}))

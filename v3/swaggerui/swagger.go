@@ -177,6 +177,11 @@ func New(config ...Config) fiber.Handler {
 		panic(fmt.Errorf("Invalid Swagger spec file: %s", cfg.FilePath))
 	}
 
+	// Request paths start with "/", and docui adds it to BasePath too
+	if !strings.HasPrefix(cfg.BasePath, "/") {
+		cfg.BasePath = "/" + cfg.BasePath
+	}
+
 	// Generate URL path's for the middleware
 	specURL := path.Join(cfg.BasePath, cfg.FilePath)
 	swaggerUIPath := path.Join(cfg.BasePath, cfg.Path)
