@@ -192,6 +192,25 @@ func Test_PASETO_V3_LocalAndPublicTokens(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, fiber.StatusOK, resp.StatusCode)
 	})
+	t.Run("Non-P-384 PKCS#8 key returns error without panicking", func(t *testing.T) {
+		p521Priv, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+		require.NoError(t, err)
+		pkcs8Priv, err := x509.MarshalPKCS8PrivateKey(p521Priv)
+		require.NoError(t, err)
+
+		require.NotPanics(t, func() {
+			_, err = CreateTokenWithVersion(pkcs8Priv, testMessage, durationTest, PurposePublic, Version3)
+		})
+		require.Error(t, err)
+	})
+
+	t.Run("Zero 48-byte raw key returns error without panicking", func(t *testing.T) {
+		var err error
+		require.NotPanics(t, func() {
+			_, err = CreateTokenWithVersion(make([]byte, 48), testMessage, durationTest, PurposePublic, Version3)
+		})
+		require.Error(t, err)
+	})
 }
 
 func Test_Config_UnsupportedVersion(t *testing.T) {

@@ -3,6 +3,7 @@ package pasetoware
 import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/x509"
 	"errors"
 	"time"
@@ -124,8 +125,14 @@ func CreateTokenWithVersion(key []byte, dataInfo string, duration time.Duration,
 func parseV3SecretKey(key []byte) (paseto.V3AsymmetricSecretKey, error) {
 	if parsed, err := x509.ParsePKCS8PrivateKey(key); err == nil {
 		if ecdsaKey, ok := parsed.(*ecdsa.PrivateKey); ok {
+			if ecdsaKey.Curve != elliptic.P384() {
+				return paseto.V3AsymmetricSecretKey{}, errors.New("PASETO v3 requires a P-384 ECDSA private key")
+			}
 			return paseto.NewV3AsymmetricSecretKeyFromEcdsa(*ecdsaKey)
 		}
+	}
+	if _, err := ecdsa.ParseRawPrivateKey(elliptic.P384(), key); err != nil {
+		return paseto.V3AsymmetricSecretKey{}, err
 	}
 	return paseto.NewV3AsymmetricSecretKeyFromBytes(key)
 }
