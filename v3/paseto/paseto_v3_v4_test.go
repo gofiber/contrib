@@ -388,6 +388,23 @@ func Test_Config_StartupPanics(t *testing.T) {
 		})
 	})
 
+	t.Run("Malformed paseto.V3AsymmetricPublicKey with nil coordinates panics", func(t *testing.T) {
+		malformedV3, err := paseto.NewV3AsymmetricPublicKeyFromBytes(make([]byte, 49))
+		require.NoError(t, err)
+		require.Panics(t, func() {
+			configDefault(Config{
+				PublicKey: malformedV3,
+				Version:   Version3,
+			})
+		})
+		require.Panics(t, func() {
+			configDefault(Config{
+				PublicKey: &malformedV3,
+				Version:   Version3,
+			})
+		})
+	})
+
 	t.Run("Raw []byte PublicKey under Version4 panics", func(t *testing.T) {
 		require.Panics(t, func() {
 			configDefault(Config{

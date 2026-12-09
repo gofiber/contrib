@@ -188,18 +188,32 @@ func verifyToken(config Config, token string) ([]byte, error) {
 	}
 }
 
+func validateV3PublicKey(k paseto.V3AsymmetricPublicKey) (pub paseto.V3AsymmetricPublicKey, err error) {
+	if k == (paseto.V3AsymmetricPublicKey{}) {
+		return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
+	}
+	defer func() {
+		if recover() != nil {
+			pub = paseto.V3AsymmetricPublicKey{}
+			err = ErrUnsupportedPublicKey
+		}
+	}()
+	raw := k.ExportBytes()
+	if len(raw) == 0 {
+		return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
+	}
+	return paseto.NewV3AsymmetricPublicKeyFromBytes(raw)
+}
+
 func toV3PublicKey(key any) (paseto.V3AsymmetricPublicKey, error) {
 	switch k := key.(type) {
 	case paseto.V3AsymmetricPublicKey:
-		if k == (paseto.V3AsymmetricPublicKey{}) {
-			return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
-		}
-		return k, nil
+		return validateV3PublicKey(k)
 	case *paseto.V3AsymmetricPublicKey:
-		if k == nil || *k == (paseto.V3AsymmetricPublicKey{}) {
+		if k == nil {
 			return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
 		}
-		return *k, nil
+		return validateV3PublicKey(*k)
 	case *ecdsa.PublicKey:
 		if k == nil || k.X == nil || k.Y == nil {
 			return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
