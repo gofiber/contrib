@@ -211,6 +211,15 @@ func Test_PASETO_V3_LocalAndPublicTokens(t *testing.T) {
 		})
 		require.Error(t, err)
 	})
+	t.Run("Ed25519 PKCS#8 key returns error instead of raw P-384 fallback", func(t *testing.T) {
+		_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		pkcs8Priv, err := x509.MarshalPKCS8PrivateKey(edPriv)
+		require.NoError(t, err)
+
+		_, err = CreateTokenWithVersion(pkcs8Priv, testMessage, durationTest, PurposePublic, Version3)
+		require.Error(t, err)
+	})
 }
 
 func Test_Config_UnsupportedVersion(t *testing.T) {
