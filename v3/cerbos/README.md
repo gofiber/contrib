@@ -23,7 +23,6 @@ We only support the latest two versions of Go. Visit [https://go.dev/doc/devel/r
 ```sh
 go get -u github.com/gofiber/fiber/v3
 go get -u github.com/gofiber/contrib/v3/cerbos
-go get -u github.com/cerbos/cerbos-sdk-go
 ```
 
 The middleware needs a running PDP. See [Running Cerbos](#running-cerbos) for a local one.

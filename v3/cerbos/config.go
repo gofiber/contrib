@@ -22,7 +22,7 @@ type Config struct {
 	// Optional. Default: nil
 	Next func(fiber.Ctx) bool
 
-	// Client checks access. The caller owns it and closes it on shutdown.
+	// Client checks access. The caller owns it.
 	//
 	// Required.
 	Client Client
