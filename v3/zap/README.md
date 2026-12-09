@@ -44,6 +44,29 @@ zap.New(config ...zap.Config) fiber.Handler
 | SkipURIs   | `[]string`                 | Skip logging these URI.                                                                                                                                                        | `[]string{}`                                                                |
 | GetResBody | `func(c fiber.Ctx) []byte` | Define a function to get response body when return non-nil.<br />eg: When use compress middleware, resBody is unreadable. you can set GetResBody func to get readable resBody. | `nil`                                                                       |
 
+The `body` and `resBody` fields never read a body stream, and
+`bytesReceived` and `bytesSent` never read one to measure it. A request body
+that is a stream or whose `Content-Length` exceeds `BodyLimit` (possible with
+`fiber.Config{StreamRequestBody: true}`) is logged with an empty `body`, and
+`bytesReceived` is the announced `Content-Length` (`0` when chunked). A
+streamed response (`SendStream`, `SendStreamWriter`, `SendFile`) is logged
+with an empty `resBody` unless `GetResBody` provides one, and its announced
+length as `bytesSent` (`0` when unknown).
+For a request Fiber's `timeout` middleware answered, `GetResBody` is not
+called: `resBody` is the body of the response the client received.
+Its handler may still be using the request, so, as in Fiber's logger, the
+entry leaves out `referer`, `ips`, `ua`, `queryParams`, `body` and
+`reqHeaders`, behind a trusted proxy also `ip` and `host`, and
+`bytesReceived` is only the announced `Content-Length`. `FieldsFunc` and
+`SkipResBody` should not read the request of such a `c` either.
+As Fiber's logger does, the logger returns the timeout error for such a request,
+so middleware registered before it, such as `cache`, leaves that response alone;
+an error-handling middleware registered before it should check `c.IsAbandoned()`
+before it writes a response.
+A multipart form that fasthttp parsed within `BodyLimit` is marshaled back for
+`body`, as in Fiber's logger; use `SkipBody` to leave it out. `body` does not
+decode a `Content-Encoding`: such a body is logged as received.
+
 ### Example
 
 ```go

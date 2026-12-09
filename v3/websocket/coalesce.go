@@ -3,6 +3,7 @@ package websocket
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -116,18 +117,24 @@ func (c *coalescingConn) attach(src net.Conn) {
 	c.mu.Lock()
 	c.src, c.raw, c.rd, c.stash = src, raw, rd, stash
 	c.mu.Unlock()
+	// The stash is one fill captured at attach. The library's bufio reader
+	// drains it in ReadBufferSize-sized reads while parsing frames, so decide
+	// once from the whole fill whether replies to it may be coalesced.
+	c.batch.Store(len(stash) >= minCoalesceFill)
 }
 
 func (c *coalescingConn) Read(p []byte) (int, error) {
+	if len(c.stash) > 0 {
+		// Still consuming a fill already in hand: keep its batch flag and
+		// do not flush, so replies queued between buffer-sized stash reads
+		// stay together.
+		n := copy(p, c.stash)
+		c.stash = c.stash[n:]
+		return n, nil
+	}
 	c.batch.Store(false)
 	if err := c.flush(); err != nil {
 		return 0, err
-	}
-	if len(c.stash) > 0 {
-		n := copy(p, c.stash)
-		c.stash = c.stash[n:]
-		c.batch.Store(n >= minCoalesceFill)
-		return n, nil
 	}
 	n, err := c.rd.Read(p)
 	c.batch.Store(n >= minCoalesceFill)
@@ -323,6 +330,11 @@ func (c *coalescingConn) SetDeadline(t time.Time) error {
 	if c.raw == nil {
 		return nil
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return c.raw.SetReadDeadline(t)
+	}
 	return c.raw.SetDeadline(t)
 }
 
@@ -335,6 +347,12 @@ func (c *coalescingConn) SetReadDeadline(t time.Time) error {
 
 func (c *coalescingConn) SetWriteDeadline(t time.Time) error {
 	if c.raw == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Close's deadline bounds its flush, and the library resets it before every write.
+	if c.closed {
 		return nil
 	}
 	return c.raw.SetWriteDeadline(t)
@@ -412,12 +430,16 @@ func newUpgrader(cfg *Config, originAllowed func(origin string) bool) websocket.
 	}
 }
 
+// errApplicationExtensions is the reason for the one refusal made before the
+// upgrader runs, in the upgrader's own words for it.
+var errApplicationExtensions = errors.New("websocket: application specific 'Sec-WebSocket-Extensions' headers are unsupported")
+
 func upgrade(c fiber.Ctx, upgrader *websocket.Upgrader, conn *Conn, cfg *Config, handler func(*Conn)) error {
 	fctx := c.RequestCtx()
 	if len(fctx.Response.Header.Peek(fiber.HeaderSecWebSocketExtensions)) > 0 {
 		// Application extensions are unsupported, as on the fasthttp upgrader.
 		fctx.SetStatusCode(fiber.StatusInternalServerError)
-		return rejectHandshake(c, fiber.StatusInternalServerError)
+		return rejectHandshake(c, fiber.StatusInternalServerError, errApplicationExtensions)
 	}
 	cc := newCoalescingConn()
 	w := &upgradeResponseWriter{conn: cc}
@@ -432,7 +454,7 @@ func upgrade(c fiber.Ctx, upgrader *websocket.Upgrader, conn *Conn, cfg *Config,
 			status = fiber.StatusBadRequest
 		}
 		fctx.SetStatusCode(status)
-		return rejectHandshake(c, status)
+		return rejectHandshake(c, status, err)
 	}
 	// The library wrote the 101 into cc. fasthttp sends the response once the
 	// chain has unwound, so mirror those headers onto it.

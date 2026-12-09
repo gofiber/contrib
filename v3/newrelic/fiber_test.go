@@ -2,6 +2,7 @@ package newrelic
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -389,6 +390,49 @@ func TestDefaultErrorStatusCodeHandler(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 	})
+
+	t.Run("should return fiber status code when the fiber error is wrapped", func(t *testing.T) {
+		wrapped := map[string]error{
+			"single": fmt.Errorf("context: %w", fiber.ErrForbidden),
+			"joined": errors.Join(errors.New("cause"), fiber.ErrForbidden),
+		}
+		for name, wrappedErr := range wrapped {
+			t.Run(name, func(t *testing.T) {
+				// given
+				app := fiber.New()
+				app.Get("/", func(ctx fiber.Ctx) error {
+					// The response still holds the default 200: only the error carries the code.
+					assert.Equal(t, http.StatusForbidden, DefaultErrorStatusCodeHandler(ctx, wrappedErr))
+					return wrappedErr
+				})
+
+				// when
+				resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+
+				// then
+				assert.NoError(t, err)
+				assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+			})
+		}
+	})
+
+	t.Run("should return context status code when the fiber error is nil", func(t *testing.T) {
+		// given
+		app := fiber.New()
+		app.Get("/", func(ctx fiber.Ctx) error {
+			ctx.Status(http.StatusTeapot)
+			var fiberErr *fiber.Error
+			assert.Equal(t, http.StatusTeapot, DefaultErrorStatusCodeHandler(ctx, fiberErr))
+			return nil
+		})
+
+		// when
+		resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+
+		// then
+		assert.NoError(t, err)
+		assert.Equal(t, http.StatusTeapot, resp.StatusCode)
+	})
 }
 
 func TestFromContext(t *testing.T) {
@@ -498,4 +542,107 @@ func TestFromContext_PassLocalsToContext(t *testing.T) {
 	res, err := app.Test(req, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
 	assert.NoError(t, err)
 	assert.Equal(t, http.StatusOK, res.StatusCode)
+}
+
+func TestCreateTransactionName(t *testing.T) {
+	var names []string
+
+	app := fiber.New()
+	app.Use(New(Config{
+		License: "0123456789abcdef0123456789abcdef01234567",
+		Enabled: false,
+	}))
+	app.Use(func(ctx fiber.Ctx) error {
+		names = append(names, FromContext(ctx).Name())
+		return ctx.Next()
+	})
+	app.Get("/", func(ctx fiber.Ctx) error { return ctx.SendStatus(http.StatusOK) })
+	app.Get("/users/:id", func(ctx fiber.Ctx) error { return ctx.SendStatus(http.StatusOK) })
+	app.Group("/api").Get("/files/*", func(ctx fiber.Ctx) error { return ctx.SendStatus(http.StatusOK) })
+
+	tests := []struct {
+		method string
+		target string
+		status int
+		name   string
+	}{
+		{method: http.MethodGet, target: "/", status: http.StatusOK, name: "GET /"},
+		{method: http.MethodGet, target: "/?foo=bar", status: http.StatusOK, name: "GET /"},
+		{method: http.MethodGet, target: "/users/1", status: http.StatusOK, name: "GET /users/:id"},
+		{method: http.MethodGet, target: "/users/2", status: http.StatusOK, name: "GET /users/:id"},
+		{method: http.MethodGet, target: "/api/files/a/b", status: http.StatusOK, name: "GET /api/files/*"},
+		{method: http.MethodGet, target: "/no-such-route-1", status: http.StatusNotFound, name: "GET"},
+		{method: http.MethodGet, target: "/no-such-route-2", status: http.StatusNotFound, name: "GET"},
+		{method: http.MethodPost, target: "/users/1", status: http.StatusMethodNotAllowed, name: "POST"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.target, func(t *testing.T) {
+			names = names[:0]
+
+			r := httptest.NewRequest(tt.method, tt.target, nil)
+			r.Host = "localhost"
+			resp, err := app.Test(r, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+			assert.NoError(t, err)
+			assert.Equal(t, tt.status, resp.StatusCode)
+			assert.Equal(t, []string{tt.name}, names)
+		})
+	}
+}
+
+func TestNoticedErrorOutlivesRequest(t *testing.T) {
+	var noticed []newrelic.ErrorInfo
+	nrApp, err := newrelic.NewApplication(
+		newrelic.ConfigAppName("test"),
+		newrelic.ConfigLicense("0123456789abcdef0123456789abcdef01234567"),
+		newrelic.ConfigEnabled(true),
+		func(cfg *newrelic.Config) { cfg.ServerlessMode.Enabled = true },
+		newrelic.ConfigSetErrorGroupCallbackFunction(func(info newrelic.ErrorInfo) string {
+			if info.Error != nil {
+				noticed = append(noticed, info)
+			}
+			return ""
+		}),
+	)
+	assert.NoError(t, err)
+	t.Cleanup(func() { nrApp.Shutdown(0) })
+
+	buf := []byte("acme")
+	tenant := utils.UnsafeString(buf)
+	tenantErr := newrelic.Error{Message: tenant, Class: tenant, Attributes: map[string]any{"tenant": tenant}}
+
+	app := fiber.New()
+	app.Use(New(Config{Application: nrApp}))
+	app.Get("/fiber", func(fiber.Ctx) error {
+		return fiber.NewError(http.StatusBadRequest, tenant)
+	})
+	app.Get("/newrelic", func(fiber.Ctx) error {
+		return tenantErr
+	})
+	app.Get("/wrapped", func(fiber.Ctx) error {
+		return fmt.Errorf("lookup: %w", tenantErr)
+	})
+
+	for _, target := range []string{"/fiber", "/newrelic", "/wrapped"} {
+		resp, err := app.Test(httptest.NewRequest(http.MethodGet, target, http.NoBody))
+		assert.NoError(t, err)
+		assert.NoError(t, resp.Body.Close())
+	}
+	copy(buf, "evil")
+
+	var messages, classes []string
+	var tenants []any
+	for _, info := range noticed {
+		messages = append(messages, info.Message)
+		classes = append(classes, info.Class)
+		value, _ := info.GetErrorAttribute("tenant")
+		tenants = append(tenants, value)
+	}
+	assert.Equal(t, []string{"acme", "acme", "lookup: acme"}, messages)
+	assert.Equal(t, []string{"*fiber.Error", "acme", "acme"}, classes)
+	assert.Equal(t, []any{nil, "acme", "acme"}, tenants)
+
+	var fiberErr *fiber.Error
+	assert.True(t, len(noticed) > 0 && errors.As(noticed[0].Error, &fiberErr))
+	assert.NotPanics(t, func() { _ = map[error]bool{noticed[0].Error: true} })
 }

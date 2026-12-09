@@ -5,8 +5,10 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/rs/zerolog"
+	"github.com/valyala/fasthttp"
 )
 
 const (
@@ -146,10 +148,15 @@ func (c *Config) loggerCtx(fc fiber.Ctx) zerolog.Context {
 	return c.Logger.With()
 }
 
-func (c *Config) logger(fc fiber.Ctx, latency time.Duration, err error) zerolog.Logger {
+func (c *Config) logger(fc fiber.Ctx, resp *fasthttp.Response, latency time.Duration, err error) zerolog.Logger {
 	zc := c.loggerCtx(fc)
+	timedOut := resp != fc.Response()
 
 	for _, field := range c.Fields {
+		// As in Fiber's logger: the timed-out handler may still use the request, and reading it writes.
+		if timedOut && readsRequest(fc, field) {
+			continue
+		}
 		if c.SkipField != nil && c.SkipField(field, fc) {
 			continue
 		}
@@ -177,15 +184,16 @@ func (c *Config) logger(fc fiber.Ctx, latency time.Duration, err error) zerolog.
 		case FieldLatency:
 			zc = zc.Str(field, latency.String())
 		case FieldStatus:
-			zc = zc.Int(field, fc.Response().StatusCode())
+			zc = zc.Int(field, resp.StatusCode())
 		case FieldBody:
-			zc = zc.Str(field, string(fc.Body()))
+			zc = zc.Str(field, string(requestBody(fc)))
 		case FieldResBody:
 			if c.FieldsSnakeCase {
 				field = fieldResBody_
 			}
-			resBody := fc.Response().Body()
-			if c.GetResBody != nil {
+			resBody := responseBody(resp)
+			// GetResBody reads fc, whose response a timed-out handler still owns.
+			if c.GetResBody != nil && !timedOut {
 				if customResBody := c.GetResBody(fc); customResBody != nil {
 					resBody = customResBody
 				}
@@ -200,12 +208,12 @@ func (c *Config) logger(fc fiber.Ctx, latency time.Duration, err error) zerolog.
 			if c.FieldsSnakeCase {
 				field = fieldBytesReceived_
 			}
-			zc = zc.Int(field, len(fc.Request().Body()))
+			zc = zc.Int(field, bytesReceived(fc, timedOut))
 		case FieldBytesSent:
 			if c.FieldsSnakeCase {
 				field = fieldBytesSent_
 			}
-			zc = zc.Int(field, len(fc.Response().Body()))
+			zc = zc.Int(field, bytesSent(resp))
 		case FieldRoute:
 			zc = zc.Str(field, fc.Route().Path)
 		case FieldMethod:
@@ -214,7 +222,7 @@ func (c *Config) logger(fc fiber.Ctx, latency time.Duration, err error) zerolog.
 			if c.FieldsSnakeCase {
 				field = fieldRequestID_
 			}
-			zc = zc.Str(field, fc.GetRespHeader(fiber.HeaderXRequestID))
+			zc = zc.Str(field, fc.App().GetString(utils.UnsafeString(resp.Header.Peek(fiber.HeaderXRequestID))))
 		case FieldError:
 			if err != nil {
 				zc = zc.Err(err)
@@ -272,7 +280,7 @@ func (c *Config) logger(fc fiber.Ctx, latency time.Duration, err error) zerolog.
 			}
 			if c.WrapHeaders {
 				dict := zerolog.Dict()
-				for header, values := range fc.GetRespHeaders() {
+				for header, values := range responseHeaders(fc.App(), resp) {
 					if len(values) == 0 {
 						continue
 					}
@@ -293,7 +301,7 @@ func (c *Config) logger(fc fiber.Ctx, latency time.Duration, err error) zerolog.
 				}
 				zc = zc.Dict(field, dict)
 			} else {
-				for header, values := range fc.GetRespHeaders() {
+				for header, values := range responseHeaders(fc.App(), resp) {
 					if len(values) == 0 {
 						continue
 					}
@@ -317,6 +325,72 @@ func (c *Config) logger(fc fiber.Ctx, latency time.Duration, err error) zerolog.
 	}
 
 	return zc.Logger()
+}
+
+// readsRequest reports whether field reads the headers, query or body, which fasthttp parses on first use.
+func readsRequest(fc fiber.Ctx, field string) bool {
+	switch field {
+	case FieldReferer, FieldIPs, FieldUserAgent, FieldQueryParams, FieldBody, FieldReqHeaders:
+		return true
+	case FieldIP, FieldHost:
+		// From the proxy's headers once it is trusted, from the connection and the URI otherwise.
+		return fc.IsProxyTrusted()
+	}
+
+	return false
+}
+
+// requestBody is the body as received; a stream or a body past BodyLimit is skipped,
+// as reading it buffers all of it. fc.Body() would also decode it and can set the status.
+func requestBody(fc fiber.Ctx) []byte {
+	req := fc.Request()
+	if req.IsBodyStream() || req.Header.ContentLength() > fc.App().Config().BodyLimit {
+		return nil
+	}
+
+	return fc.BodyRaw()
+}
+
+// bytesReceived is the announced Content-Length, as in Fiber's logger, so no stream or timed-out body is read.
+func bytesReceived(fc fiber.Ctx, timedOut bool) int {
+	req := fc.Request()
+	if n := req.Header.ContentLength(); n > 0 || timedOut {
+		return max(n, 0)
+	}
+	if req.IsBodyStream() {
+		return 0
+	}
+
+	return len(req.Body())
+}
+
+// responseBody skips a streamed response, which is sent after the handler returns.
+func responseBody(resp *fasthttp.Response) []byte {
+	if resp.IsBodyStream() {
+		return nil
+	}
+
+	return resp.Body()
+}
+
+// bytesSent is the announced length of a streamed response, so the stream is not read.
+func bytesSent(resp *fasthttp.Response) int {
+	if resp.IsBodyStream() {
+		return max(resp.Header.ContentLength(), 0)
+	}
+
+	return len(resp.Body())
+}
+
+// responseHeaders is fc.GetRespHeaders for resp, copying only under Immutable as it does.
+func responseHeaders(app *fiber.App, resp *fasthttp.Response) map[string][]string {
+	headers := make(map[string][]string, resp.Header.Len())
+	for k, v := range resp.Header.All() {
+		key := app.GetString(utils.UnsafeString(k))
+		headers[key] = append(headers[key], app.GetString(utils.UnsafeString(v)))
+	}
+
+	return headers
 }
 
 var logger = zerolog.New(os.Stderr).With().Timestamp().Logger()

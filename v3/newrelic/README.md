@@ -12,6 +12,9 @@ id: newrelic
 
 Only the headers the New Relic agent itself consumes are forwarded to New Relic transactions by default: the distributed tracing headers (`traceparent`, `tracestate`, `newrelic`), the synthetic monitor headers (`X-NewRelic-Synthetics`, `X-NewRelic-Synthetics-Info`) and the queue timing headers (`X-Request-Start`, `X-Queue-Start`). Any other header, including W3C `baggage`, has to be opted into with `RequestHeaderFilter`. The default is exported as `DefaultRequestHeaderFilter`, so a custom filter can build on top of it instead of restating the allowlist.
 
+Transactions are named `{method} {route}`, for example `GET /users/:id`. A request that no route handles (404, 405) is named after its method alone, so clients cannot create new transaction names, and the metrics the agent keeps for each of them, by varying the path. A handler can still rename its transaction with `FromContext(c).SetName(...)`.
+
+An error returned by a handler is noticed with copies of its message, class and attributes, as the agent keeps them until its next harvest and they may come from request values such as `c.Get(...)`. In an `ErrorGroupCallback`, `ErrorInfo.Error` therefore wraps the handler's error; match it with `errors.Is` or `errors.As`.
 
 **Compatible with Fiber v3.**
 

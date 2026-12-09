@@ -12,12 +12,16 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	fws "github.com/gofiber/contrib/v3/websocket"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
 )
 
@@ -169,14 +173,172 @@ func TestPollingOpenKeepsTypedLocals(t *testing.T) {
 	var open eioOpenPacket
 	require.NoError(t, json.Unmarshal(body[1:], &open))
 
-	w, err := pool.get(open.SID)
-	require.NoError(t, err)
-	kws, ok := w.(*Websocket)
+	kws, ok := getEIOSession(open.SID)
 	require.True(t, ok)
 	require.Equal(t, "typed", kws.Locals(ctxKey{}))
 	require.Equal(t, "string", kws.Locals("plain"))
 	require.Equal(t, "string", kws.Locals([]byte("plain")))
 	require.Equal(t, "nil key", kws.Locals(nil))
+}
+
+// pollOpenSession opens a polling session through app.Test and returns it.
+func pollOpenSession(t *testing.T, app *fiber.App, req *http.Request) *Websocket {
+	t.Helper()
+	resp, err := app.Test(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.True(t, len(body) > 1 && body[0] == eioOpen, "expected OPEN packet, got %q", body)
+	var open eioOpenPacket
+	require.NoError(t, json.Unmarshal(body[1:], &open))
+	kws, ok := getEIOSession(open.SID)
+	require.True(t, ok)
+	return kws
+}
+
+func TestPollingOpenCopiesStringAndByteLocals(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	// A Local taken from c.Params or c.Query aliases a buffer the next request reuses.
+	buf := []byte("alice")
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Locals("user", utils.UnsafeString(buf))
+		c.Locals("raw", buf)
+		return c.Next()
+	})
+	app.Get("/", New(func(*Websocket) {}))
+
+	req, err := http.NewRequest(http.MethodGet, "/?EIO=4&transport=polling", nil)
+	require.NoError(t, err)
+	kws := pollOpenSession(t, app, req)
+	copy(buf, "carol")
+
+	require.Equal(t, "alice", kws.Locals("user"))
+	require.Equal(t, []byte("alice"), kws.Locals("raw"))
+}
+
+func TestPollingOpenKeepsNilByteLocalNil(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Locals("user", []byte(nil))
+		c.Locals("empty", []byte{})
+		return c.Next()
+	})
+	app.Get("/", New(func(*Websocket) {}))
+
+	req, err := http.NewRequest(http.MethodGet, "/?EIO=4&transport=polling", nil)
+	require.NoError(t, err)
+	kws := pollOpenSession(t, app, req)
+
+	user, ok := kws.Locals("user").([]byte)
+	require.True(t, ok)
+	require.Nil(t, user)
+	empty, ok := kws.Locals("empty").([]byte)
+	require.True(t, ok)
+	require.NotNil(t, empty)
+}
+
+func TestPollingOpenCopiesNamedStringAndByteLocals(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	type userID string
+	type octet uint8
+	buf := []byte("alice")
+	octets := []octet("alice")
+	ptr := &struct{ N int }{N: 1}
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Locals("user", userID(utils.UnsafeString(buf)))
+		c.Locals("raw", json.RawMessage(buf))
+		c.Locals("octets", octets)
+		c.Locals("none", json.RawMessage(nil))
+		c.Locals("ptr", ptr)
+		return c.Next()
+	})
+	app.Get("/", New(func(*Websocket) {}))
+
+	req, err := http.NewRequest(http.MethodGet, "/?EIO=4&transport=polling", nil)
+	require.NoError(t, err)
+	kws := pollOpenSession(t, app, req)
+	copy(buf, "carol")
+	copy(octets, []octet("carol"))
+
+	require.Equal(t, userID("alice"), kws.Locals("user"))
+	require.Equal(t, json.RawMessage("alice"), kws.Locals("raw"))
+	require.Equal(t, []octet("alice"), kws.Locals("octets"))
+	require.Nil(t, kws.Locals("none"))
+	require.Same(t, ptr, kws.Locals("ptr"))
+}
+
+func TestPollingOpenCopiesNamedStringLocalKeys(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	type roomGrant string
+	buf := []byte("lobby")
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Locals(roomGrant(utils.UnsafeString(buf)), true)
+		return c.Next()
+	})
+	app.Get("/", New(func(*Websocket) {}))
+
+	req, err := http.NewRequest(http.MethodGet, "/?EIO=4&transport=polling", nil)
+	require.NoError(t, err)
+	kws := pollOpenSession(t, app, req)
+	copy(buf, "staff")
+
+	require.Equal(t, true, kws.Locals(roomGrant("lobby")))
+	require.Nil(t, kws.Locals(roomGrant("staff")))
+}
+
+func TestPollingOpenResolvesRepeatedNamesLikeFiber(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	// Middleware in front of the handler reads through Fiber; listeners must see the same occurrence.
+	var seen map[string]string
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		seen = map[string]string{
+			"room":  strings.Clone(c.Query("room")),
+			"empty": strings.Clone(c.Query("empty")),
+			"user":  strings.Clone(c.Cookies("user")),
+			"blank": strings.Clone(c.Cookies("blank")),
+		}
+		return c.Next()
+	})
+	app.Get("/", New(func(*Websocket) {}))
+
+	req, err := http.NewRequest(http.MethodGet, "/?EIO=4&transport=polling&room=first&room=last&empty=&empty=last", nil)
+	require.NoError(t, err)
+	req.Header.Set(fiber.HeaderCookie, "user=first; user=last; blank=; blank=last")
+	kws := pollOpenSession(t, app, req)
+
+	require.Equal(t, "first", kws.Query("room"))
+	require.Equal(t, seen["room"], kws.Query("room"))
+	require.Empty(t, kws.Query("empty"))
+	require.Equal(t, seen["empty"], kws.Query("empty"))
+	require.Equal(t, "first", kws.Cookies("user"))
+	require.Equal(t, seen["user"], kws.Cookies("user"))
+	require.Empty(t, kws.Cookies("blank"))
+	require.Equal(t, seen["blank"], kws.Cookies("blank"))
 }
 
 // TestPollingOpenHandshake verifies the GET-with-no-sid path returns a
@@ -272,6 +434,30 @@ func TestPollingConnectFiresEventConnect(t *testing.T) {
 		}
 	}
 	require.True(t, hasAck, "expected 40{\"sid\":...} ack frame in drain, got %q", frames)
+}
+
+// TestPollingConnectListenerCloseStopsDispatch mirrors
+// TestSocketIOListenerCloseStopsDispatch on the polling transport.
+func TestPollingConnectListenerCloseStopsDispatch(t *testing.T) {
+	resetSIOGlobals(t)
+
+	var afterRefuse, disconnects atomic.Int32
+	On(EventConnect, func(p *EventPayload) { p.Kws.Close() })
+	On(EventConnect, func(*EventPayload) { afterRefuse.Add(1) })
+	On(EventDisconnect, func(*EventPayload) { disconnects.Add(1) })
+	On(EventDisconnect, func(*EventPayload) { disconnects.Add(1) })
+
+	_, c, td := newPollingTestServer(t, func(_ *Websocket) {})
+	defer td()
+
+	sid, _, status := pollOpen(t, c)
+	require.Equal(t, http.StatusOK, status)
+
+	// The POST returns once the CONNECT packet has been dispatched.
+	pollPost(t, c, sid, []byte(`40{"token":"wrong"}`))
+
+	require.Equal(t, int32(2), disconnects.Load())
+	require.Zero(t, afterRefuse.Load(), "EventConnect listener ran after the session was closed")
 }
 
 // TestPollingCallbackEmitArrivesAfterConnectAck verifies polling preserves the
@@ -764,6 +950,41 @@ func TestPollingConnectInvalidNamespace(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, status)
 }
 
+// TestPollingConnectOversizeNamespace verifies that a namespace one byte over
+// MaxNamespaceLength gets CONNECT_ERROR and never reaches the New callback.
+func TestPollingConnectOversizeNamespace(t *testing.T) {
+	resetSIOGlobals(t)
+	var connected atomic.Int32
+	_, c, td := newPollingTestServer(t, func(_ *Websocket) { connected.Add(1) })
+	defer td()
+
+	sid, _, _ := pollOpen(t, c)
+
+	pollResult := make(chan []byte, 1)
+	go func() {
+		body, _ := pollGet(t, c, sid)
+		pollResult <- body
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	ns := "/" + strings.Repeat("a", MaxNamespaceLength)
+	require.Equal(t, MaxNamespaceLength+1, len(ns))
+	_, st := pollPost(t, c, sid, []byte("40"+ns+","))
+	require.Equal(t, http.StatusOK, st)
+
+	select {
+	case body := <-pollResult:
+		require.Contains(t, string(body), "Invalid namespace",
+			"expected CONNECT_ERROR with 'Invalid namespace' in drain, got %q", body)
+	case <-time.After(2 * time.Second):
+		t.Fatal("long-poll did not return after oversize CONNECT")
+	}
+	require.Zero(t, connected.Load(), "New callback ran for a rejected CONNECT")
+
+	_, status := pollGet(t, c, sid)
+	require.Equal(t, http.StatusBadRequest, status)
+}
+
 // TestPollingConnectInvalidAuth verifies that a polling CONNECT with a
 // non-object auth payload is rejected with CONNECT_ERROR and disconnect.
 func TestPollingConnectInvalidAuth(t *testing.T) {
@@ -828,6 +1049,144 @@ func TestPollingBatchedPostStopsAfterCallbackDisconnect(t *testing.T) {
 		t.Fatalf("batched event dispatched after callback disconnect: %q", data)
 	case <-time.After(150 * time.Millisecond):
 	}
+}
+
+// Broadcast and Fire must not reach a polling session before its CONNECT is admitted.
+func TestPollingBroadcastSkipsSessionBeforeConnect(t *testing.T) {
+	resetSIOGlobals(t)
+
+	var member atomic.Pointer[Websocket]
+	On(EventConnect, func(p *EventPayload) {
+		member.Store(p.Kws)
+	})
+	var fired []string
+	var firedMu sync.Mutex
+	On("audit", func(p *EventPayload) {
+		firedMu.Lock()
+		fired = append(fired, p.Kws.GetUUID())
+		firedMu.Unlock()
+	})
+
+	_, c, td := newPollingTestServer(t, func(kws *Websocket) {
+		if string(kws.HandshakeAuth()) != `{"token":"member"}` {
+			kws.Close()
+		}
+	})
+	defer td()
+
+	memberSid, _, _ := pollOpen(t, c)
+	_, _ = pollPost(t, c, memberSid, []byte(`40{"token":"member"}`))
+	require.Eventually(t, func() bool { return member.Load() != nil }, 2*time.Second, 10*time.Millisecond)
+	_, _ = pollGet(t, c, memberSid) // drain the CONNECT ack
+
+	// The guest opens a session and never sends CONNECT.
+	guestSid, _, status := pollOpen(t, c)
+	require.Equal(t, http.StatusOK, status)
+
+	Broadcast([]byte(`"secret"`))
+	member.Load().Broadcast([]byte(`"secret"`), false)
+	Fire("audit", []byte(`"x"`))
+
+	body, _ := pollGet(t, c, memberSid)
+	require.Equal(t, 2, bytes.Count(body, []byte(`42["message","secret"]`)), "member drain: %q", body)
+	firedMu.Lock()
+	require.Equal(t, []string{member.Load().GetUUID()}, fired, "Fire must skip the session before CONNECT")
+	firedMu.Unlock()
+
+	var guest *Websocket
+	for _, s := range pool.snapshot() {
+		if w, ok := s.(*Websocket); ok && w != member.Load() {
+			guest = w
+		}
+	}
+	require.NotNil(t, guest)
+
+	// The refused CONNECT leaves only the ack and DISCONNECT in its queue.
+	_, status = pollPost(t, c, guestSid, []byte(`40{"token":"wrong"}`))
+	require.Equal(t, http.StatusOK, status)
+	frames, closed := guest.pollQ.drain(context.Background(), PollingMaxBufferSize)
+	require.True(t, closed)
+	body = bytes.Join(frames, []byte{eioPacketSeparator})
+	require.NotContains(t, string(body), `42["message"`, "refused session queued a broadcast: %q", body)
+	require.Contains(t, string(body), `40{"sid":`)
+	require.Contains(t, string(body), string([]byte{eioMessage, sioDisconnect}))
+}
+
+// A POST that resolved the session before a refused CONNECT tore it down must reach no listener.
+func TestPollingPostQueuedBehindRefusedConnectNotDispatched(t *testing.T) {
+	resetSIOGlobals(t)
+
+	var transfers atomic.Int32
+	On(EventConnect, func(ep *EventPayload) { ep.Kws.Close() })
+	On("transfer", func(_ *EventPayload) { transfers.Add(1) })
+
+	_, c, td := newPollingTestServer(t, func(_ *Websocket) {})
+	defer td()
+
+	sid, _, _ := pollOpen(t, c)
+	sessions := pool.snapshot()
+	require.Len(t, sessions, 1)
+	kws, ok := sessions[0].(*Websocket)
+	require.True(t, ok)
+
+	_, status := pollPost(t, c, sid, []byte(`40{"token":"wrong"}`))
+	require.Equal(t, http.StatusOK, status)
+	require.False(t, kws.IsAlive())
+
+	// Replay the queued POST: it passed the sid lookup, then waited on postGate.
+	app := fiber.New()
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Request.Header.SetMethod(fiber.MethodPost)
+	fctx.Request.SetBodyString(`42["transfer",1]`)
+	ctx := app.AcquireCtx(fctx)
+	defer app.ReleaseCtx(ctx)
+	require.NoError(t, ingestPolling(ctx, kws))
+
+	require.Equal(t, http.StatusBadRequest, fctx.Response.StatusCode())
+	require.Contains(t, string(fctx.Response.Body()), `"code":1`)
+	require.Zero(t, transfers.Load())
+}
+
+func TestPollingConnectLosesToFiredHandshakeTimer(t *testing.T) {
+	resetSIOGlobals(t)
+
+	var callbacks, disconnects atomic.Int32
+	disconnectErr := make(chan error, 1)
+	On(EventDisconnect, func(p *EventPayload) {
+		disconnects.Add(1)
+		disconnectErr <- p.Error
+	})
+
+	_, c, td := newPollingTestServer(t, func(_ *Websocket) { callbacks.Add(1) })
+	defer td()
+
+	sid, _, _ := pollOpen(t, c)
+	sessions := pool.snapshot()
+	require.Len(t, sessions, 1)
+	kws, ok := sessions[0].(*Websocket)
+	require.True(t, ok)
+
+	// A timer that has fired and is parked just before its tear-down.
+	kws.handshakeTimer.Load().Stop()
+	fired, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	kws.handshakeTimer.Store(time.AfterFunc(0, func() {
+		defer close(done)
+		close(fired)
+		<-release
+		kws.disconnected(ErrHandshakeClosed)
+	}))
+	<-fired
+	require.True(t, kws.IsAlive())
+
+	_, status := pollPost(t, c, sid, []byte("40\x1e42[\"chat\"]"))
+	require.Equal(t, http.StatusOK, status)
+	close(release)
+	<-done
+
+	require.Zero(t, callbacks.Load(), "New callback ran although the handshake deadline had fired")
+	require.False(t, kws.IsAlive())
+	require.ErrorIs(t, <-disconnectErr, ErrHandshakeClosed)
+	require.EqualValues(t, 1, disconnects.Load())
 }
 
 // TestPollingConnectFiresOnceOnRepeat verifies the connectFired CAS
@@ -911,6 +1270,76 @@ func TestPollingBinaryInbound(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("binary inbound not surfaced as EventMessage")
 	}
+}
+
+func TestPollingCloseStopsDispatchBeforeTeardown(t *testing.T) {
+	resetSIOGlobals(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	releaseClose := sync.OnceFunc(func() { close(release) })
+	On(EventClose, func(*EventPayload) {
+		close(entered)
+		<-release
+	})
+	var chats atomic.Int32
+	On("chat", func(*EventPayload) { chats.Add(1) })
+	sessions := make(chan *Websocket, 1)
+	_, c, td := newPollingTestServer(t, func(kws *Websocket) { sessions <- kws })
+	defer td()
+	defer releaseClose()
+
+	sid, _, _ := pollOpen(t, c)
+	_, st := pollPost(t, c, sid, []byte(`40`))
+	require.Equal(t, http.StatusOK, st)
+	kws := <-sessions
+
+	closed := make(chan struct{})
+	go func() {
+		kws.Close()
+		close(closed)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("EventClose did not fire")
+	}
+
+	body, st := pollPost(t, c, sid, []byte(`42["chat"]`))
+	require.Equal(t, http.StatusBadRequest, st)
+	require.Contains(t, string(body), `"code":1`)
+	require.Zero(t, chats.Load())
+
+	releaseClose()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return")
+	}
+}
+
+func TestPollingUndecodableBinaryCountsTowardMaxBatchPackets(t *testing.T) {
+	resetSIOGlobals(t)
+
+	var decodeErrors, overflows atomic.Int32
+	On(EventError, func(p *EventPayload) {
+		if errors.Is(p.Error, ErrBatchPacketsExceeded) {
+			overflows.Add(1)
+		} else {
+			decodeErrors.Add(1)
+		}
+	})
+
+	_, c, td := newPollingTestServer(t, func(_ *Websocket) {})
+	defer td()
+
+	sid, _, _ := pollOpen(t, c)
+	_, st := pollPost(t, c, sid, []byte(`40`))
+	require.Equal(t, http.StatusOK, st)
+
+	_, st = pollPost(t, c, sid, bytes.Repeat([]byte("b=\x1e"), 4*MaxBatchPackets))
+	require.Equal(t, http.StatusOK, st)
+	require.EqualValues(t, MaxBatchPackets, decodeErrors.Load())
+	require.EqualValues(t, 1, overflows.Load())
 }
 
 // TestPollingBatchedBinaryStopsAfterDisconnect verifies that when a binary
@@ -1042,6 +1471,133 @@ func TestPollingBinaryRejectedBeforeConnect(t *testing.T) {
 		require.ErrorIs(t, err, ErrPollingBeforeConnect)
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected disconnect for pre-connect binary payload")
+	}
+}
+
+// EIO-level packets before CONNECT end the session with ErrPollingBeforeConnect.
+func TestPollingEIOPacketRejectedBeforeConnect(t *testing.T) {
+	for _, packet := range []string{"3", "1", "2", "4", "5", "6", "xGARBAGE"} {
+		t.Run(packet, func(t *testing.T) {
+			resetSIOGlobals(t)
+
+			pong := make(chan struct{}, 1)
+			unknown := make(chan struct{}, 1)
+			disc := make(chan error, 1)
+			connected := make(chan struct{}, 1)
+			On(EventPong, func(_ *EventPayload) {
+				select {
+				case pong <- struct{}{}:
+				default:
+				}
+			})
+			On(EventError, func(p *EventPayload) {
+				if errors.Is(p.Error, ErrUnknownEIOPacket) {
+					select {
+					case unknown <- struct{}{}:
+					default:
+					}
+				}
+			})
+			On(EventDisconnect, func(p *EventPayload) {
+				select {
+				case disc <- p.Error:
+				default:
+				}
+			})
+
+			_, c, td := newPollingTestServer(t, func(_ *Websocket) {
+				select {
+				case connected <- struct{}{}:
+				default:
+				}
+			})
+			defer td()
+
+			sid, _, _ := pollOpen(t, c)
+			_, st := pollPost(t, c, sid, []byte(packet))
+			require.Equal(t, http.StatusOK, st)
+
+			select {
+			case err := <-disc:
+				require.ErrorIs(t, err, ErrPollingBeforeConnect)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("session survived EIO packet %q before connect", packet)
+			}
+			select {
+			case <-pong:
+				t.Fatal("EventPong fired before connect")
+			case <-unknown:
+				t.Fatal("unknown EIO packet dispatched before connect")
+			case <-connected:
+				t.Fatal("user callback ran without a CONNECT")
+			default:
+			}
+
+			// The rejected session is gone: a CONNECT sent afterwards
+			// must not revive it.
+			_, st = pollPost(t, c, sid, []byte("40"))
+			require.Equal(t, http.StatusBadRequest, st)
+		})
+	}
+}
+
+// A client may not answer "3" before CONNECT, so the server must not PING it yet.
+func TestPollingNoPingBeforeConnect(t *testing.T) {
+	resetSIOGlobals(t)
+	prevInterval, prevHS := PingInterval, HandshakeTimeout
+	PingInterval, HandshakeTimeout = 20*time.Millisecond, 0
+	defer func() { PingInterval, HandshakeTimeout = prevInterval, prevHS }()
+
+	connected := make(chan struct{}, 1)
+	On(EventConnect, func(_ *EventPayload) { connected <- struct{}{} })
+
+	_, c, td := newPollingTestServer(t, func(_ *Websocket) {})
+	defer td()
+
+	sid, _, _ := pollOpen(t, c)
+	sessions := pool.snapshot()
+	require.Len(t, sessions, 1)
+	kws, ok := sessions[0].(*Websocket)
+	require.True(t, ok)
+	// Past PingInterval: only the CONNECT guard keeps this tick from queuing a PING.
+	time.Sleep(PingInterval)
+	kws.heartbeatTick()
+	_, st := pollPost(t, c, sid, []byte("40"))
+	require.Equal(t, http.StatusOK, st)
+	select {
+	case <-connected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("EventConnect did not fire")
+	}
+
+	body, _ := pollGet(t, c, sid)
+	frames := splitPollFrames(body)
+	require.NotEmpty(t, frames)
+	require.True(t, bytes.HasPrefix(frames[0], []byte("40{")), "PING queued before the CONNECT ack: %q", body)
+
+	// The heartbeat resumes once connected.
+	body, _ = pollGet(t, c, sid)
+	require.True(t, bytes.HasPrefix(body, []byte("2")), "no PING after CONNECT: %q", body)
+}
+
+func TestPollingHeartbeatEndsSessionWithoutConnect(t *testing.T) {
+	resetSIOGlobals(t)
+	prevInterval, prevTimeout, prevHS := PingInterval, PingTimeout, HandshakeTimeout
+	PingInterval, PingTimeout, HandshakeTimeout = 20*time.Millisecond, 20*time.Millisecond, 0
+	defer func() { PingInterval, PingTimeout, HandshakeTimeout = prevInterval, prevTimeout, prevHS }()
+
+	disc := make(chan error, 1)
+	On(EventDisconnect, func(p *EventPayload) { disc <- p.Error })
+
+	_, c, td := newPollingTestServer(t, func(_ *Websocket) {})
+	defer td()
+
+	pollOpen(t, c)
+	select {
+	case err := <-disc:
+		require.ErrorIs(t, err, ErrHeartbeatTimeout)
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle unconnected session was not reaped")
 	}
 }
 
@@ -1707,6 +2263,46 @@ func TestPollingQueueOverflowDisconnect(t *testing.T) {
 	}
 }
 
+func TestPollingQueueOverflowDuringCallbackFiresDisconnectAfterwards(t *testing.T) {
+	resetSIOGlobals(t)
+	prevCap := PollQueueMaxFrames
+	PollQueueMaxFrames = 4
+	t.Cleanup(func() { PollQueueMaxFrames = prevCap })
+
+	var mu sync.Mutex
+	var order []string
+	var errs []error
+	On(EventDisconnect, func(p *EventPayload) {
+		mu.Lock()
+		order = append(order, "disconnect")
+		errs = append(errs, p.Error)
+		mu.Unlock()
+	})
+	_, c, td := newPollingTestServer(t, func(kws *Websocket) {
+		for i := 0; i < 20 && kws.IsAlive(); i++ {
+			kws.EmitEvent("e", []byte(`1`))
+		}
+		mu.Lock()
+		order = append(order, "accept returned")
+		mu.Unlock()
+	})
+	defer td()
+
+	sid, _, _ := pollOpen(t, c)
+	_, _ = pollPost(t, c, sid, []byte(`40`))
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(order) == 2
+	}, 3*time.Second, 5*time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"accept returned", "disconnect"}, order)
+	require.Len(t, errs, 1)
+	require.ErrorIs(t, errs[0], ErrSendQueueClosed)
+}
+
 // TestPollingHandshakeTimerStoppedAfterConnect verifies the polling
 // HandshakeTimeout AfterFunc is stopped as soon as SIO CONNECT arrives, so the
 // closure does not pin the *Websocket on the runtime timer heap after the
@@ -1793,6 +2389,50 @@ func TestPollingCallbackPanicCleansUp(t *testing.T) {
 		"pool should not retain polling session after callback panic")
 }
 
+// A panicking EventConnect listener ends the polling session; nothing behind it runs.
+func TestPollingConnectListenerPanicRefusesClient(t *testing.T) {
+	resetSIOGlobals(t)
+
+	On(EventConnect, func(_ *EventPayload) {
+		panic("intentional EventConnect panic")
+	})
+	var later, events, errs atomic.Int32
+	On(EventConnect, func(_ *EventPayload) { later.Add(1) })
+	On("members", func(_ *EventPayload) { events.Add(1) })
+	On(EventError, func(_ *EventPayload) { errs.Add(1) })
+	disconnectErr := make(chan error, 1)
+	On(EventDisconnect, func(p *EventPayload) {
+		select {
+		case disconnectErr <- p.Error:
+		default:
+		}
+	})
+
+	_, c, td := newPollingTestServer(t, func(_ *Websocket) {})
+	defer td()
+
+	sid, _, status := pollOpen(t, c)
+	require.Equal(t, http.StatusOK, status)
+	_, status = pollPost(t, c, sid, []byte("40\x1e42[\"members\"]"))
+	require.Equal(t, http.StatusOK, status)
+
+	select {
+	case err := <-disconnectErr:
+		require.ErrorContains(t, err, `listener panic on "connect"`)
+	case <-time.After(2 * time.Second):
+		t.Fatal("EventDisconnect did not fire after EventConnect listener panic")
+	}
+
+	// The session is gone: a later POST on the same sid meets an unknown sid.
+	_, status = pollPost(t, c, sid, []byte(`42["members"]`))
+	require.Equal(t, http.StatusBadRequest, status)
+
+	require.Zero(t, events.Load(), "event dispatched for a client no listener accepted")
+	require.Zero(t, later.Load(), "EventConnect listener ran after the session ended")
+	require.Equal(t, int32(1), errs.Load(), "the panic must be reported exactly once")
+	require.Empty(t, pool.all(), "pool should not retain polling session after EventConnect panic")
+}
+
 // TestPollingTransportMismatch verifies that a polling request whose sid
 // resolves to a WebSocket-only session returns engine.io code 3.
 func TestPollingTransportMismatch(t *testing.T) {
@@ -1801,13 +2441,15 @@ func TestPollingTransportMismatch(t *testing.T) {
 	EnablePolling = true
 	defer func() { EnablePolling = prev }()
 
-	// Build a fake WS-only entry by inserting a plain *Websocket without
-	// pollQ into the pool under a known sid.
+	// Build a fake WS-only entry by registering a plain *Websocket without
+	// pollQ under a known Engine.IO sid.
 	const sid = "deadbeef-0000-0000-0000-000000000001"
-	kws := &Websocket{UUID: sid}
+	kws := &Websocket{UUID: "deadbeef-0000-0000-0000-000000000002", eioSID: sid}
 	kws.isAlive.Store(true)
+	kws.registerEIOSession()
+	defer kws.releaseEIOSession()
 	pool.set(kws)
-	defer pool.delete(sid)
+	defer pool.delete(kws.UUID)
 
 	app := fiber.New()
 	ln := fasthttputil.NewInmemoryListener()
@@ -1829,4 +2471,170 @@ func TestPollingTransportMismatch(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	require.Contains(t, string(body), `"code":3`)
+}
+
+// The pool UUID (socket.id, SetUUID) must not attach a polling request.
+func TestPollingUUIDIsNotSessionID(t *testing.T) {
+	resetSIOGlobals(t)
+
+	var fired atomic.Int32
+	On("whoami", func(*EventPayload) { fired.Add(1) })
+
+	uuids := make(chan string, 2)
+	_, client, closeFn := newPollingTestServer(t, func(kws *Websocket) {
+		uuids <- kws.GetUUID()
+		require.NoError(t, kws.SetUUID("alice"))
+		uuids <- kws.GetUUID()
+	})
+	defer closeFn()
+
+	sid, _, status := pollOpen(t, client)
+	require.Equal(t, http.StatusOK, status)
+	_, status = pollPost(t, client, sid, []byte("40"))
+	require.Equal(t, http.StatusOK, status)
+
+	for range 2 {
+		uuid := <-uuids
+		require.NotEqual(t, sid, uuid)
+
+		body, status := pollPost(t, client, uuid, []byte(`42["whoami"]`))
+		require.Equal(t, http.StatusBadRequest, status)
+		require.Contains(t, string(body), `"code":1`)
+		body, status = pollGet(t, client, uuid)
+		require.Equal(t, http.StatusBadRequest, status)
+		require.Contains(t, string(body), `"code":1`)
+	}
+	require.Zero(t, fired.Load())
+
+	_, status = pollPost(t, client, sid, []byte(`42["whoami"]`))
+	require.Equal(t, http.StatusOK, status)
+	require.EqualValues(t, 1, fired.Load())
+	body, status := pollGet(t, client, sid)
+	require.Equal(t, http.StatusOK, status)
+	require.Contains(t, string(body), `40{"sid":`)
+}
+
+// pollAs sends one polling request through app.Test; without a sid it opens a
+// session and returns the sid in place of the body.
+func pollAs(t *testing.T, app *fiber.App, method, sid, body, origin string, header ...string) (int, string) {
+	t.Helper()
+	target := "/?EIO=4&transport=polling"
+	if sid != "" {
+		target += "&sid=" + sid
+	}
+	req, err := http.NewRequest(method, target, strings.NewReader(body))
+	require.NoError(t, err)
+	if origin != "" {
+		req.Header.Set(fiber.HeaderOrigin, origin)
+	}
+	for i := 0; i+1 < len(header); i += 2 {
+		req.Header.Set(header[i], header[i+1])
+	}
+	resp, err := app.Test(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	if sid == "" && resp.StatusCode == http.StatusOK {
+		var open eioOpenPacket
+		require.NoError(t, json.Unmarshal(out[1:], &open))
+		return resp.StatusCode, open.SID
+	}
+	return resp.StatusCode, string(out)
+}
+
+func TestPollingHonorsConfigNext(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	var callbacks, events atomic.Int32
+	On("whoami", func(*EventPayload) { events.Add(1) })
+	app := fiber.New()
+	app.All("/", New(func(*Websocket) { callbacks.Add(1) }, fws.Config{
+		Next: func(c fiber.Ctx) bool { return c.Get("X-Member") == "" },
+	}), func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusUnauthorized) })
+
+	status, _ := pollAs(t, app, http.MethodGet, "", "", "")
+	require.Equal(t, fiber.StatusUnauthorized, status)
+	status, sid := pollAs(t, app, http.MethodGet, "", "", "", "X-Member", "1")
+	require.Equal(t, http.StatusOK, status)
+
+	for _, body := range []string{"40", `42["whoami"]`} {
+		status, _ = pollAs(t, app, http.MethodPost, sid, body, "")
+		require.Equal(t, fiber.StatusUnauthorized, status)
+	}
+	status, _ = pollAs(t, app, http.MethodGet, sid, "", "")
+	require.Equal(t, fiber.StatusUnauthorized, status)
+	require.Zero(t, callbacks.Load())
+
+	for _, body := range []string{"40", `42["whoami"]`} {
+		status, _ = pollAs(t, app, http.MethodPost, sid, body, "", "X-Member", "1")
+		require.Equal(t, http.StatusOK, status)
+	}
+	require.EqualValues(t, 1, callbacks.Load())
+	require.EqualValues(t, 1, events.Load())
+}
+
+func TestPollingHonorsConfigOrigins(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	const allowed, foreign = "https://app.example", "https://evil.example"
+	var callbacks, events atomic.Int32
+	On("whoami", func(*EventPayload) { events.Add(1) })
+	newApp := func(cfg fws.Config) *fiber.App {
+		app := fiber.New()
+		app.All("/", New(func(*Websocket) { callbacks.Add(1) }, cfg))
+		return app
+	}
+
+	origins := []string{allowed}
+	app := newApp(fws.Config{Origins: origins})
+	origins[0] = foreign
+
+	status, body := pollAs(t, app, http.MethodGet, "", "", foreign)
+	require.Equal(t, http.StatusForbidden, status)
+	require.Contains(t, body, `"code":4`)
+
+	status, sid := pollAs(t, app, http.MethodGet, "", "", "")
+	require.Equal(t, http.StatusOK, status)
+	for _, origin := range []string{foreign, "null", ""} {
+		status, body = pollAs(t, app, http.MethodPost, sid, "40", origin)
+		require.Equal(t, http.StatusForbidden, status, "origin %q", origin)
+		require.Contains(t, body, `"code":4`)
+	}
+	require.Zero(t, callbacks.Load())
+
+	status, _ = pollAs(t, app, http.MethodPost, sid, "40", "HTTPS://APP.EXAMPLE")
+	require.Equal(t, http.StatusOK, status)
+	require.EqualValues(t, 1, callbacks.Load())
+
+	status, _ = pollAs(t, app, http.MethodPost, sid, `42["whoami"]`, foreign)
+	require.Equal(t, http.StatusForbidden, status)
+	status, _ = pollAs(t, app, http.MethodGet, sid, "", foreign)
+	require.Equal(t, http.StatusForbidden, status)
+	require.Zero(t, events.Load())
+	status, _ = pollAs(t, app, http.MethodPost, sid, `42["whoami"]`, allowed)
+	require.Equal(t, http.StatusOK, status)
+	require.EqualValues(t, 1, events.Load())
+
+	lenient := newApp(fws.Config{Origins: []string{allowed}, AllowEmptyOrigin: true})
+	status, sid = pollAs(t, lenient, http.MethodGet, "", "", "")
+	require.Equal(t, http.StatusOK, status)
+	status, _ = pollAs(t, lenient, http.MethodPost, sid, "40", foreign)
+	require.Equal(t, http.StatusForbidden, status)
+	status, _ = pollAs(t, lenient, http.MethodPost, sid, "40", "")
+	require.Equal(t, http.StatusOK, status)
+	require.EqualValues(t, 2, callbacks.Load())
+
+	wildcard := newApp(fws.Config{Origins: []string{allowed, "*"}})
+	status, sid = pollAs(t, wildcard, http.MethodGet, "", "", foreign)
+	require.Equal(t, http.StatusOK, status)
+	status, _ = pollAs(t, wildcard, http.MethodPost, sid, "40", "")
+	require.Equal(t, http.StatusOK, status)
+	require.EqualValues(t, 3, callbacks.Load())
 }

@@ -4,6 +4,8 @@ import (
 	"fmt"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
 // Middleware holds the enforce and role-lookup functions resolved at
@@ -27,7 +29,8 @@ func New(config ...Config) *Middleware {
 	}
 
 	return &Middleware{
-		lookup:          cfg.Lookup,
+		// The enforcer may keep the subject, so it must not view a request buffer.
+		lookup:          func(c fiber.Ctx) string { return utils.CopyString(cfg.Lookup(c)) },
 		unauthorized:    cfg.Unauthorized,
 		forbidden:       cfg.Forbidden,
 		enforce:         cfg.Enforcer.Enforce,
@@ -79,7 +82,9 @@ func (m *Middleware) RequiresPermissions(permissions []string, opts ...Option) f
 
 // RoutePermission tries to find the current subject and determine if the
 // subject has the required permissions according to predefined Casbin policies.
-// This method uses http Path and Method as object and action.
+// This method uses http Path and Method as object and action. When the router
+// works with other spellings of the path, all of them have to be allowed, and
+// so does GET for a HEAD request.
 func (m *Middleware) RoutePermission() fiber.Handler {
 	return func(c fiber.Ctx) error {
 		sub := m.lookup(c)
@@ -87,14 +92,52 @@ func (m *Middleware) RoutePermission() fiber.Handler {
 			return m.unauthorized(c)
 		}
 
-		if ok, err := m.enforce(sub, c.Path(), c.Method()); err != nil {
-			return c.SendStatus(fiber.StatusInternalServerError)
-		} else if !ok {
-			return m.forbidden(c)
+		methods := []string{c.Method()}
+		// The router answers HEAD with the handlers of GET routes, so GET has to be allowed too.
+		if methods[0] == fiber.MethodHead && !c.App().Config().DisableHeadAutoRegister {
+			methods = append(methods, fiber.MethodGet)
+		}
+
+		for _, path := range routePaths(c) {
+			for _, method := range methods {
+				if ok, err := m.enforce(sub, path, method); err != nil {
+					return c.SendStatus(fiber.StatusInternalServerError)
+				} else if !ok {
+					return m.forbidden(c)
+				}
+			}
 		}
 
 		return c.Next()
 	}
+}
+
+// routePaths returns c.Path() and, where they differ, its slash-trimmed form,
+// which route params are cut from, and that case-folded, which routes match on.
+func routePaths(c fiber.Ctx) []string {
+	// The enforcer may keep the path, so it must not view the pooled path buffer.
+	path := utils.CopyString(c.Path())
+	cfg := c.App().Config()
+	paths := []string{path}
+
+	trimmed := path
+	if !cfg.StrictRouting && len(trimmed) > 1 {
+		trimmed = utils.TrimRight(trimmed, '/')
+		// Slashes alone are the root, as in the router.
+		if trimmed == "" {
+			trimmed = "/"
+		}
+	}
+	if trimmed != path {
+		paths = append(paths, trimmed)
+	}
+
+	if !cfg.CaseSensitive {
+		if routed := utilsstrings.ToLower(trimmed); routed != trimmed {
+			paths = append(paths, routed)
+		}
+	}
+	return paths
 }
 
 // RequiresRoles tries to find the current subject and determine if the

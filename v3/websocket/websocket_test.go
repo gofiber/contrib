@@ -1,16 +1,21 @@
 package websocket
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/fasthttp/websocket"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -659,7 +664,13 @@ func TestNewPanicsOnNilHandler(t *testing.T) {
 }
 
 func TestWebSocketNonUpgradeRequestIsUpgradeRequired(t *testing.T) {
-	app := fiber.New()
+	errs := make(chan error, 1)
+	app := fiber.New(fiber.Config{
+		ErrorHandler: func(c fiber.Ctx, err error) error {
+			errs <- err
+			return fiber.DefaultErrorHandler(c, err)
+		},
+	})
 	app.Get("/ws", New(func(*Conn) {}))
 
 	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/ws", nil))
@@ -667,6 +678,9 @@ func TestWebSocketNonUpgradeRequestIsUpgradeRequired(t *testing.T) {
 	defer resp.Body.Close()
 
 	assert.Equal(t, fiber.StatusUpgradeRequired, resp.StatusCode)
+	// No upgrader ran, so there is no reason to wrap: the sentinel itself.
+	require.Len(t, errs, 1)
+	require.Same(t, fiber.ErrUpgradeRequired, <-errs)
 }
 
 func TestWebSocketPartialHandshakeIsBadRequest(t *testing.T) {
@@ -692,6 +706,42 @@ func TestWebSocketPartialHandshakeIsBadRequest(t *testing.T) {
 
 			assert.Equal(t, fiber.StatusBadRequest, resp.StatusCode)
 			assert.Equal(t, "13", resp.Header.Get(fiber.HeaderSecWebSocketVersion))
+		})
+	}
+}
+
+func TestIsWebSocketUpgradeSeesEveryHandshakeNewUpgrades(t *testing.T) {
+	var asked atomic.Bool
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		asked.Store(IsWebSocketUpgrade(c))
+		return c.Next()
+	})
+	app.Get("/ws", New(func(*Conn) {}))
+
+	cases := map[string]struct {
+		lines  [][2]string
+		status int
+	}{
+		"one line each":            {[][2]string{{fiber.HeaderConnection, "keep-alive, Upgrade"}, {fiber.HeaderUpgrade, "websocket"}}, fiber.StatusSwitchingProtocols},
+		"connection on line two":   {[][2]string{{fiber.HeaderConnection, "keep-alive"}, {fiber.HeaderConnection, "Upgrade"}, {fiber.HeaderUpgrade, "websocket"}}, fiber.StatusSwitchingProtocols},
+		"upgrade on line two":      {[][2]string{{fiber.HeaderConnection, "Upgrade"}, {fiber.HeaderUpgrade, "h2c"}, {fiber.HeaderUpgrade, "websocket"}}, fiber.StatusSwitchingProtocols},
+		"no websocket on any line": {[][2]string{{fiber.HeaderConnection, "keep-alive"}, {fiber.HeaderConnection, "Upgrade"}, {fiber.HeaderUpgrade, "h2c"}}, fiber.StatusBadRequest},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(fiber.MethodGet, "/ws", nil)
+			for _, h := range tc.lines {
+				req.Header.Add(h[0], h[1])
+			}
+			req.Header.Set(fiber.HeaderSecWebSocketVersion, "13")
+			req.Header.Set(fiber.HeaderSecWebSocketKey, "dGhlIHNhbXBsZSBub25jZQ==")
+			resp, err := app.Test(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, tc.status, resp.StatusCode)
+			assert.Equal(t, tc.status == fiber.StatusSwitchingProtocols, asked.Load())
 		})
 	}
 }
@@ -745,13 +795,215 @@ func TestWebSocketRejectedHandshakeReachesErrorHandler(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 
-	// The rejection is a *fiber.Error with the upgrader's status, so the
+	// The rejection wraps a *fiber.Error with the upgrader's status, so the
 	// app's own error formatting, logging and metrics all see it.
 	assert.Equal(t, fiber.StatusForbidden, resp.StatusCode)
 	assert.Equal(t, int32(1), handled.Load())
 	assert.Equal(t, fiber.MIMEApplicationJSONCharsetUTF8, resp.Header.Get(fiber.HeaderContentType))
 	assert.Equal(t, "req-1", resp.Header.Get("X-Request-ID"))
 	assert.Equal(t, "13", resp.Header.Get(fiber.HeaderSecWebSocketVersion))
+}
+
+func TestWebSocketRejectedHandshakeExposesReason(t *testing.T) {
+	handshake := func(extra ...[2]string) [][2]string {
+		return append([][2]string{
+			{fiber.HeaderConnection, "Upgrade"},
+			{fiber.HeaderUpgrade, "websocket"},
+			{fiber.HeaderSecWebSocketVersion, "13"},
+			{fiber.HeaderSecWebSocketKey, "dGhlIHNhbXBsZSBub25jZQ=="},
+		}, extra...)
+	}
+	cases := []struct {
+		name    string
+		method  string
+		headers [][2]string
+		cfg     Config
+		before  fiber.Handler // middleware in front of the upgrade
+		status  int
+		// The upgrader's HandshakeError is matched on a keyword, so a reworded
+		// message in a dependency bump does not fail the test; reasons this
+		// middleware gives itself are matched exactly.
+		keyword string
+		reason  error
+	}{
+		{
+			name:    "origin not allowed",
+			headers: handshake([2]string{fiber.HeaderOrigin, "http://evil"}),
+			cfg:     Config{Origins: []string{"http://allowed"}},
+			status:  fiber.StatusForbidden,
+			keyword: "origin",
+		},
+		{
+			name:    "invalid key",
+			headers: handshake([2]string{fiber.HeaderSecWebSocketKey, "not-a-key"}),
+			status:  fiber.StatusBadRequest,
+			keyword: "Sec-WebSocket-Key",
+		},
+		{
+			name:    "unsupported version",
+			headers: handshake([2]string{fiber.HeaderSecWebSocketVersion, "12"}),
+			status:  fiber.StatusBadRequest,
+			keyword: "version",
+		},
+		{
+			name:    "upgrade without connection",
+			headers: [][2]string{{fiber.HeaderUpgrade, "websocket"}},
+			status:  fiber.StatusBadRequest,
+			keyword: "'Connection' header",
+		},
+		{
+			// The upgrader answers 426; the middleware turns it into 400.
+			name:    "connection without upgrade",
+			headers: [][2]string{{fiber.HeaderConnection, "Upgrade"}},
+			status:  fiber.StatusBadRequest,
+			keyword: "'Upgrade' header",
+		},
+		{
+			name:    "method not GET",
+			method:  fiber.MethodPost,
+			headers: handshake(),
+			status:  fiber.StatusMethodNotAllowed,
+			keyword: "method",
+		},
+		{
+			name:    "extensions set by the application",
+			headers: handshake(),
+			before: func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderSecWebSocketExtensions, "x-custom")
+				return c.Next()
+			},
+			status: fiber.StatusInternalServerError,
+			reason: errApplicationExtensions,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := make(chan error, 1)
+			app := fiber.New(fiber.Config{
+				ErrorHandler: func(c fiber.Ctx, err error) error {
+					errs <- err
+					return fiber.DefaultErrorHandler(c, err)
+				},
+			})
+			if tc.before != nil {
+				app.Use(tc.before)
+			}
+			app.All("/ws", New(func(*Conn) {}, tc.cfg))
+
+			method := tc.method
+			if method == "" {
+				method = fiber.MethodGet
+			}
+			req := httptest.NewRequest(method, "/ws", nil)
+			for _, h := range tc.headers {
+				req.Header.Set(h[0], h[1])
+			}
+			resp, err := app.Test(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			// The response is the one a bare *fiber.Error gets: the reason stays
+			// out of the body.
+			text := utils.StatusMessage(tc.status)
+			assert.Equal(t, tc.status, resp.StatusCode)
+			assert.Equal(t, text, string(body))
+			assert.Equal(t, "13", resp.Header.Get(fiber.HeaderSecWebSocketVersion))
+
+			require.Len(t, errs, 1)
+			got := <-errs
+			assert.Equal(t, text, got.Error())
+
+			var fe *fiber.Error
+			require.ErrorAs(t, got, &fe)
+			assert.Equal(t, tc.status, fe.Code)
+			assert.Equal(t, text, fe.Message)
+
+			var ue *UpgradeError
+			require.ErrorAs(t, got, &ue)
+			assert.Equal(t, tc.status, ue.StatusCode())
+			require.Error(t, ue.Err)
+			if tc.reason != nil {
+				assert.ErrorIs(t, got, tc.reason)
+				return
+			}
+			var he websocket.HandshakeError
+			require.ErrorAs(t, got, &he)
+			assert.Equal(t, he, ue.Err)
+			assert.Contains(t, he.Error(), tc.keyword)
+		})
+	}
+}
+
+func TestUpgradeErrorWithoutStatus(t *testing.T) {
+	// Built as a literal there is no status: errors.As finds Fiber's 500, the
+	// status Fiber answers with, and never a nil *fiber.Error.
+	reason := errors.New("reason")
+	ue := &UpgradeError{Err: reason}
+	err := error(ue)
+
+	assert.Equal(t, utils.StatusMessage(fiber.StatusInternalServerError), err.Error())
+	assert.Equal(t, fiber.StatusInternalServerError, ue.StatusCode())
+	assert.ErrorIs(t, err, reason)
+	var fe *fiber.Error
+	require.ErrorAs(t, err, &fe)
+	assert.Equal(t, fiber.StatusInternalServerError, fe.Code)
+
+	// A *fiber.Error in the reason does not pick the status either.
+	lit := &UpgradeError{Err: fiber.ErrForbidden}
+	require.ErrorAs(t, lit, &fe)
+	assert.Equal(t, fiber.StatusInternalServerError, fe.Code)
+	assert.ErrorIs(t, lit, fiber.ErrForbidden)
+
+	// With neither a status nor a reason only the 500 is left to unwrap, and
+	// no nil entry.
+	empty := &UpgradeError{}
+	assert.Equal(t, []error{fiber.ErrInternalServerError}, empty.Unwrap())
+	assert.Equal(t, utils.StatusMessage(fiber.StatusInternalServerError), empty.Error())
+	assert.Equal(t, fiber.StatusInternalServerError, empty.StatusCode())
+
+	// A typed-nil *UpgradeError does not panic.
+	var typedNil *UpgradeError
+	assert.Equal(t, utils.StatusMessage(fiber.StatusInternalServerError), typedNil.Error())
+	assert.Equal(t, fiber.StatusInternalServerError, typedNil.StatusCode())
+	assert.Nil(t, typedNil.Unwrap())
+}
+
+func TestNewUpgradeError(t *testing.T) {
+	// A test of an ErrorHandler stands in for a refused handshake with it, so
+	// the default ErrorHandler must answer it as it does the middleware's own;
+	// a zero status means none, as in a literal.
+	cases := map[string]struct {
+		status int
+		reason error
+		want   int
+	}{
+		"forbidden":   {fiber.StatusForbidden, errors.New("reason"), fiber.StatusForbidden},
+		"zero status": {0, errors.New("reason"), fiber.StatusInternalServerError},
+		// A *fiber.Error in the reason does not pick the status: the error's own
+		// comes first, and without one it is 500.
+		"reason with a status":       {0, fiber.ErrForbidden, fiber.StatusInternalServerError},
+		"reason with another status": {fiber.StatusBadRequest, fiber.ErrForbidden, fiber.StatusBadRequest},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ue := NewUpgradeError(tc.status, tc.reason)
+			assert.Equal(t, tc.want, ue.StatusCode())
+			assert.Equal(t, utils.StatusMessage(tc.want), ue.Error())
+			assert.ErrorIs(t, ue, tc.reason)
+
+			app := fiber.New()
+			app.Get("/", func(fiber.Ctx) error { return ue })
+			resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/", nil))
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, resp.StatusCode)
+			assert.Equal(t, utils.StatusMessage(tc.want), string(body))
+		})
+	}
 }
 
 func TestConnCaptureAllocatesOnlyWhatTheRequestCarries(t *testing.T) {
@@ -770,6 +1022,108 @@ func TestConnCaptureAllocatesOnlyWhatTheRequestCarries(t *testing.T) {
 	assert.Equal(t, "", conn.Query("missing"))
 	assert.Equal(t, "", conn.Cookies("missing"))
 	assert.Nil(t, conn.Locals("missing"))
+}
+
+func TestConnCaptureCopiesStringAndByteLocals(t *testing.T) {
+	// A Local taken from c.Params or c.Query aliases a buffer the next request reuses.
+	buf := []byte("alice")
+	fctx := &fasthttp.RequestCtx{}
+	fctx.SetUserValue("user", utils.UnsafeString(buf))
+	fctx.SetUserValue("raw", buf)
+
+	conn := &Conn{}
+	conn.capture(fctx)
+	copy(buf, "carol")
+
+	assert.Equal(t, "alice", conn.Locals("user"))
+	assert.Equal(t, []byte("alice"), conn.Locals("raw"))
+}
+
+func TestConnCaptureKeepsNilByteLocalNil(t *testing.T) {
+	fctx := &fasthttp.RequestCtx{}
+	fctx.SetUserValue("user", []byte(nil))
+	fctx.SetUserValue("empty", []byte{})
+
+	conn := &Conn{}
+	conn.capture(fctx)
+
+	user, ok := conn.Locals("user").([]byte)
+	require.True(t, ok)
+	assert.Nil(t, user)
+	empty, ok := conn.Locals("empty").([]byte)
+	require.True(t, ok)
+	assert.NotNil(t, empty)
+}
+
+func TestConnCaptureCopiesNamedStringLocalKeys(t *testing.T) {
+	type roomGrant string
+	buf := []byte("lobby")
+	fctx := &fasthttp.RequestCtx{}
+	fctx.SetUserValue(roomGrant(utils.UnsafeString(buf)), true)
+
+	conn := &Conn{}
+	conn.capture(fctx)
+	copy(buf, "staff")
+
+	assert.Equal(t, true, conn.Locals(roomGrant("lobby")))
+	assert.Nil(t, conn.Locals(roomGrant("staff")))
+}
+
+func TestConnCaptureCopiesNamedStringAndByteLocals(t *testing.T) {
+	type userID string
+	type octet uint8
+	buf := []byte("alice")
+	octets := []octet("alice")
+	fctx := &fasthttp.RequestCtx{}
+	fctx.SetUserValue("user", userID(utils.UnsafeString(buf)))
+	fctx.SetUserValue("raw", json.RawMessage(buf))
+	fctx.SetUserValue("octets", octets)
+	fctx.SetUserValue("none", json.RawMessage(nil))
+	ptr := &struct{ N int }{N: 1}
+	fctx.SetUserValue("ptr", ptr)
+
+	conn := &Conn{}
+	conn.capture(fctx)
+	copy(buf, "carol")
+	copy(octets, []octet("carol"))
+
+	assert.Equal(t, userID("alice"), conn.Locals("user"))
+	assert.Equal(t, json.RawMessage("alice"), conn.Locals("raw"))
+	assert.Equal(t, []octet("alice"), conn.Locals("octets"))
+	assert.Nil(t, conn.Locals("none"))
+	assert.Same(t, ptr, conn.Locals("ptr"))
+}
+
+func TestConnCaptureResolvesRepeatedNamesLikeFiber(t *testing.T) {
+	// Middleware in front of the upgrade reads through Fiber; the handler must see the same occurrence.
+	app := fiber.New()
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Request.SetRequestURI("/ws?room=first&room=last&empty=&empty=last")
+	fctx.Request.Header.Set(fiber.HeaderCookie, "user=first; user=last; empty=; empty=last")
+	fctx.Request.Header.Add("X-User", "first")
+	fctx.Request.Header.Add("X-User", "last")
+	fctx.Request.Header.Add("X-Empty", "")
+	fctx.Request.Header.Add("X-Empty", "second")
+	fctx.Request.Header.Add("X-Empty", "last")
+	c := app.AcquireCtx(fctx)
+	defer app.ReleaseCtx(c)
+
+	conn := &Conn{}
+	conn.capture(fctx)
+
+	assert.Equal(t, "first", conn.Query("room"))
+	assert.Equal(t, c.Query("room"), conn.Query("room"))
+	assert.Equal(t, "", conn.Query("empty"))
+	assert.Equal(t, c.Query("empty"), conn.Query("empty"))
+	assert.Equal(t, "first", conn.Cookies("user"))
+	assert.Equal(t, c.Cookies("user"), conn.Cookies("user"))
+	assert.Equal(t, "", conn.Cookies("empty"))
+	assert.Equal(t, c.Cookies("empty"), conn.Cookies("empty"))
+	assert.Equal(t, "first", conn.Headers("X-User"))
+	assert.Equal(t, c.Get("X-User"), conn.Headers("X-User"))
+	// Get skips an empty field line.
+	assert.Equal(t, "second", conn.Headers("X-Empty"))
+	assert.Equal(t, c.Get("X-Empty"), conn.Headers("X-Empty"))
 }
 
 func TestConnHeadersLookup(t *testing.T) {
@@ -916,5 +1270,101 @@ func BenchmarkNewConn(b *testing.B) {
 	for b.Loop() {
 		conn := &Conn{ip: "127.0.0.1"}
 		conn.capture(fctx)
+	}
+}
+
+func TestReadLimitBoundsDecompressedMessage(t *testing.T) {
+	reads := map[string]func(c *Conn) error{
+		"ReadMessage": func(c *Conn) error {
+			_, msg, err := c.ReadMessage()
+			if err == nil {
+				err = fmt.Errorf("read %d bytes past the limit", len(msg))
+			}
+			return err
+		},
+		"ReadJSON": func(c *Conn) error {
+			var msg string
+			err := c.ReadJSON(&msg)
+			if err == nil {
+				err = fmt.Errorf("decoded %d bytes past the limit", len(msg))
+			}
+			return err
+		},
+	}
+	// A few KiB on the wire, under the limit the library checks; what it
+	// inflates to is not.
+	payload := []byte(`"` + strings.Repeat("a", 1<<20) + `"`)
+
+	for name, read := range reads {
+		t.Run(name, func(t *testing.T) {
+			readErr := make(chan error, 1)
+			app := setupTestApp(Config{EnableCompression: true}, func(c *Conn) {
+				c.SetReadLimit(4096)
+				err := read(c)
+				readErr <- err
+				assert.Same(t, err, read(c), "ErrReadLimit is sticky, as the library's is")
+			})
+			defer app.Shutdown()
+
+			dialer := websocket.Dialer{EnableCompression: true}
+			conn, resp, err := dialer.Dial("ws://localhost:3000/ws/message", nil)
+			require.NoError(t, err)
+			defer conn.Close()
+			require.Contains(t, resp.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate")
+
+			conn.EnableWriteCompression(true)
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, payload))
+
+			select {
+			case err := <-readErr:
+				require.ErrorIs(t, err, ErrReadLimit)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the handler's read")
+			}
+
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, _, err = conn.ReadMessage()
+			require.True(t, IsCloseError(err, CloseMessageTooBig), "expected a 1009 close, got %v", err)
+		})
+	}
+}
+
+func TestReadLimitErrorStopsNextReader(t *testing.T) {
+	next := make(chan error, 1)
+	app := setupTestApp(Config{EnableCompression: true}, func(c *Conn) {
+		c.SetReadLimit(4096)
+		if _, _, err := c.ReadMessage(); !errors.Is(err, ErrReadLimit) {
+			next <- fmt.Errorf("ReadMessage: %w", err)
+			return
+		}
+		_, _, err := c.NextReader()
+		next <- err
+	})
+	defer app.Shutdown()
+
+	dialer := websocket.Dialer{EnableCompression: true}
+	conn, _, err := dialer.Dial("ws://localhost:3000/ws/message", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	conn.EnableWriteCompression(true)
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(strings.Repeat("a", 1<<20))))
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("next")))
+
+	select {
+	case err := <-next:
+		require.ErrorIs(t, err, ErrReadLimit, "NextReader returned the message pipelined behind the oversized one")
+	case <-time.After(5 * time.Second):
+		t.Fatal("NextReader blocked after ErrReadLimit")
+	}
+}
+
+func TestSentinelErrorsMatchTheLibrary(t *testing.T) {
+	for _, pair := range [][2]error{
+		{websocket.ErrBadHandshake, ErrBadHandshake},
+		{websocket.ErrCloseSent, ErrCloseSent},
+		{websocket.ErrReadLimit, ErrReadLimit},
+	} {
+		require.ErrorIs(t, pair[0], pair[1])
 	}
 }

@@ -68,6 +68,10 @@ func New(config ...Config) fiber.Handler {
 		inherited := inheritedChallenges(c)
 
 		handlerErr := errorHandler(c, err)
+		// An ErrorHandler that resumed the chain may have run into timeout.New.
+		if timedOut(c) {
+			return handlerErr
+		}
 		authChallenge.apply(c, handlerErr, err, inherited)
 		return handlerErr
 	}
@@ -83,6 +87,8 @@ func New(config ...Config) fiber.Handler {
 		if err != nil {
 			return reject(c, err)
 		}
+		// Extractors may return a view into the request buffer, and the token can outlive the request.
+		auth = strings.Clone(auth)
 
 		if processToken != nil {
 			if auth, err = processToken(auth); err != nil {
@@ -227,6 +233,10 @@ func keepPrivate(c fiber.Ctx, next fiber.Handler) error {
 
 	err := next(c)
 
+	if timedOut(c) {
+		return err
+	}
+
 	// Only a response a cache would store needs the directive, and the early
 	// pass already covered anything downstream that has stored one by now.
 	status := c.Response().StatusCode()
@@ -236,6 +246,12 @@ func keepPrivate(c fiber.Ctx, next fiber.Handler) error {
 
 	setPrivate(c)
 	return err
+}
+
+// timedOut reports whether timeout.New answered with a response of its own; c's is still the handler's.
+func timedOut(c fiber.Ctx) bool {
+	// IsAbandoned goes first: its atomic load orders the read after the timeout middleware's write.
+	return c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil
 }
 
 // setPrivate merges the directive into whatever policy the response carries.

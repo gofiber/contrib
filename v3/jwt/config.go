@@ -1,9 +1,13 @@
 package jwtware
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"net/url"
 	"slices"
 	"time"
@@ -52,6 +56,7 @@ type Config struct {
 	SigningKey SigningKey
 
 	// SigningKeys is a map of keys used to validate tokens with the "kid" field.
+	// A "kid" found here wins over the same "kid" published by JWKSetURLs.
 	// At least one of the following is required: KeyFunc, JWKSetURLs, SigningKeys, or SigningKey.
 	SigningKeys map[string]SigningKey
 
@@ -80,6 +85,7 @@ type Config struct {
 	// - Auto-refresh on new "kid" in JWT.
 	// - Rate limit refreshes to once every 5 minutes.
 	// - Timeout refreshes after 10 seconds.
+	// - Refuse a JWK Set larger than 1 MiB once decompressed.
 	// At least one of the following is required: KeyFunc, JWKSetURLs, SigningKeys, or SigningKey.
 	JWKSetURLs []string
 
@@ -265,8 +271,10 @@ func validAlgorithms(config []Config) []string {
 
 // multiKeyfunc resolves keys against several JWK Set URLs at once, giving each
 // of them the same refresh policy and taking the first key that matches.
+// Configured keys are asked first, not passed as Options.GivenKeys: keyfunc
+// merges those into fetched sets without their algorithm, dropping JWTAlg.
 func multiKeyfunc(givenKeys map[string]keyfunc.GivenKey, jwkSetURLs []string) (jwt.Keyfunc, error) {
-	opts := keyfuncOptions(givenKeys)
+	opts := keyfuncOptions()
 	multiple := make(map[string]keyfunc.Options, len(jwkSetURLs))
 	for _, url := range jwkSetURLs {
 		multiple[url] = opts
@@ -278,15 +286,24 @@ func multiKeyfunc(givenKeys map[string]keyfunc.GivenKey, jwkSetURLs []string) (j
 	if err != nil {
 		return nil, fmt.Errorf("failed to get multiple JWK Set URLs: %w", err)
 	}
-	return multi.Keyfunc, nil
+	if len(givenKeys) == 0 {
+		return multi.Keyfunc, nil
+	}
+	given := keyfunc.NewGiven(givenKeys)
+	return func(token *jwt.Token) (any, error) {
+		key, err := given.Keyfunc(token)
+		if errors.Is(err, keyfunc.ErrKIDNotFound) {
+			return multi.Keyfunc(token)
+		}
+		return key, err
+	}, nil
 }
 
 // keyfuncOptions is the refresh policy every JWK Set in a configuration is
 // fetched under: hourly in the background, rate limited, and re-fetched on a
 // key ID the cache has not seen.
-func keyfuncOptions(givenKeys map[string]keyfunc.GivenKey) keyfunc.Options {
+func keyfuncOptions() keyfunc.Options {
 	return keyfunc.Options{
-		GivenKeys: givenKeys,
 		RefreshErrorHandler: func(err error) {
 			log.Printf("Failed to perform background refresh of JWK Set: %s.", err)
 		},
@@ -294,7 +311,27 @@ func keyfuncOptions(givenKeys map[string]keyfunc.GivenKey) keyfunc.Options {
 		RefreshRateLimit:  time.Minute * 5,
 		RefreshTimeout:    time.Second * 10,
 		RefreshUnknownKID: true,
+		ResponseExtractor: extractJWKSet,
 	}
+}
+
+// maxJWKSetSize bounds a JWK Set after decompression; real ones are a few KB.
+const maxJWKSetSize = 1 << 20
+
+// extractJWKSet is keyfunc.ResponseExtractorStatusOK with a size limit.
+func extractJWKSet(_ context.Context, resp *http.Response) (json.RawMessage, error) {
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: %d", keyfunc.ErrInvalidHTTPStatusCode, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJWKSetSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("read JWK Set: %w", err)
+	}
+	if len(body) > maxJWKSetSize {
+		return nil, fmt.Errorf("JWK Set is larger than %d bytes", maxJWKSetSize)
+	}
+	return body, nil
 }
 
 // signingKeyFunc returns the key function for a single configured key. A key

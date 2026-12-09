@@ -14,6 +14,9 @@ import (
 	"github.com/gofiber/utils/v2"
 )
 
+// maxRequestBodyBytes mirrors sentry-go's httputils.MaxBodyBytes; keep the two in step.
+const maxRequestBodyBytes = 10 * 1024
+
 // New creates a new middleware handler
 func New(config ...Config) fiber.Handler {
 	// Set default config
@@ -27,10 +30,17 @@ func New(config ...Config) fiber.Handler {
 			return err
 		}
 
+		// Raw like sentry-go's net/http integration: c.Body() decodes on every path and can rewrite the status.
+		body := c.BodyRaw()
+		if len(body) > maxRequestBodyBytes {
+			// One byte past the limit keeps sentry-go's "too large, omitted" result.
+			body = body[:maxRequestBodyBytes+1]
+		}
+
 		// The converted request aliases fasthttp's reusable buffers and must
 		// not be referenced once the handler has returned. Sentry serializes
 		// events on background goroutines, so store a deep copy in the scope.
-		body := utils.CopyBytes(c.Body())
+		body = utils.CopyBytes(body)
 		r = cloneRequest(r, body)
 
 		// Init sentry hub
@@ -43,6 +53,7 @@ func New(config ...Config) fiber.Handler {
 		// Catch panics
 		defer func() {
 			if err := recover(); err != nil {
+				hub.Scope().AddEventProcessor(copyPanicText)
 				eventID := hub.RecoverWithContext(
 					context.WithValue(context.Background(), sentry.RequestContextKey, c),
 					err,
@@ -61,6 +72,15 @@ func New(config ...Config) fiber.Handler {
 		// Return err if exist, else move to next handler
 		return c.Next()
 	}
+}
+
+// copyPanicText copies the event's text off a panic value that may alias request buffers.
+func copyPanicText(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
+	event.Message = strings.Clone(event.Message)
+	for i := range event.Exception {
+		event.Exception[i].Value = strings.Clone(event.Exception[i].Value)
+	}
+	return event
 }
 
 // cloneRequest returns a deep copy of r whose strings no longer alias

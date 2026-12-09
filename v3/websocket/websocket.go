@@ -5,7 +5,7 @@
 package websocket
 
 import (
-	"errors"
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -209,12 +209,77 @@ func runHandler(conn *Conn, fconn *websocket.Conn, recoverHandler, handler func(
 	returned = true
 }
 
+// UpgradeError is returned by the handler New builds when a request asks to
+// upgrade but the handshake is refused. It wraps the *fiber.Error carrying the
+// response status and Err, the reason for the refusal, so errors.As finds
+// either; a type assertion to *fiber.Error does not match it. Error returns
+// the status text alone, so an ErrorHandler that matches with errors.As, as
+// Fiber's default does, builds the response a bare *fiber.Error gets, and the
+// reason reaches only code that asks for it.
+type UpgradeError struct {
+	// Err is why the handshake was refused: the HandshakeError from
+	// github.com/fasthttp/websocket's Upgrader, or this middleware's own reason
+	// for a refusal it makes before the upgrader runs.
+	Err error
+
+	status *fiber.Error
+}
+
+// NewUpgradeError returns an UpgradeError with status and reason, as the
+// handler New builds returns for a refused handshake, so code outside the
+// package, such as a test of an ErrorHandler, can produce one. A zero status
+// means none: the error is then answered with 500, as an UpgradeError literal
+// is.
+func NewUpgradeError(status int, reason error) *UpgradeError {
+	if status == 0 {
+		return &UpgradeError{Err: reason}
+	}
+	return &UpgradeError{Err: reason, status: fiber.NewError(status)}
+}
+
+// Error returns the status text of the response.
+func (e *UpgradeError) Error() string {
+	if e == nil || e.status == nil {
+		// No status, as in a literal or from a zero status: Fiber answers 500.
+		return utils.StatusMessage(fiber.StatusInternalServerError)
+	}
+	return e.status.Error()
+}
+
+// StatusCode returns the HTTP status the refused handshake is answered with,
+// 500 when the error carries none.
+func (e *UpgradeError) StatusCode() int {
+	if e == nil || e.status == nil {
+		return fiber.StatusInternalServerError
+	}
+	return e.status.Code
+}
+
+// Unwrap returns the *fiber.Error carrying the status, then Err when it is
+// set. Without a status, as in a literal or from a zero status, the first is
+// Fiber's 500, so a *fiber.Error inside Err cannot pick another status.
+func (e *UpgradeError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	status := e.status
+	if status == nil {
+		status = fiber.ErrInternalServerError
+	}
+	if e.Err == nil {
+		return []error{status}
+	}
+	return []error{status, e.Err}
+}
+
 // The upgrader chose the RFC 6455 status: 403 for a bad Origin, 400 for a
-// malformed handshake, 405 for a non-GET; section 4.4 asks for the supported
-// version on rejection. A *fiber.Error keeps it on the ErrorHandler path.
-func rejectHandshake(c fiber.Ctx, status int) error {
+// malformed handshake, 405 for a non-GET. The 500 for application-set
+// Sec-WebSocket-Extensions is refused before the upgrader runs. Section 4.4
+// asks for the supported version on rejection. The *fiber.Error inside the
+// UpgradeError keeps it on the ErrorHandler path; reason is kept for errors.As.
+func rejectHandshake(c fiber.Ctx, status int, reason error) error {
 	c.Set(fiber.HeaderSecWebSocketVersion, supportedVersion)
-	return fiber.NewError(status, utils.StatusMessage(status))
+	return NewUpgradeError(status, reason)
 }
 
 // Conn https://godoc.org/github.com/gorilla/websocket#pkg-index
@@ -226,6 +291,9 @@ type Conn struct {
 	headers map[string]string
 	queries map[string]string
 	ip      string
+	// Read goroutine state, like the library's own read limit.
+	readLimit int64
+	readErr   error
 }
 
 // A Conn is allocated per upgrade and never reused: the event helper reads
@@ -240,25 +308,64 @@ func (conn *Conn) capture(fctx *fasthttp.RequestCtx) {
 	fctx.VisitUserValuesAll(func(key, value any) {
 		if s, ok := key.(string); ok {
 			key = utils.CopyString(s)
-		} else if key != nil && !reflect.ValueOf(key).Comparable() {
-			return // fasthttp accepts e.g. a slice key, a map panics on it
+		} else if key != nil {
+			if !reflect.ValueOf(key).Comparable() {
+				return // fasthttp accepts e.g. a slice key, a map panics on it
+			}
+			key = copyNamedKind(key)
+		}
+		// Request strings and bytes alias buffers the next request reuses.
+		switch v := value.(type) {
+		case string:
+			value = utils.CopyString(v)
+		case []byte:
+			value = bytes.Clone(v) // keeps nil, so a nil check reads as it did in middleware
+		default:
+			value = copyNamedKind(value)
 		}
 		setEntry(&conn.locals, key, value)
 	})
+	// A repeated name keeps the occurrence Fiber's Query, Cookies and Get return,
+	// so the handler cannot get a value the middleware never checked.
 	// No size hint: Args.Len counts repeated keys that collapse into one entry.
 	for key, value := range fctx.QueryArgs().All() {
-		setEntry(&conn.queries, string(key), string(value))
+		if _, seen := conn.queries[string(key)]; !seen {
+			setEntry(&conn.queries, string(key), string(value))
+		}
 	}
 	for key, value := range fctx.Request.Header.Cookies() {
-		setEntry(&conn.cookies, string(key), string(value))
+		if _, seen := conn.cookies[string(key)]; !seen {
+			setEntry(&conn.cookies, string(key), string(value))
+		}
 	}
 	// Names are stored canonical so Headers is one probe. fasthttp delivers them
 	// that way unless normalizing was disabled, server-wide or per request, which
 	// is not observable here, so every name is checked; a canonical name comes
 	// back without allocating.
 	for key, value := range fctx.Request.Header.All() {
-		setEntry(&conn.headers, string(utils.CanonicalHeaderKey(key)), string(value))
+		name := utils.CanonicalHeaderKey(key)
+		// First non-empty field line, as c.Get.
+		if conn.headers[string(name)] == "" {
+			setEntry(&conn.headers, string(name), string(value))
+		}
 	}
+}
+
+// copyNamedKind copies a named string or byte-slice type, such as
+// json.RawMessage, which aliases request buffers as string and []byte do.
+func copyNamedKind(v any) any {
+	switch rv := reflect.ValueOf(v); rv.Kind() {
+	case reflect.String:
+		return reflect.ValueOf(utils.CopyString(rv.String())).Convert(rv.Type()).Interface()
+	case reflect.Slice:
+		// Not Convert: it panics for an element type like `type B uint8`.
+		if rv.Type().Elem().Kind() == reflect.Uint8 && !rv.IsNil() {
+			cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+			reflect.Copy(cp, rv)
+			return cp.Interface()
+		}
+	}
+	return v
 }
 
 // setEntry stores value under key in *m, allocating the map on first use so a
@@ -390,13 +497,13 @@ const (
 var (
 	// ErrBadHandshake is returned when the server response to opening handshake is
 	// invalid.
-	ErrBadHandshake = errors.New("websocket: bad handshake")
+	ErrBadHandshake = websocket.ErrBadHandshake
 	// ErrCloseSent is returned when the application writes a message to the
 	// connection after sending a close message.
-	ErrCloseSent = errors.New("websocket: close sent")
+	ErrCloseSent = websocket.ErrCloseSent
 	// ErrReadLimit is returned when reading a message that is larger than the
 	// read limit set for the connection.
-	ErrReadLimit = errors.New("websocket: read limit exceeded")
+	ErrReadLimit = websocket.ErrReadLimit
 )
 
 // FormatCloseMessage formats closeCode and text as a WebSocket close message.
@@ -426,9 +533,14 @@ func asksToUpgrade(fctx *fasthttp.RequestCtx) bool {
 }
 
 // IsWebSocketUpgrade returns true if the client requested upgrade to the
-// WebSocket protocol.
+// WebSocket protocol. Like New it reads every Connection and Upgrade field line.
 func IsWebSocketUpgrade(c fiber.Ctx) bool {
-	return websocket.FastHTTPIsWebSocketUpgrade(c.RequestCtx())
+	fctx := c.RequestCtx()
+	if !asksToUpgrade(fctx) {
+		return false
+	}
+	// Tokens on later field lines need the same copy New upgrades from.
+	return websocket.FastHTTPIsWebSocketUpgrade(fctx) || websocket.IsWebSocketUpgrade(upgradeRequest(fctx))
 }
 
 // JoinMessages concatenates received messages to create a single io.Reader.

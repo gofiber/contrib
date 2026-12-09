@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,15 +26,15 @@ const benchBodyRules = `SecRuleEngine On
 SecRequestBodyAccess On
 SecRule REQUEST_BODY "@contains attack" "id:1002,phase:2,deny,status:403,msg:'body attack detected'"`
 
-const benchBodyLimit = 4 * 1024 * 1024
-
 var (
 	// "payload=safe&" is 13 bytes; the repeat counts size each body to the
 	// labelled order of magnitude (78*13 ~= 1KB, 5041*13 ~= 64KB).
 	benchBody1KBAllow = bytes.Repeat([]byte("payload=safe&"), 78)
 	// benchBody1KBBlock ends in "payload=attack" so it triggers benchBodyRules.
-	benchBody1KBBlock   = append(bytes.Repeat([]byte("payload=safe&"), 77), []byte("payload=attack")...)
-	benchBody64KBAllow  = bytes.Repeat([]byte("payload=safe&"), 5041)
+	benchBody1KBBlock  = append(bytes.Repeat([]byte("payload=safe&"), 77), []byte("payload=attack")...)
+	benchBody64KBAllow = bytes.Repeat([]byte("payload=safe&"), 5041)
+	benchBodyMultipart = []byte("--A\r\nContent-Disposition: form-data; name=\"payload\"\r\n\r\nsafe\r\n" +
+		"--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\n" + strings.Repeat("a", 1024) + "\r\n--A--\r\n")
 	benchObserveLatency = 2 * time.Millisecond
 )
 
@@ -116,6 +117,39 @@ func BenchmarkCoraza_BodyRule_POST_64KB_Allow(b *testing.B) {
 	})
 }
 
+func BenchmarkCoraza_BodyRule_POST_1KB_Gzip_Allow(b *testing.B) {
+	b.ReportAllocs()
+
+	engine := newBenchmarkEngine(b, benchBodyRules)
+	app := newBenchmarkApp(b, engine)
+	body := fasthttp.AppendGzipBytes(nil, benchBody1KBAllow)
+	benchmarkAppRequest(b, app, http.StatusOK, func() *http.Request {
+		req := newBenchmarkPostRequest(body)
+		req.Header.Set("Content-Encoding", "gzip")
+		return req
+	})
+}
+
+func BenchmarkCoraza_BodyRule_POST_Multipart_Allow(b *testing.B) {
+	b.ReportAllocs()
+
+	engine := newBenchmarkEngine(b, benchBodyRules)
+	app := newBenchmarkApp(b, engine)
+	benchmarkAppRequest(b, app, http.StatusOK, func() *http.Request {
+		return newBenchmarkMultipartRequest(benchBodyMultipart)
+	})
+}
+
+func BenchmarkCoraza_RawBodyRule_POST_Multipart_Allow(b *testing.B) {
+	b.ReportAllocs()
+
+	engine := newBenchmarkEngine(b, benchBodyRules+"\nSecAction \"id:1000,phase:1,pass,nolog,ctl:requestBodyProcessor=RAW\"")
+	app := newBenchmarkApp(b, engine)
+	benchmarkAppRequest(b, app, http.StatusOK, func() *http.Request {
+		return newBenchmarkMultipartRequest(benchBodyMultipart)
+	})
+}
+
 func BenchmarkCoraza_ManyHeaders_GET(b *testing.B) {
 	b.ReportAllocs()
 
@@ -167,11 +201,13 @@ func BenchmarkProcessRequest_FromStdRequest_GET(b *testing.B) {
 	waf := newBenchmarkWAF(b, "")
 	req := httptest.NewRequest(http.MethodGet, "/?name=safe", nil)
 	req.RemoteAddr = "127.0.0.1:1234"
+	app, ctx := newBenchmarkCtx(b, http.MethodGet, "/?name=safe", nil)
+	defer app.ReleaseCtx(ctx)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		tx := waf.NewTransaction()
-		if _, err := processRequest(tx, req, benchBodyLimit); err != nil {
+		if _, err := processRequest(tx, req, ctx); err != nil {
 			b.Fatal(err)
 		}
 		closeTransaction(b, tx)
@@ -182,13 +218,15 @@ func BenchmarkProcessRequest_FromStdRequest_POST_1KB(b *testing.B) {
 	b.ReportAllocs()
 
 	waf := newBenchmarkWAF(b, benchBodyRules)
+	app, ctx := newBenchmarkCtx(b, http.MethodPost, "/", benchBody1KBAllow)
+	defer app.ReleaseCtx(ctx)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		tx := waf.NewTransaction()
 		req := newBenchmarkPostRequest(benchBody1KBAllow)
 		req.RemoteAddr = "127.0.0.1:1234"
-		if _, err := processRequest(tx, req, benchBodyLimit); err != nil {
+		if _, err := processRequest(tx, req, ctx); err != nil {
 			b.Fatal(err)
 		}
 		closeTransaction(b, tx)
@@ -336,6 +374,12 @@ func benchmarkAppRequest(b *testing.B, app *fiber.App, wantStatus int, newReq fu
 func newBenchmarkPostRequest(body []byte) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return req
+}
+
+func newBenchmarkMultipartRequest(body []byte) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=A")
 	return req
 }
 

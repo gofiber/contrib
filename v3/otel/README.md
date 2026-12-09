@@ -12,7 +12,8 @@ id: otel
 records a server span and the HTTP server metrics of the
 [semantic conventions](https://opentelemetry.io/docs/specs/semconv/http/)
 (v1.43.0) for every request, continues the trace its caller propagated, and
-hands the trace context to your handlers and back to the client.
+hands the trace context to your handlers and back to the client. With
+`WithLoggerProvider`, it also emits one log record per request.
 
 This package is listed on the [OpenTelemetry Registry](https://opentelemetry.io/registry/instrumentation-go-fiber/).
 
@@ -76,6 +77,7 @@ You can configure the middleware using functional parameters.
 | `WithTracerProvider` | `oteltrace.TracerProvider` | The tracer provider spans are created with. With the [no-op provider](https://pkg.go.dev/go.opentelemetry.io/otel/trace/noop), no span is started at all, but the caller's trace context still reaches your handlers and the response. | the global provider |
 | `WithMeterProvider` | `otelmetric.MeterProvider` | The meter provider metrics are recorded with. | the global provider |
 | `WithoutMetrics` | `bool` | Disables metrics collection when set to true. | `false` |
+| `WithLoggerProvider` | `otellog.LoggerProvider` | Emits one log record per request with this provider, correlated with the span. Pass `otel.GetLoggerProvider()` for the global one. | none: no log records |
 | `WithPropagators` | `propagation.TextMapPropagator` | The propagators that extract the caller's trace context from the request, and inject the request's into the response. | the global propagator |
 | `WithResponsePropagators` | `propagation.TextMapPropagator` | The propagators that inject the trace context into the response. `propagation.TraceContext{}` keeps baggage out of responses; `propagation.NewCompositeTextMapPropagator()` sends no trace context at all. | the `WithPropagators` ones |
 | `WithTraceResponseHeader` | `string` | A response header that carries the request's trace ID, such as `X-Trace-Id`. | none |
@@ -147,6 +149,14 @@ samplers can see it, as the semantic conventions ask. `url.scheme`,
 `X-Forwarded-Host` and the configured `ProxyHeader` only from a proxy Fiber
 trusts - see `fiber.Config.TrustProxy`.
 
+Bytes of the request that are not valid UTF-8 are replaced by `U+FFFD` in
+`url.path`, `url.query`, `server.address`, `client.address`,
+`network.peer.address`, `user_agent.original`, `enduser.id`, the captured
+headers, the span name and the message of a returned handler error, since
+protobuf refuses such strings and an OTLP exporter would otherwise lose the
+whole batch the span is in. A panic value is recorded by the SDK as it is, so
+keep request input out of it.
+
 ### Query redaction
 
 `url.query` holds the query string as the client sent it, except for the
@@ -196,8 +206,12 @@ app.Use(fiberotel.New(fiberotel.WithPublicEndpointFn(func(c fiber.Ctx) bool {
 })))
 ```
 
-Under the no-op tracer provider there is no new trace to start, so the caller's
-span context is simply not handed on.
+Of what the propagators extract from such a request, only the baggage reaches
+your handlers: the caller's span context and anything else a propagator keeps
+in the context, such as B3's debug flag, are dropped. Under the no-op tracer
+provider, or the global one while no SDK is installed, there is no new trace to
+start, so the caller's span context is simply not handed on. The function given
+to `WithPublicEndpointFn` runs for every request, whatever the tracer provider.
 
 ## Metrics
 
@@ -264,7 +278,8 @@ Under `fiber.Config{StreamRequestBody: true}`, request bodies reach the handler
 as streams and are left out of `http.server.request.body.size`: fasthttp
 pre-reads a bounded prefix and hands the rest to the handler, which may never
 read it, so the announced `Content-Length` is a client's claim rather than a
-measurement.
+measurement. The same goes for a request fasthttp rejects with its body unread,
+such as one over `BodyLimit` or with an invalid URI.
 
 A response that carries no body on the wire records zero, however much the
 handler wrote: a `HEAD`, a status that forbids a body (`1xx`, `204`, `304`),
@@ -314,6 +329,19 @@ the handler chain, so that the recorded status is the one the client
 receives, and returns `nil`. It picks the handler Fiber would: a mounted
 sub-app's own `ErrorHandler` for its routes, and a 500 when the error handler
 itself fails.
+
+A request Fiber's `timeout` middleware answered is recorded with the response
+that middleware sent, a 503 by default. The one on `c` stays with the handler,
+which may still be writing it, so such a response carries no trace headers, and
+the handler keeps the context the timeout middleware gave it.
+`CustomResponseAttributes`, `CustomResponseMetricAttributes` and
+`SpanNameFormatter` still get `c` for such a request, while its handler may
+still be running: they must not read `c.Response()` or anything the handler
+changes.
+As Fiber's logger does, the middleware returns the timeout error for such a
+request, so middleware registered before it, such as `cache`, leaves that response
+alone; an error-handling middleware registered before it should check
+`c.IsAbandoned()` before it writes a response.
 
 ### Panics
 

@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/gofiber/contrib/v3/websocket"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
 )
@@ -300,12 +302,19 @@ func writePollingError(c fiber.Ctx, code int) error {
 //	1 Session ID unknown     - sid query has no matching session
 //	2 Bad handshake method   - new session opened with non-GET
 //	3 Bad request            - JSONP, transport mismatch, malformed
-//	4 Forbidden              - reserved (authorisation denied)
+//	4 Forbidden              - Origin refused by websocket.Config
 //	5 Unsupported protocol   - EIO != 4 (validated upstream)
-func handlePolling(c fiber.Ctx, callback func(kws *Websocket)) (handled bool, err error) {
+func handlePolling(c fiber.Ctx, guard *pollingGuard, callback func(kws *Websocket)) (handled bool, err error) {
 	transport := c.Query("transport")
 	if transport != "polling" {
 		return false, nil
+	}
+	// Every request, not only the OPEN: a sid must not carry one the config refuses.
+	if guard.next != nil && guard.next(c) {
+		return true, c.Next()
+	}
+	if !guard.originAllowed(c) {
+		return true, writePollingError(c, 4)
 	}
 	if c.Query("j") != "" {
 		// JSONP polling fallback is not implemented. Reject cleanly so
@@ -333,13 +342,12 @@ func handlePolling(c fiber.Ctx, callback func(kws *Websocket)) (handled bool, er
 		return true, openPollingSession(c, callback)
 	}
 
-	// Existing session lookup.
-	kwsAny, lookupErr := pool.get(sid)
-	if lookupErr != nil {
+	// sid is the Engine.IO id, not the pool UUID: resolve it only through eioSessions.
+	kws, ok := getEIOSession(sid)
+	if !ok {
 		return true, writePollingError(c, 1)
 	}
-	kws, ok := kwsAny.(*Websocket)
-	if !ok || kws.pollQ == nil {
+	if kws.pollQ == nil {
 		// sid resolves to a non-polling session: transport mismatch.
 		return true, writePollingError(c, 3)
 	}
@@ -352,6 +360,45 @@ func handlePolling(c fiber.Ctx, callback func(kws *Websocket)) (handled bool, er
 	default:
 		return true, writePollingError(c, 2)
 	}
+}
+
+// pollingGuard holds the websocket.Config fields that decide who may use the
+// route. The upgrader enforces them, and a polling request never reaches it.
+type pollingGuard struct {
+	next             func(fiber.Ctx) bool
+	origins          []string // empty allows every origin
+	allowEmptyOrigin bool
+}
+
+func newPollingGuard(config []websocket.Config) *pollingGuard {
+	g := &pollingGuard{}
+	if len(config) == 0 {
+		return g
+	}
+	g.next = config[0].Next
+	g.allowEmptyOrigin = config[0].AllowEmptyOrigin
+	if !slices.Contains(config[0].Origins, "*") {
+		g.origins = slices.Clone(config[0].Origins)
+	}
+	return g
+}
+
+// originAllowed matches Origin as the upgrader does, except that a GET may omit
+// it: browsers send none on a same-origin GET, and CONNECT only arrives by POST.
+func (g *pollingGuard) originAllowed(c fiber.Ctx) bool {
+	if len(g.origins) == 0 {
+		return true
+	}
+	origin := c.Get(fiber.HeaderOrigin)
+	if origin == "" {
+		return g.allowEmptyOrigin || c.Method() == fiber.MethodGet
+	}
+	for _, o := range g.origins {
+		if utils.EqualFold(o, origin) {
+			return true
+		}
+	}
+	return false
 }
 
 // openPollingSession creates a fresh polling session and writes the Engine.IO
@@ -371,11 +418,15 @@ func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
 	// Users needing per-connection mutable state should use
 	// SetAttribute, which is transport-agnostic. Unless the app runs with
 	// Immutable set, Fiber hands out strings that alias the request
-	// buffers, so every value is copied.
-	queries := c.Queries()
-	queriesSnap := make(map[string]string, len(queries))
-	for k, v := range queries {
-		queriesSnap[utils.CopyString(k)] = utils.CopyString(v)
+	// buffers, so every value is copied. A repeated name keeps the
+	// occurrence c.Query and c.Cookies return, so listeners read the value
+	// middleware in front of the handler checked.
+	args := c.RequestCtx().QueryArgs()
+	queriesSnap := make(map[string]string, args.Len())
+	for k, v := range args.All() {
+		if _, seen := queriesSnap[string(k)]; !seen {
+			queriesSnap[string(k)] = string(v)
+		}
 	}
 	var paramsSnap map[string]string
 	if route := c.Route(); route != nil && len(route.Params) > 0 {
@@ -388,6 +439,9 @@ func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
 	// init keeps the OPEN allocation budget low for the common case.
 	var cookiesSnap map[string]string
 	for k, v := range c.RequestCtx().Request.Header.Cookies() {
+		if _, seen := cookiesSnap[string(k)]; seen {
+			continue
+		}
 		if cookiesSnap == nil {
 			cookiesSnap = make(map[string]string)
 		}
@@ -398,8 +452,20 @@ func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
 	c.RequestCtx().VisitUserValuesAll(func(k, v any) {
 		if s, ok := k.(string); ok {
 			k = utils.CopyString(s)
-		} else if k != nil && !reflect.ValueOf(k).Comparable() {
-			return // fasthttp accepts e.g. a slice key, a map panics on it
+		} else if k != nil {
+			if !reflect.ValueOf(k).Comparable() {
+				return // fasthttp accepts e.g. a slice key, a map panics on it
+			}
+			k = copyNamedKind(k)
+		}
+		// Request strings and bytes alias buffers the next request reuses.
+		switch val := v.(type) {
+		case string:
+			v = utils.CopyString(val)
+		case []byte:
+			v = bytes.Clone(val) // keeps nil, so a nil check reads as it did in middleware
+		default:
+			v = copyNamedKind(v)
 		}
 		if localsSnap == nil {
 			localsSnap = make(map[any]any)
@@ -430,9 +496,10 @@ func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
 	kws.Cookies = newLookupFunc(cookiesSnap)
 	kws.pollCallback = callback
 
+	kws.registerEIOSession()
 	pool.set(kws)
 
-	frame, err := buildEIOOpenFrame(kws.UUID)
+	frame, err := buildEIOOpenFrame(kws.eioSID)
 	if err != nil {
 		kws.disconnected(err)
 		return writePollingError(c, 3)
@@ -465,6 +532,23 @@ func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
 	c.Set(fiber.HeaderContentType, "text/plain; charset=UTF-8")
 	c.Set(fiber.HeaderCacheControl, "no-store")
 	return c.Send(frame)
+}
+
+// copyNamedKind copies a named string or byte-slice type, such as
+// json.RawMessage, as websocket's capture does.
+func copyNamedKind(v any) any {
+	switch rv := reflect.ValueOf(v); rv.Kind() {
+	case reflect.String:
+		return reflect.ValueOf(utils.CopyString(rv.String())).Convert(rv.Type()).Interface()
+	case reflect.Slice:
+		// Not Convert: it panics for an element type like `type B uint8`.
+		if rv.Type().Elem().Kind() == reflect.Uint8 && !rv.IsNil() {
+			cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+			reflect.Copy(cp, rv)
+			return cp.Interface()
+		}
+	}
+	return v
 }
 
 // drainPolling is the GET long-poll handler: blocks until queued frames
@@ -572,6 +656,11 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 	kws.postGate.Lock()
 	defer kws.postGate.Unlock()
 
+	// The POST ahead of us may have torn the session down (e.g. refused auth), or Close may have begun.
+	if !kws.acceptsInbound() {
+		return writePollingError(c, 1)
+	}
+
 	src := c.Body()
 	if PollingMaxBufferSize > 0 && len(src) > PollingMaxBufferSize {
 		// Tear the session down: matching the WebSocket SetReadLimit
@@ -599,7 +688,8 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 
 	rest := body
 	count := 0
-	for len(rest) > 0 {
+	// Checked before each packet, as read() does: a tear-down stops the dispatch.
+	for len(rest) > 0 && kws.acceptsInbound() {
 		if count >= MaxBatchPackets {
 			kws.fireEvent(EventError, nil, ErrBatchPacketsExceeded)
 			break
@@ -614,17 +704,20 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 		if len(packet) == 0 {
 			continue
 		}
+		// Whatever its outcome, as dispatchEIOFrame does: a packet that only fires EventError counts too.
+		count++
+		// Before CONNECT only "4" (carrying "40") may pass, as on the WebSocket handshake.
+		if !kws.connectFired.Load() && (packet[0] != eioMessage || len(packet) == 1) {
+			kws.fireEvent(EventError, packet, fmt.Errorf("%w: EIO packet type %q", ErrPollingBeforeConnect, packet[0]))
+			kws.disconnected(ErrPollingBeforeConnect)
+			break
+		}
 		// Binary packet encoding: "b" prefix + base64 payload. Decode
 		// inline and surface as an EventMessage with the raw bytes,
 		// matching the WebSocket BinaryMessage path in read(). The
 		// decoded slice owns its memory; safe to surface to listeners
 		// even after fasthttp recycles the request body.
 		if packet[0] == 'b' {
-			if !kws.connectFired.Load() {
-				kws.fireEvent(EventError, packet, ErrPollingBeforeConnect)
-				kws.disconnected(ErrPollingBeforeConnect)
-				break
-			}
 			decoded := make([]byte, base64.StdEncoding.DecodedLen(len(packet)-1))
 			n, decErr := base64.StdEncoding.Decode(decoded, packet[1:])
 			if decErr != nil {
@@ -632,10 +725,6 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 				continue
 			}
 			kws.fireEvent(EventMessage, decoded[:n], nil)
-			count++
-			if !kws.IsAlive() {
-				break
-			}
 			continue
 		}
 		// packet is a sub-slice of the body buffer we already copied
@@ -643,10 +732,6 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 		// (and through it to listener callbacks) without an
 		// additional per-packet allocation.
 		kws.dispatchEIOPacket(packet)
-		count++
-		if !kws.IsAlive() {
-			break
-		}
 	}
 
 	c.Set(fiber.HeaderContentType, "text/html")

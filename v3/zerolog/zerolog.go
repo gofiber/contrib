@@ -1,10 +1,12 @@
 package zerolog
 
 import (
+	"context"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/rs/zerolog"
+	"github.com/valyala/fasthttp"
 )
 
 // New creates a new middleware handler
@@ -20,6 +22,8 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		start := time.Now()
+		// What hooks get if timeout.New answered: its handler may still be setting the context then.
+		reqCtx := c.Context()
 
 		// Handle request, store err for logging
 		chainErr := c.Next()
@@ -30,14 +34,21 @@ func New(config ...Config) fiber.Handler {
 			}
 		}
 
+		response := sentResponse(c)
+		// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
+		var result error
+		if response != c.Response() {
+			result = chainErr
+		}
+
 		// New: Skip check AFTER c.Next() but BEFORE log assembly
 		if cfg.Skip != nil && cfg.Skip(c) {
-			return nil
+			return result
 		}
 
 		latency := time.Since(start)
 
-		status := c.Response().StatusCode()
+		status := response.StatusCode()
 
 		index := 0
 		switch {
@@ -57,7 +68,7 @@ func New(config ...Config) fiber.Handler {
 
 		// no log
 		if level == zerolog.NoLevel || level == zerolog.Disabled {
-			return nil
+			return result
 		}
 
 		messageIndex := index
@@ -66,8 +77,11 @@ func New(config ...Config) fiber.Handler {
 		}
 		message := cfg.Messages[messageIndex]
 
-		logger := cfg.logger(c, latency, chainErr)
-		ctx := c
+		logger := cfg.logger(c, response, latency, chainErr)
+		ctx := reqCtx
+		if response == c.Response() {
+			ctx = logContext{Context: c.Context(), c: c}
+		}
 
 		switch level {
 		case zerolog.DebugLevel:
@@ -86,6 +100,32 @@ func New(config ...Config) fiber.Handler {
 			logger.Trace().Ctx(ctx).Msg(message)
 		}
 
-		return nil
+		return result
 	}
+}
+
+// logContext is c.Context() for zerolog hooks, falling back to c.Value so
+// values kept only in c.Locals (e.g. the request ID) stay visible.
+type logContext struct {
+	context.Context
+	c fiber.Ctx
+}
+
+func (l logContext) Value(key any) any {
+	if v := l.Context.Value(key); v != nil {
+		return v
+	}
+	return l.c.Value(key)
+}
+
+// sentResponse is what the client gets: timeout.New parks its own while the handler keeps c's.
+func sentResponse(c fiber.Ctx) *fasthttp.Response {
+	// IsAbandoned goes first: its atomic load orders the read after the timeout middleware's write.
+	if c.IsAbandoned() {
+		if resp := c.RequestCtx().LastTimeoutErrorResponse(); resp != nil {
+			return resp
+		}
+	}
+
+	return c.Response()
 }

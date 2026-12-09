@@ -2,13 +2,17 @@ package coraza
 
 import (
 	"bytes"
+	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +23,7 @@ import (
 	"github.com/corazawaf/coraza/v3/types"
 	"github.com/gofiber/fiber/v3"
 	fiberlog "github.com/gofiber/fiber/v3/log"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/valyala/fasthttp"
 )
 
@@ -319,6 +324,724 @@ SecRule REQUEST_BODY "@contains attack" "id:1002,phase:2,deny,status:403,msg:'bo
 	}
 	if !errors.Is(err, fasthttp.ErrBodyTooLarge) {
 		t.Fatalf("expected Fiber body limit error, got %v", err)
+	}
+}
+
+func TestEngineMiddlewareInspectsDecodedRequestBody(t *testing.T) {
+	bodyRules := `SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_HEADERS:X-Deny-Encoded "@streq 1" "id:1003,phase:2,deny,status:406,chain"
+SecRule REQUEST_HEADERS:Content-Encoding "@streq gzip" "chain"
+SecRule REQUEST_HEADERS:Content-Length "@streq %{REQUEST_HEADERS.X-Wire-Length}" ""
+SecRule ARGS|REQUEST_BODY "@contains attack" "id:1002,phase:2,deny,status:403,msg:'body attack detected'"`
+
+	engine, err := newTestEngineWithRules(t, bodyRules)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+
+	app := fiber.New(fiber.Config{BodyLimit: 4096})
+	// A reader ahead of the WAF must not pin the form values of the encoded body.
+	app.Use(func(c fiber.Ctx) error {
+		_ = c.FormValue("payload")
+		return c.Next()
+	})
+	app.Use(engine.Middleware())
+	app.Post("/", func(c fiber.Ctx) error {
+		return c.SendString(strings.Join([]string{
+			string(c.Body()), string(c.BodyRaw()), c.FormValue("payload"),
+			c.Get(fiber.HeaderContentEncoding), c.Get(fiber.HeaderContentLength),
+		}, "|"))
+	})
+
+	send := func(body []byte, contentType, encoding string, headers ...string) (int, string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+		req.Header.Set(fiber.HeaderContentType, contentType)
+		req.Header.Set(fiber.HeaderContentEncoding, encoding)
+		for i := 0; i+1 < len(headers); i += 2 {
+			req.Header.Set(headers[i], headers[i+1])
+		}
+		resp := performRequest(t, app, req)
+		defer resp.Body.Close()
+		got, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("failed to read response: %v", err)
+		}
+		return resp.StatusCode, string(got)
+	}
+
+	// Long enough to be compressed rather than stored, which would leave it readable.
+	deniedBody := []byte("pad=" + strings.Repeat("a", 256) + "&payload=attack")
+	for encoding, body := range map[string][]byte{
+		"gzip":          fasthttp.AppendGzipBytes(nil, deniedBody),
+		"x-gzip":        fasthttp.AppendGzipBytes(nil, deniedBody),
+		"deflate":       fasthttp.AppendDeflateBytes(nil, deniedBody),
+		"br":            fasthttp.AppendBrotliBytes(nil, deniedBody),
+		"zstd":          fasthttp.AppendZstdBytes(nil, deniedBody),
+		"deflate, GZIP": fasthttp.AppendGzipBytes(nil, fasthttp.AppendDeflateBytes(nil, deniedBody)),
+	} {
+		if status, got := send(body, fiber.MIMEApplicationForm, encoding); status != http.StatusForbidden {
+			t.Fatalf("%s: expected status 403 for an encoded body the rule denies, got %d with body %q", encoding, status, got)
+		}
+	}
+
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	if err := writer.WriteField("payload", "attack"); err != nil {
+		t.Fatalf("failed to write multipart field: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("failed to close multipart writer: %v", err)
+	}
+	if status, got := send(fasthttp.AppendGzipBytes(nil, form.Bytes()), writer.FormDataContentType(), "gzip"); status != http.StatusForbidden {
+		t.Fatalf("expected status 403 for an encoded multipart body the rule denies, got %d with body %q", status, got)
+	}
+
+	// A clean encoded body reaches every reader decoded, even when the encoded
+	// bytes spell form values of their own.
+	var cleanGzip bytes.Buffer
+	zw := gzip.NewWriter(&cleanGzip)
+	zw.Extra = []byte("&payload=attack&")
+	if _, err := zw.Write([]byte("payload=clean")); err != nil {
+		t.Fatalf("failed to write gzip body: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("failed to close gzip writer: %v", err)
+	}
+	if status, got := send(cleanGzip.Bytes(), fiber.MIMEApplicationForm, "gzip"); status != http.StatusOK || got != "payload=clean|payload=clean|clean||13" {
+		t.Fatalf("expected the decoded clean body, got %d with body %q", status, got)
+	}
+
+	// Rules still see the headers as they were received.
+	if status, got := send(cleanGzip.Bytes(), fiber.MIMEApplicationForm, "gzip",
+		"X-Deny-Encoded", "1", "X-Wire-Length", strconv.Itoa(cleanGzip.Len())); status != http.StatusNotAcceptable {
+		t.Fatalf("expected status 406 from the header rule, got %d with body %q", status, got)
+	}
+
+	// What cannot be decoded cannot be inspected: PostArgs would still read it.
+	for _, encoding := range []string{"gzip", "compress", "gzip, unknown"} {
+		if status, got := send(deniedBody, fiber.MIMEApplicationForm, encoding); status != http.StatusUnsupportedMediaType {
+			t.Fatalf("%s: expected status 415 for an undecodable body, got %d with body %q", encoding, status, got)
+		}
+	}
+
+	stacked := deniedBody
+	for layers := 1; layers <= maxContentCodings+1; layers++ {
+		stacked = fasthttp.AppendGzipBytes(nil, stacked)
+		want := http.StatusForbidden
+		if layers > maxContentCodings {
+			want = http.StatusUnsupportedMediaType
+		}
+		encoding := strings.TrimSuffix(strings.Repeat("gzip,", layers), ",")
+		if status, got := send(stacked, fiber.MIMEApplicationForm, encoding); status != want {
+			t.Fatalf("%d codings: expected status %d, got %d with body %q", layers, want, status, got)
+		}
+	}
+
+	oversized := fasthttp.AppendGzipBytes(nil, bytes.Repeat([]byte("a"), 8192))
+	if status, got := send(oversized, fiber.MIMEApplicationForm, "gzip"); status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected status 413 for a body decoding beyond BodyLimit, got %d with body %q", status, got)
+	}
+}
+
+func TestEngineMiddlewareDecodesRequestBodyOnlyWhenInspected(t *testing.T) {
+	bodyRules := `SecRuleEngine On
+SecRequestBodyAccess Off
+SecRule REQUEST_URI "@beginsWith /inspected" "id:1004,phase:1,pass,nolog,ctl:requestBodyAccess=On"
+SecRule REQUEST_BODY "@contains attack" "id:1002,phase:2,deny,status:403,msg:'body attack detected'"`
+
+	engine, err := NewEngine(Config{
+		DirectivesFile: []string{writeRuleFile(t, t.TempDir(), "test.conf", bodyRules)},
+	}.WithRequestBodyAccess(false))
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+
+	app := fiber.New()
+	app.Use(engine.Middleware())
+	app.Post("/*", func(c fiber.Ctx) error {
+		return c.Send(c.BodyRaw())
+	})
+
+	body := fasthttp.AppendGzipBytes(nil, []byte("pad="+strings.Repeat("a", 256)+"&payload=attack"))
+	send := func(target string) *http.Response {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(body))
+		req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationForm)
+		req.Header.Set(fiber.HeaderContentEncoding, "gzip")
+		return performRequest(t, app, req)
+	}
+
+	resp := send("/inspected")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected status 403 once a rule enables body access, got %d", resp.StatusCode)
+	}
+
+	resp = send("/")
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("failed to read response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(got, body) {
+		t.Fatalf("expected the request to be left untouched without body access, got %d with body %q", resp.StatusCode, got)
+	}
+}
+
+func TestEngineMiddlewareKeepsTheDecodedBodyBufferWithTheRequest(t *testing.T) {
+	engine, err := newTestEngineWithRules(t, "SecRuleEngine On\nSecRequestBodyAccess On")
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+
+	sent := fasthttp.AppendGzipBytes(nil, []byte("hello"))
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		received := c.BodyRaw()
+		if err := c.Next(); err != nil {
+			return err
+		}
+		// Takes its body buffer from fasthttp's pool, like any request read meanwhile.
+		var other fasthttp.Request
+		other.SetBody(bytes.Repeat([]byte("x"), len(sent)))
+		if !bytes.Equal(received, sent) {
+			t.Errorf("expected the body as received, got %q", received)
+		}
+		return nil
+	})
+	app.Use(engine.Middleware())
+	app.Post("/", func(c fiber.Ctx) error {
+		return c.Send(c.Body())
+	})
+
+	for range 20 {
+		// Outside a server, as behind adaptor.FiberApp, the request does not keep its buffer.
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(http.MethodPost)
+		ctx.Request.SetRequestURI("/")
+		ctx.Request.Header.SetHost("example.com")
+		ctx.Request.Header.Set(fiber.HeaderContentEncoding, "gzip")
+		ctx.Request.SetBody(sent)
+		app.Handler()(&ctx)
+		if got := string(ctx.Response.Body()); got != "hello" {
+			t.Fatalf("expected the decoded body, got %q", got)
+		}
+		if ctx.Request.KeepBodyBuffer {
+			t.Fatal("expected KeepBodyBuffer to be left as it was")
+		}
+	}
+}
+
+func TestEngineMiddlewareInspectsMultipartFormThatGrowsBeyondBodyLimit(t *testing.T) {
+	uploadRules := `SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQBODY_ERROR "!@eq 0" "id:200002,phase:2,t:none,deny,status:400"
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:200003,phase:2,t:none,deny,status:400"
+SecRule FILES "@endsWith .php" "id:1003,phase:2,deny,status:403,msg:'php upload detected'"`
+
+	engine, err := newTestEngineWithRules(t, uploadRules)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+
+	const bodyLimit = 64 * 1024
+
+	app := fiber.New(fiber.Config{
+		BodyLimit: bodyLimit,
+	})
+	app.Use(engine.Middleware())
+	app.Post("/", func(c fiber.Ctx) error {
+		file, err := c.FormFile("file")
+		if err != nil {
+			return err
+		}
+		return c.SendString(file.Filename)
+	})
+
+	// fasthttp re-serializes a pre-parsed form with every backslash of a field
+	// name doubled, so the body Coraza sees grows past BodyLimit.
+	for _, fieldName := range []string{"note", strings.Repeat("aa", bodyLimit/3), strings.Repeat(`\a`, bodyLimit/3)} {
+		body := "--A\r\nContent-Disposition: form-data; name=\"" + fieldName + "\"\r\n\r\nx\r\n" +
+			"--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\ndata\r\n--A--\r\n"
+		if len(body) >= bodyLimit {
+			t.Fatalf("request body of %d bytes is not within the body limit", len(body))
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=A")
+
+		resp := performRequest(t, app, req)
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected status 403 with a field name of %d bytes starting with %q, got %d", len(fieldName), fieldName[:2], resp.StatusCode)
+		}
+	}
+}
+
+func TestEngineMiddlewareRefusesStreamedBodyBeyondBodyLimit(t *testing.T) {
+	bodyRules := `SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_BODY "@contains attack" "id:1002,phase:2,deny,status:403,msg:'body attack detected'"`
+
+	engine, err := newTestEngineWithRules(t, bodyRules)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+
+	// With StreamRequestBody fasthttp hands a larger body on; the adaptor must refuse it.
+	app := fiber.New(fiber.Config{
+		BodyLimit:         8,
+		StreamRequestBody: true,
+	})
+	app.Use(engine.Middleware())
+	app.Post("/", func(c fiber.Ctx) error {
+		return c.Send(c.Body())
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("payload=attack"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp := performRequest(t, app, req)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected status 413 for a streamed body beyond the body limit, got %d", resp.StatusCode)
+	}
+}
+
+func TestEngineMiddlewareInspectsTheMultipartFormHandlersRead(t *testing.T) {
+	uploadRules := `SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQBODY_ERROR "!@eq 0" "id:200002,phase:2,t:none,deny,status:400"
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:200003,phase:2,t:none,deny,status:400"
+SecRule FILES "@rx (?i)\.php$" "id:1000,phase:2,deny,status:403"
+SecRule ARGS_POST "@contains ../" "id:1001,phase:2,deny,status:403"`
+
+	engine, err := newTestEngineWithRules(t, uploadRules)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+
+	app := fiber.New()
+	app.Use(engine.Middleware())
+	app.Post("/", func(c fiber.Ctx) error {
+		file := ""
+		if fh, err := c.FormFile("file"); err == nil {
+			file = fh.Filename
+		}
+		return c.SendString("folder=" + c.FormValue("folder") + " file=" + file)
+	})
+
+	part := func(disposition, value string) string {
+		return "--A\r\nContent-Disposition: form-data; " + disposition + "\r\n\r\n" + value + "\r\n"
+	}
+	qpNote := func(value string) string {
+		return "--A\r\nContent-Disposition: form-data; name=\"note\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" + value + "\r\n"
+	}
+	phpUpload := part(`name="file"; filename="shell.php"`, "<?php ?>")
+	boundaryB := part(`name="folder"`, "../../etc") +
+		part(`name="decoy"`, "\r\n--B\r\nContent-Disposition: form-data; name=\"folder\"\r\n\r\npictures\r\n--B--") + "--A--\r\n"
+	boundaryNested := part(`name="decoy"`, "\r\n--a\r\nContent-Disposition: form-data; name=\"folder\"\r\n\r\npictures\r\n--a--") +
+		part(`name="folder"`, "../../etc") + "--A--\r\n"
+
+	clean := qpNote("hello=0D=0A") + part(`name="folder"`, "pictures") + part(`name="file"; filename="cat.png"`, "png") + "--A--\r\n"
+
+	for _, tc := range []struct {
+		name, contentType, body string
+		preParsed               bool
+		want                    int
+	}{
+		{"clean form", "multipart/form-data; boundary=A", clean, true, http.StatusOK},
+		{"clean chunked form", "Multipart/Form-Data; Boundary=A", clean, false, http.StatusOK},
+		{"control: quoted-printable note", "multipart/form-data; boundary=A", qpNote("hello=0D=0A") + phpUpload + "--A--\r\n", true, http.StatusForbidden},
+		{"quoted-printable note closing the re-serialized form", "multipart/form-data; boundary=A", qpNote("hello=0D=0A--A--=0D=0A") + phpUpload + "--A--\r\n", true, http.StatusBadRequest},
+		{"control: one boundary parameter", "multipart/form-data; boundary=A", boundaryB, false, http.StatusForbidden},
+		{"duplicate boundary parameter", "multipart/form-data; boundary=A; boundary*=utf-8''B", boundaryB, false, http.StatusBadRequest},
+		// fasthttp reads no boundary once a boundary* parameter is present, so handlers cannot read this form either.
+		{"quoted boundary* parameter", "multipart/form-data; boundary=A; boundary*=\"utf-8';'A\"", boundaryNested, false, http.StatusBadRequest},
+		{"boundary* parameter", "multipart/form-data; boundary=A; boundary*=\u00a0\"utf-8';'A\"", boundaryNested, false, http.StatusBadRequest},
+		{"pre-parsed boundary* parameter", "multipart/form-data; boundary=A; boundary*=\u00a0\"utf-8';'A\"", boundaryNested, true, http.StatusBadRequest},
+		{"control: plain field", "multipart/form-data; boundary=A", part(`name="folder"`, "../../etc") + "--A--\r\n", false, http.StatusForbidden},
+		{"filename* parameter", "multipart/form-data; boundary=A", part(`name="folder"; filename*=iso-8859-1''x`, "../../etc") + "--A--\r\n", false, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				status int
+				got    []byte
+			)
+			if tc.preParsed {
+				// The server pre-parses a form that has a Content-Length.
+				req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+				req.Header.Set(fiber.HeaderContentType, tc.contentType)
+				resp := performRequest(t, app, req)
+				defer resp.Body.Close()
+				status = resp.StatusCode
+				got, _ = io.ReadAll(resp.Body)
+			} else {
+				// A chunked form reaches the handlers as received.
+				var ctx fasthttp.RequestCtx
+				ctx.Request.Header.SetMethod(http.MethodPost)
+				ctx.Request.SetRequestURI("/")
+				ctx.Request.Header.SetHost("example.com")
+				ctx.Request.Header.SetContentType(tc.contentType)
+				ctx.Request.SetBodyString(tc.body)
+				app.Handler()(&ctx)
+				status = ctx.Response.StatusCode()
+				got = ctx.Response.Body()
+			}
+			if status != tc.want {
+				t.Fatalf("expected status %d, got %d with body %q", tc.want, status, got)
+			}
+			if tc.want == http.StatusOK && string(got) != "folder=pictures file=cat.png" {
+				t.Fatalf("expected the handler to read the whole form, got %q", got)
+			}
+		})
+	}
+}
+
+func TestEngineMiddlewareRefusesMultipartFormsHandlersCouldReadDifferently(t *testing.T) {
+	// Without REQBODY_ERROR rules, so a refusal comes from the middleware and not from Coraza's parser.
+	uploadRules := `SecRuleEngine On
+SecRequestBodyAccess On
+SecRule ARGS_POST "@contains ../" "id:1001,phase:2,deny,status:403"
+SecRule ARGS_NAMES "@rx [\r\n]" "id:1002,phase:2,deny,status:403"
+SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"`
+
+	engine, err := newTestEngineWithRules(t, uploadRules)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+
+	// A streaming net/http handler reads every part under the boundary mime.ParseMediaType reads.
+	app := fiber.New(fiber.Config{BodyLimit: 16 << 20})
+	var refusal error
+	app.Use(engine.Middleware(MiddlewareConfig{ErrorHandler: func(c fiber.Ctx, e MiddlewareError) error {
+		refusal = e.Err
+		return c.Status(e.StatusCode).SendString(e.Message)
+	}}))
+	app.Post("/", adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var parts []string
+		for p, err := mr.NextPart(); err == nil; p, err = mr.NextPart() {
+			value, _ := io.ReadAll(p)
+			parts = append(parts, p.FormName()+"="+string(value))
+		}
+		_, _ = io.WriteString(w, strings.Join(parts, " "))
+	}))
+
+	send := func(contentType, body string, preParsed bool) (int, string) {
+		if preParsed {
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+			req.Header.Set(fiber.HeaderContentType, contentType)
+			resp := performRequest(t, app, req)
+			defer resp.Body.Close()
+			got, _ := io.ReadAll(resp.Body)
+			return resp.StatusCode, string(got)
+		}
+		// Without a pre-parse, as for a chunked body, the handler reads the raw bytes.
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(http.MethodPost)
+		ctx.Request.SetRequestURI("/")
+		ctx.Request.Header.SetHost("example.com")
+		ctx.Request.Header.SetContentType(contentType)
+		ctx.Request.SetBodyString(body)
+		app.Handler()(&ctx)
+		return ctx.Response.StatusCode(), string(ctx.Response.Body())
+	}
+	form := func(boundary, folder string) string {
+		return "--" + boundary + "\r\nContent-Disposition: form-data; name=\"folder\"\r\n\r\n" + folder + "\r\n--" + boundary + "--\r\n"
+	}
+
+	named := "--A\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n"
+	withPart := func(header string) string {
+		return named + "--A\r\n" + header + "\r\n\r\n../../etc\r\n--A--\r\n"
+	}
+
+	controlName := withPart("Content-Disposition: form-data; name*=utf-8''x%01y")
+	crlfName := named + "--A\r\nContent-Disposition: form-data; name*=utf-8''x%0D%0Ay\r\n\r\nv\r\n--A--\r\n"
+	// Coraza reads this part as a file and handlers as a field.
+	splitPart := named + "--A\r\nContent-Disposition: form-data; name=\"folder\"; filename=\"a.txt\"; filename*=utf-8''\r\n\r\n../../etc\r\n--A--\r\n"
+	crlfFileName := named + "--A\r\nContent-Disposition: form-data; name*=utf-8''x%0D%0Ay; filename=\"x.txt\"\r\n\r\nv\r\n--A--\r\n"
+	// The writer doubles each backslash, so this 8 MB header grows past the 10 MB a part header may have.
+	grownName := withPart(`Content-Disposition: form-data; name="` + strings.Repeat(`\a`, 4<<20) + `"`)
+	shortenedFilename := named + "--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shell.php/\"\r\n\r\n<?php ?>\r\n--A--\r\n"
+
+	for _, tc := range []struct {
+		name, contentType, body string
+		preParsed               bool
+		want                    int
+	}{
+		{"boundary* parameter", "multipart/form-data; boundary=A; boundary*=utf-8''B", form("B", "../../etc") + form("A", "pictures"), false, http.StatusBadRequest},
+		{"whitespace after =", "multipart/form-data; boundary= A", form("A", "../../etc") + "-- A--\r\n", false, http.StatusBadRequest},
+		{"control: every part named", "multipart/form-data; boundary=A", named + form("A", "pictures"), false, http.StatusOK},
+		{"part without Content-Disposition", "multipart/form-data; boundary=A", withPart("Content-Type: text/plain"), false, http.StatusBadRequest},
+		{"form-data without name", "multipart/form-data; boundary=A", withPart("Content-Disposition: form-data"), false, http.StatusBadRequest},
+		{"attachment", "multipart/form-data; boundary=A", withPart(`Content-Disposition: attachment; name="folder"; filename="x.txt"`), false, http.StatusBadRequest},
+		{"control character in a field name", "multipart/form-data; boundary=A", controlName, false, http.StatusBadRequest},
+		{"pre-parsed control character in a field name", "multipart/form-data; boundary=A", controlName, true, http.StatusBadRequest},
+		{"CR and LF in a field name", "multipart/form-data; boundary=A", crlfName, false, http.StatusBadRequest},
+		{"pre-parsed CR and LF in a field name", "multipart/form-data; boundary=A", crlfName, true, http.StatusBadRequest},
+		{"Unicode space after the media type", "multipart/form-data\u00a0; boundary=A", splitPart, false, http.StatusBadRequest},
+		{"Unicode space before the media type", "\u0085multipart/form-data; boundary=A", splitPart, false, http.StatusBadRequest},
+		{"CR and LF in a file field name", "multipart/form-data; boundary=A", crlfFileName, false, http.StatusBadRequest},
+		{"pre-parsed CR and LF in a file field name", "multipart/form-data; boundary=A", crlfFileName, true, http.StatusBadRequest},
+		{"field name the writer grows past the header limit", "multipart/form-data; boundary=A", grownName, false, http.StatusBadRequest},
+		{"filename handlers read shortened", "multipart/form-data; boundary=A", shortenedFilename, false, http.StatusBadRequest},
+		{"pre-parsed filename handlers read shortened", "multipart/form-data; boundary=A", shortenedFilename, true, http.StatusBadRequest},
+		{"control: filename with a directory", "multipart/form-data; boundary=A", named + "--A\r\nContent-Disposition: form-data; name=\"folder\"; filename=\"dir/sub/cat.png\"\r\n\r\npictures\r\n--A--\r\n", false, http.StatusOK},
+		{"base64 field part", "multipart/form-data; boundary=A", named + "--A\r\nContent-Disposition: form-data; name=\"folder\"\r\nContent-Transfer-Encoding: base64\r\n\r\nLi4vLi4vZXRj\r\n--A--\r\n", false, http.StatusBadRequest},
+		{"base64 field part after 8bit", "multipart/form-data; boundary=A", named + "--A\r\nContent-Disposition: form-data; name=\"folder\"\r\nContent-Transfer-Encoding: 8bit\r\nContent-Transfer-Encoding: base64\r\n\r\nLi4vLi4vZXRj\r\n--A--\r\n", false, http.StatusBadRequest},
+		{"control: 8BIT field part with a charset", "multipart/form-data; boundary=A", named + "--A\r\nContent-Disposition: form-data; name=\"folder\"\r\nContent-Type: text/plain; charset=ISO-8859-1\r\nContent-Transfer-Encoding: 8BIT\r\n\r\npictures\r\n--A--\r\n", false, http.StatusOK},
+		{"control: Binary field part", "multipart/form-data; boundary=A", named + "--A\r\nContent-Disposition: form-data; name=\"folder\"\r\nContent-Transfer-Encoding: Binary\r\n\r\npictures\r\n--A--\r\n", false, http.StatusOK},
+		{"control: base64 file part", "multipart/form-data; boundary=A", named + "--A\r\nContent-Disposition: form-data; name=\"folder\"; filename=\"cat.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\npictures\r\n--A--\r\n", false, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, got := send(tc.contentType, tc.body, tc.preParsed)
+			if status != tc.want {
+				t.Fatalf("expected status %d, got %d with body %q", tc.want, status, got)
+			}
+			if tc.want == http.StatusOK && got != "note=hello folder=pictures" {
+				t.Fatalf("expected the handler to read every part, got %q", got)
+			}
+		})
+	}
+
+	long := strings.Repeat("a", 70)
+	for _, tc := range []struct{ name, contentType, boundary string }{
+		{"quoted", `multipart/form-data; boundary="A b"`, "A b"},
+		{"other parameters", "multipart/form-data; charset=utf-8; boundary=A; x=y", "A"},
+		{"whitespace around ;", "multipart/form-data ;\tboundary=A ; charset=utf-8", "A"},
+		{"no whitespace", "multipart/form-data;boundary=A", "A"},
+		{"capitalized name", "multipart/form-data; Boundary=A", "A"},
+		{"upper-case name", "multipart/form-data; BOUNDARY=A", "A"},
+		{"70 characters", "multipart/form-data; boundary=" + long, long},
+		{"every RFC 2046 character", `multipart/form-data; boundary="'()+_,-./:=? 09azAZ"`, "'()+_,-./:=? 09azAZ"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if status, got := send(tc.contentType, form(tc.boundary, "pictures"), false); status != http.StatusOK || got != "folder=pictures" {
+				t.Fatalf("expected the handler to read the clean form, got %d with body %q", status, got)
+			}
+			if status, got := send(tc.contentType, form(tc.boundary, "../../etc"), false); status != http.StatusForbidden {
+				t.Fatalf("expected status 403, got %d with body %q", status, got)
+			}
+		})
+	}
+
+	t.Run("ReadForm's part limit applies before the walk", func(t *testing.T) {
+		refusal = nil
+		status, got := send("multipart/form-data; boundary=A", strings.Repeat(named, 1000)+"--A\r\n\r\nx\r\n--A--\r\n", false)
+		if status != http.StatusBadRequest || !errors.Is(refusal, multipart.ErrMessageTooLarge) {
+			t.Fatalf("expected status 400 for too many parts, got %d with body %q and error %v", status, got, refusal)
+		}
+	})
+
+	t.Run("form read from a streamed body ahead of the middleware", func(t *testing.T) {
+		// The body stream is drained by then, so the middleware gets an empty body.
+		app := fiber.New(fiber.Config{StreamRequestBody: true})
+		app.Use(func(c fiber.Ctx) error {
+			_ = c.FormValue("folder")
+			return c.Next()
+		})
+		app.Use(engine.Middleware())
+		app.Post("/", func(c fiber.Ctx) error {
+			fh, err := c.FormFile("file")
+			if err != nil {
+				return err
+			}
+			return c.SendString("folder=" + c.FormValue("folder") + " file=" + fh.Filename)
+		})
+
+		body := "--A\r\nContent-Disposition: form-data; name=\"folder\"\r\n\r\npictures\r\n" +
+			"--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"cat.png\"\r\n\r\npng\r\n--A--\r\n"
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=A")
+		resp := performRequest(t, app, req)
+		defer resp.Body.Close()
+		got, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || string(got) != "folder=pictures file=cat.png" {
+			t.Fatalf("expected the handler to read the form, got %d with body %q", resp.StatusCode, got)
+		}
+	})
+}
+
+func TestEngineMiddlewareGivesForcedURLENCODEDTheFormArgumentsFirst(t *testing.T) {
+	engine, err := newTestEngineWithRules(t, `SecRuleEngine On
+SecRequestBodyAccess On
+SecArgumentsLimit 10
+SecAction "id:1000,phase:1,pass,nolog,ctl:requestBodyProcessor=URLENCODED"
+SecRule ARGS "@contains <script" "id:1001,phase:2,t:none,t:lowercase,deny,status:403"
+`)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+	app := fiber.New()
+	app.Use(engine.Middleware())
+	app.Post("/", func(c fiber.Ctx) error {
+		return c.SendStatus(http.StatusOK)
+	})
+
+	var ctx fasthttp.RequestCtx
+	ctx.Request.Header.SetMethod(http.MethodPost)
+	ctx.Request.SetRequestURI("/")
+	ctx.Request.Header.SetHost("example.com")
+	ctx.Request.Header.SetContentType("multipart/form-data; boundary=A")
+	ctx.Request.SetBodyString(strings.Repeat("x=0&", 20) + "\r\n--A\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n<script>\r\n--A--\r\n")
+	app.Handler()(&ctx)
+	if status := ctx.Response.StatusCode(); status != http.StatusForbidden {
+		t.Fatalf("expected status %d, got %d", http.StatusForbidden, status)
+	}
+}
+
+func TestEngineMiddlewareGivesForcedBodyProcessorsTheMultipartBodyAsReceived(t *testing.T) {
+	form := "--A\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n--A--\r\n"
+	withNote := func(header, value string) string {
+		return "--A\r\nContent-Disposition: form-data; " + header + "\r\n\r\n" + value + "\r\n--A--\r\n"
+	}
+	qpNote := withNote("name=\"note\"\r\nContent-Transfer-Encoding: quoted-printable", "=3Cscript>")
+	newApp := func(t *testing.T, processor, rules string) *fiber.App {
+		t.Helper()
+		engine, err := newTestEngineWithRules(t, `SecRuleEngine On
+SecRequestBodyAccess On
+SecAction "id:1000,phase:1,pass,nolog,ctl:requestBodyProcessor=`+processor+`"
+SecRule REQUEST_BODY "@contains <script" "id:1001,phase:2,t:none,t:lowercase,deny,status:403"
+`+rules)
+		if err != nil {
+			t.Fatalf("failed to create engine: %v", err)
+		}
+		app := fiber.New()
+		app.Use(engine.Middleware())
+		app.Post("/", func(c fiber.Ctx) error {
+			return c.Send(c.Body())
+		})
+		return app
+	}
+	// A chunked form reaches the handlers as received.
+	send := func(app *fiber.App, body string) (int, string) {
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(http.MethodPost)
+		ctx.Request.SetRequestURI("/")
+		ctx.Request.Header.SetHost("example.com")
+		ctx.Request.Header.SetContentType("multipart/form-data; boundary=A")
+		ctx.Request.SetBodyString(body)
+		app.Handler()(&ctx)
+		return ctx.Response.StatusCode(), string(ctx.Response.Body())
+	}
+
+	for _, processor := range []string{"RAW", "URLENCODED"} {
+		t.Run(processor, func(t *testing.T) {
+			app := newApp(t, processor, "")
+			for _, tc := range []struct {
+				name, body string
+				want       int
+			}{
+				{"control: clean form", form, http.StatusOK},
+				{"control: payload in a part", withNote(`name="note"`, "<script>"), http.StatusForbidden},
+				{"control: quoted-printable payload in a part", qpNote, http.StatusForbidden},
+				{"payload ahead of the parts", "<script>\r\n" + form, http.StatusForbidden},
+				{"payload behind the parts", form + "<script>\r\n", http.StatusForbidden},
+				{"payload in a field part header", withNote("name=\"note\"\r\nX-Note: <script>", "hello"), http.StatusForbidden},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					status, got := send(app, tc.body)
+					if status != tc.want {
+						t.Fatalf("expected status %d, got %d with body %q", tc.want, status, got)
+					}
+					if tc.want == http.StatusOK && got != tc.body {
+						t.Fatalf("expected the handler to read the body as received, got %q", got)
+					}
+				})
+			}
+		})
+	}
+
+	// The clean form fits the limit as received and as written, but not both together.
+	limit := "SecRequestBodyLimit 128\nSecRequestBodyLimitAction "
+	for _, tc := range []struct {
+		name, rules string
+		want        int
+	}{
+		{"received body and written form beyond SecRequestBodyLimit with ProcessPartial", limit + "ProcessPartial", http.StatusRequestEntityTooLarge},
+		{"received body and written form beyond SecRequestBodyLimit with Reject", limit + "Reject", http.StatusRequestEntityTooLarge},
+		{"received body and written form beyond SecRequestBodyLimit with Reject after a rule sets DetectionOnly", limit + "Reject\n" + `SecAction "id:1003,phase:1,pass,nolog,ctl:ruleEngine=DetectionOnly"`, http.StatusRequestEntityTooLarge},
+		{"control: received body and written form beyond SecRequestBodyLimit in DetectionOnly", limit + "Reject\nSecRuleEngine DetectionOnly", http.StatusOK},
+		{"control: received body and written form beyond SecRequestBodyLimit after a rule sets DetectionOnly", limit + "ProcessPartial\n" + `SecAction "id:1003,phase:1,pass,nolog,ctl:ruleEngine=DetectionOnly"`, http.StatusOK},
+		{"control: rule engine turned off by a rule", `SecAction "id:1003,phase:1,pass,nolog,ctl:ruleEngine=Off"`, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := newApp(t, "RAW", tc.rules)
+			if status, got := send(app, form); status != tc.want {
+				t.Fatalf("expected status %d, got %d with body %q", tc.want, status, got)
+			}
+		})
+	}
+}
+
+func TestEngineMiddlewareBlocksMultipartFormTheRewriteTakesBeyondSecRequestBodyLimit(t *testing.T) {
+	// Compact part headers with LF line endings grow when the form is written back.
+	body := strings.Repeat("--A\ncontent-disposition:form-data;name=a\n\nX\n", 30) +
+		"--A\ncontent-disposition:form-data;name=a\n\n<script>\n--A--\n"
+	limit := fmt.Sprintf("SecRequestBodyLimit %d\nSecRequestBodyLimitAction ", len(body)+1)
+
+	for _, tc := range []struct {
+		name, rules       string
+		stream, readAhead bool
+		want              int
+	}{
+		{"control: no limit", "", false, false, http.StatusForbidden},
+		{"ProcessPartial", limit + "ProcessPartial", false, false, http.StatusRequestEntityTooLarge},
+		{"streamed with ProcessPartial", limit + "ProcessPartial", true, false, http.StatusRequestEntityTooLarge},
+		{"streamed and read ahead with ProcessPartial", limit + "ProcessPartial", true, true, http.StatusRequestEntityTooLarge},
+		{"control: body beyond the limit as received", "SecRequestBodyLimit 200\nSecRequestBodyLimitAction ProcessPartial", false, false, http.StatusOK},
+		{"control: DetectionOnly", limit + "ProcessPartial\nSecRuleEngine DetectionOnly", false, false, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, err := newTestEngineWithRules(t, `SecRuleEngine On
+SecRequestBodyAccess On
+SecRule ARGS "@contains <script" "id:1001,phase:2,t:none,t:lowercase,deny,status:403"
+`+tc.rules)
+			if err != nil {
+				t.Fatalf("failed to create engine: %v", err)
+			}
+			app := fiber.New(fiber.Config{BodyLimit: len(body) + 1, StreamRequestBody: tc.stream})
+			if tc.readAhead {
+				app.Use(func(c fiber.Ctx) error {
+					_ = c.FormValue("a")
+					return c.Next()
+				})
+			}
+			app.Use(engine.Middleware())
+			app.Post("/", func(c fiber.Ctx) error {
+				return c.SendStatus(http.StatusOK)
+			})
+
+			var status int
+			if tc.stream {
+				var ctx fasthttp.RequestCtx
+				ctx.Request.Header.SetMethod(http.MethodPost)
+				ctx.Request.SetRequestURI("/")
+				ctx.Request.Header.SetHost("example.com")
+				ctx.Request.Header.SetContentType("multipart/form-data; boundary=A")
+				ctx.Request.SetBodyStream(strings.NewReader(body), -1)
+				app.Handler()(&ctx)
+				status = ctx.Response.StatusCode()
+			} else {
+				req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+				req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=A")
+				resp := performRequest(t, app, req)
+				defer resp.Body.Close()
+				status = resp.StatusCode
+			}
+			if status != tc.want {
+				t.Fatalf("expected status %d, got %d", tc.want, status)
+			}
+		})
 	}
 }
 

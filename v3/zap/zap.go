@@ -9,6 +9,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
+	"github.com/valyala/fasthttp"
 	"go.uber.org/zap"
 )
 
@@ -21,10 +22,7 @@ func New(config ...Config) fiber.Handler {
 	pid := utils.FormatInt(int64(os.Getpid()))
 
 	// Set variables
-	var (
-		once       sync.Once
-		errHandler fiber.ErrorHandler
-	)
+	var once sync.Once
 
 	var errPadding = 15
 	var latencyEnabled = contains("latency", cfg.Fields)
@@ -47,7 +45,7 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		// Set error handler once
+		// Compute the error padding once
 		once.Do(func() {
 			// get longested possible path
 			stack := c.App().Stack()
@@ -58,8 +56,6 @@ func New(config ...Config) fiber.Handler {
 					}
 				}
 			}
-			// override error handler
-			errHandler = c.App().Config().ErrorHandler
 		})
 
 		var start, stop time.Time
@@ -73,7 +69,8 @@ func New(config ...Config) fiber.Handler {
 
 		// Manually call error handler
 		if chainErr != nil {
-			if err := errHandler(c, chainErr); err != nil {
+			// Resolved per request: c.App() is the app serving this request.
+			if err := c.App().ErrorHandler(c, chainErr); err != nil {
 				_ = c.SendStatus(fiber.StatusInternalServerError)
 			}
 		}
@@ -83,9 +80,17 @@ func New(config ...Config) fiber.Handler {
 			stop = time.Now()
 		}
 
+		response := sentResponse(c)
+		timedOut := response != c.Response()
+		// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
+		var result error
+		if timedOut {
+			result = chainErr
+		}
+
 		// Check if the logger has the appropriate level
 		var (
-			s     = c.Response().StatusCode()
+			s     = response.StatusCode()
 			index int
 		)
 		switch {
@@ -107,7 +112,7 @@ func New(config ...Config) fiber.Handler {
 
 		ce := cfg.Logger.Check(cfg.Levels[levelIndex], cfg.Messages[messageIndex])
 		if ce == nil {
-			return nil
+			return result
 		}
 
 		// Add fields
@@ -119,6 +124,10 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		for _, field := range cfg.Fields {
+			// As in Fiber's logger: the timed-out handler may still use the request, and reading it writes.
+			if timedOut && readsRequest(c, field) {
+				continue
+			}
 			switch field {
 			case "referer":
 				fields = append(fields, zap.String("referer", c.Get(fiber.HeaderReferer)))
@@ -143,11 +152,12 @@ func New(config ...Config) fiber.Handler {
 			case "latency":
 				fields = append(fields, zap.String("latency", stop.Sub(start).String()))
 			case "status":
-				fields = append(fields, zap.Int("status", c.Response().StatusCode()))
+				fields = append(fields, zap.Int("status", s))
 			case "resBody":
 				if cfg.SkipResBody == nil || !cfg.SkipResBody(c) {
-					if cfg.GetResBody == nil {
-						fields = append(fields, zap.ByteString("resBody", c.Response().Body()))
+					// GetResBody reads c, whose response a timed-out handler still owns.
+					if cfg.GetResBody == nil || timedOut {
+						fields = append(fields, zap.ByteString("resBody", responseBody(response)))
 					} else {
 						fields = append(fields, zap.ByteString("resBody", cfg.GetResBody(c)))
 					}
@@ -156,18 +166,18 @@ func New(config ...Config) fiber.Handler {
 				fields = append(fields, zap.String("queryParams", c.Request().URI().QueryArgs().String()))
 			case "body":
 				if cfg.SkipBody == nil || !cfg.SkipBody(c) {
-					fields = append(fields, zap.ByteString("body", c.Body()))
+					fields = append(fields, zap.ByteString("body", requestBody(c)))
 				}
 			case "bytesReceived":
-				fields = append(fields, zap.Int("bytesReceived", len(c.Request().Body())))
+				fields = append(fields, zap.Int("bytesReceived", bytesReceived(c, timedOut)))
 			case "bytesSent":
-				fields = append(fields, zap.Int("bytesSent", len(c.Response().Body())))
+				fields = append(fields, zap.Int("bytesSent", bytesSent(response)))
 			case "route":
 				fields = append(fields, zap.String("route", c.Route().Path))
 			case "method":
 				fields = append(fields, zap.String("method", c.Method()))
 			case "requestId":
-				fields = append(fields, zap.String("requestId", c.GetRespHeader(fiber.HeaderXRequestID)))
+				fields = append(fields, zap.String("requestId", string(response.Header.Peek(fiber.HeaderXRequestID))))
 			case "error":
 				if chainErr != nil {
 					fields = append(fields, zap.String("error", chainErr.Error()))
@@ -192,8 +202,75 @@ func New(config ...Config) fiber.Handler {
 
 		ce.Write(fields...)
 
+		return result
+	}
+}
+
+// sentResponse is what the client gets: timeout.New parks its own while the handler keeps c's.
+func sentResponse(c fiber.Ctx) *fasthttp.Response {
+	// IsAbandoned goes first: its atomic load orders the read after the timeout middleware's write.
+	if c.IsAbandoned() {
+		if resp := c.RequestCtx().LastTimeoutErrorResponse(); resp != nil {
+			return resp
+		}
+	}
+
+	return c.Response()
+}
+
+// readsRequest reports whether field reads the headers, query or body, which fasthttp parses on first use.
+func readsRequest(c fiber.Ctx, field string) bool {
+	switch field {
+	case "referer", "ips", "ua", "queryParams", "body", "reqHeaders":
+		return true
+	case "ip", "host":
+		// From the proxy's headers once it is trusted, from the connection and the URI otherwise.
+		return c.IsProxyTrusted()
+	}
+
+	return false
+}
+
+// requestBody is the body as received; a stream or a body past BodyLimit is skipped,
+// as reading it buffers all of it. c.Body() would also decode it and can set the status.
+func requestBody(c fiber.Ctx) []byte {
+	req := c.Request()
+	if req.IsBodyStream() || req.Header.ContentLength() > c.App().Config().BodyLimit {
 		return nil
 	}
+
+	return c.BodyRaw()
+}
+
+// bytesReceived is the announced Content-Length, as in Fiber's logger, so no stream or timed-out body is read.
+func bytesReceived(c fiber.Ctx, timedOut bool) int {
+	req := c.Request()
+	if n := req.Header.ContentLength(); n > 0 || timedOut {
+		return max(n, 0)
+	}
+	if req.IsBodyStream() {
+		return 0
+	}
+
+	return len(req.Body())
+}
+
+// responseBody skips a streamed response, which is sent after the handler returns.
+func responseBody(resp *fasthttp.Response) []byte {
+	if resp.IsBodyStream() {
+		return nil
+	}
+
+	return resp.Body()
+}
+
+// bytesSent is the announced length of a streamed response, so the stream is not read.
+func bytesSent(resp *fasthttp.Response) int {
+	if resp.IsBodyStream() {
+		return max(resp.Header.ContentLength(), 0)
+	}
+
+	return len(resp.Body())
 }
 
 func contains(needle string, slice []string) bool {

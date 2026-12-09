@@ -2,13 +2,18 @@ package zerolog
 
 import (
 	"bytes"
+	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,7 +21,10 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
+	"github.com/gofiber/fiber/v3/middleware/sse"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/rs/zerolog"
+	"github.com/valyala/fasthttp"
 )
 
 func Test_GetResBody(t *testing.T) {
@@ -910,4 +918,496 @@ func Test_BlacklistHeaders_Resp_Headers(t *testing.T) {
 	_ = json.Unmarshal(buf.Bytes(), &logs)
 
 	assert.Equal(t, expected, logs)
+}
+
+func Test_StreamedRequest_NotBuffered(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf)
+
+	unread := strings.NewReader("streamed")
+	left := -1
+
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Use(func(c fiber.Ctx) error {
+		c.Request().SetBodyStream(unread, unread.Len())
+		err := c.Next()
+		left = unread.Len()
+		return err
+	})
+	app.Use(New(Config{
+		Logger: &logger,
+		Fields: []string{FieldStatus, FieldBytesReceived, FieldBody},
+	}))
+	app.Post("/", func(_ fiber.Ctx) error {
+		return fiber.ErrUnauthorized
+	})
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodPost, "/", nil))
+	assert.NoError(t, err)
+	assert.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+	// the stream the handler left alone is not read for a log field
+	assert.Equal(t, len("streamed"), left)
+
+	var logs map[string]any
+	assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+	assert.EqualValues(t, fiber.StatusUnauthorized, logs[FieldStatus])
+	assert.EqualValues(t, len("streamed"), logs[FieldBytesReceived])
+	assert.Equal(t, "", logs[FieldBody])
+}
+
+func Test_StreamedMultipartForm_NotMarshaled(t *testing.T) {
+	t.Parallel()
+
+	const body = "--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--b--\r\n"
+
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf)
+
+	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: 8})
+	app.Use(New(Config{
+		Logger: &logger,
+		Fields: []string{FieldStatus, FieldBytesReceived, FieldBody},
+	}))
+	app.Post("/", func(_ fiber.Ctx) error {
+		return fiber.ErrUnauthorized
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=b")
+
+	resp, err := app.Test(req)
+	assert.NoError(t, err)
+	assert.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+
+	var logs map[string]any
+	assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+	assert.EqualValues(t, fiber.StatusUnauthorized, logs[FieldStatus])
+	assert.EqualValues(t, len(body), logs[FieldBytesReceived])
+	assert.Equal(t, "", logs[FieldBody])
+}
+
+func Test_StreamedResponse_NotBuffered(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		size int
+		sent int
+	}{
+		{name: "known length", size: len("streamed"), sent: len("streamed")},
+		{name: "unknown length", size: -1, sent: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+
+			unread := strings.NewReader("streamed")
+			left := -1
+
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				left = unread.Len()
+				return err
+			})
+			app.Use(New(Config{
+				Logger: &logger,
+				Fields: []string{FieldStatus, FieldBytesSent, FieldResBody},
+			}))
+			app.Get("/", func(c fiber.Ctx) error {
+				return c.SendStream(unread, tc.size)
+			})
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+			assert.NoError(t, err)
+			assert.Equal(t, fiber.StatusOK, resp.StatusCode)
+			// the stream is for the client, not the log
+			assert.Equal(t, len("streamed"), left)
+
+			var logs map[string]any
+			assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+			assert.EqualValues(t, fiber.StatusOK, logs[FieldStatus])
+			assert.EqualValues(t, tc.sent, logs[FieldBytesSent])
+			assert.Equal(t, "", logs[FieldResBody])
+		})
+	}
+}
+
+func Test_Body_LoggedAsReceived(t *testing.T) {
+	t.Parallel()
+
+	gzipped := func(b []byte) []byte {
+		var buf bytes.Buffer
+		w := gzip.NewWriter(&buf)
+		_, err := w.Write(b)
+		assert.NoError(t, err)
+		assert.NoError(t, w.Close())
+		return buf.Bytes()
+	}
+
+	for _, tc := range []struct {
+		name     string
+		encoding string
+		body     []byte
+	}{
+		{name: "unknown coding", encoding: "unknown", body: []byte("raw")},
+		{name: "compress", encoding: "compress", body: []byte("raw")},
+		{name: "gzip", encoding: "gzip", body: gzipped([]byte("decoded"))},
+		{name: "gzip past BodyLimit", encoding: "gzip", body: gzipped(make([]byte, 4096))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+
+			app := fiber.New(fiber.Config{BodyLimit: 1024})
+			app.Use(New(Config{
+				Logger: &logger,
+				Fields: []string{FieldStatus, FieldBody},
+			}))
+			app.Post("/", func(c fiber.Ctx) error {
+				return c.SendStatus(fiber.StatusNoContent)
+			})
+
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.body))
+			req.Header.Set(fiber.HeaderContentEncoding, tc.encoding)
+			resp, err := app.Test(req)
+			assert.NoError(t, err)
+			assert.Equal(t, fiber.StatusNoContent, resp.StatusCode)
+
+			// zerolog replaces invalid UTF-8 as encoding/json does
+			want, err := json.Marshal(string(tc.body))
+			assert.NoError(t, err)
+			var wantBody string
+			assert.NoError(t, json.Unmarshal(want, &wantBody))
+
+			var logs map[string]any
+			assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+			assert.EqualValues(t, fiber.StatusNoContent, logs[FieldStatus])
+			assert.Equal(t, wantBody, logs[FieldBody])
+		})
+	}
+}
+
+func Test_Logger_TimedOutHandler(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf)
+
+	wrote := make(chan struct{})
+
+	app := fiber.New()
+	app.Use(New(Config{
+		Logger:      &logger,
+		Fields:      []string{FieldStatus, FieldResBody, FieldBytesSent, FieldRequestID, FieldResHeaders},
+		WrapHeaders: true,
+	}))
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		<-wrote
+		return err
+	})
+	app.Get("/", timeout.New(func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		c.Set(fiber.HeaderXRequestID, "late")
+		err := c.Status(fiber.StatusAccepted).SendString("late")
+		close(wrote)
+		// Still writing its answer while the entry is assembled.
+		_ = c.SendStatus(fiber.StatusAccepted)
+		return err
+	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.NoError(t, err)
+	assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+
+	var logs map[string]any
+	assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+	assert.Equal(t, map[string]any{
+		"level":         "error",
+		"message":       "Server error",
+		FieldStatus:     float64(fiber.StatusServiceUnavailable),
+		FieldResBody:    fiber.ErrServiceUnavailable.Message,
+		FieldBytesSent:  float64(len(fiber.ErrServiceUnavailable.Message)),
+		FieldRequestID:  "",
+		FieldResHeaders: map[string]any{fiber.HeaderContentType: fiber.MIMETextPlainCharsetUTF8},
+	}, logs)
+}
+
+func Test_Logger_TimedOutHandler_GetResBody(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf)
+
+	wrote := make(chan struct{})
+
+	app := fiber.New()
+	app.Use(New(Config{
+		Logger: &logger,
+		Fields: []string{FieldResBody},
+		GetResBody: func(c fiber.Ctx) []byte {
+			return c.Response().Body()
+		},
+	}))
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		<-wrote
+		return err
+	})
+	app.Get("/", timeout.New(func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		err := c.SendString("late")
+		close(wrote)
+		return err
+	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.NoError(t, err)
+	assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+
+	var logs map[string]any
+	assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+	assert.Equal(t, fiber.ErrServiceUnavailable.Message, logs[FieldResBody])
+}
+
+func Test_Logger_TimedOutHandler_ReturnsError(t *testing.T) {
+	t.Parallel()
+
+	for name, cfg := range map[string]Config{
+		"logged":   {},
+		"skipped":  {Skip: func(fiber.Ctx) bool { return true }},
+		"disabled": {Levels: []zerolog.Level{zerolog.Disabled}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			logger := zerolog.New(io.Discard)
+			cfg.Logger = &logger
+			errs := make(chan error, 1)
+
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				errs <- err
+				return err
+			})
+			app.Use(New(cfg))
+			app.Get("/slow", timeout.New(func(c fiber.Ctx) error {
+				<-c.Context().Done()
+				return c.SendString("late")
+			}, timeout.Config{Timeout: 10 * time.Millisecond}))
+			app.Get("/bad", func(fiber.Ctx) error { return fiber.ErrBadRequest })
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/slow", nil))
+			assert.NoError(t, err)
+			assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+			assert.ErrorIs(t, <-errs, fiber.ErrServiceUnavailable)
+
+			resp, err = app.Test(httptest.NewRequest(http.MethodGet, "/bad", nil))
+			assert.NoError(t, err)
+			assert.Equal(t, fiber.StatusBadRequest, resp.StatusCode)
+			assert.NoError(t, <-errs)
+		})
+	}
+}
+
+func Test_Logger_TimedOutHandler_Request(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		config fiber.Config
+		want   map[string]any
+	}{
+		"direct": {
+			want: map[string]any{
+				"level":            "error",
+				"message":          "Server error",
+				FieldStatus:        float64(fiber.StatusServiceUnavailable),
+				FieldIP:            "0.0.0.0",
+				FieldHost:          "example.com",
+				FieldPath:          "/",
+				FieldBytesReceived: float64(0),
+			},
+		},
+		"trusted proxy": {
+			config: fiber.Config{
+				TrustProxy:       true,
+				TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}},
+				ProxyHeader:      fiber.HeaderXForwardedFor,
+			},
+			want: map[string]any{
+				"level":            "error",
+				"message":          "Server error",
+				FieldStatus:        float64(fiber.StatusServiceUnavailable),
+				FieldPath:          "/",
+				FieldBytesReceived: float64(0),
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+			finished := make(chan struct{})
+			// Held until the 503 is out: a handler that returns first can win timeout.New's select.
+			release := make(chan struct{})
+			free := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(free)
+
+			app := fiber.New(tc.config)
+			app.Use(New(Config{
+				Logger: &logger,
+				Fields: []string{
+					FieldStatus, FieldIP, FieldHost, FieldPath, FieldReferer, FieldIPs, FieldUserAgent,
+					FieldQueryParams, FieldBody, FieldReqHeaders, FieldBytesReceived,
+				},
+				WrapHeaders: true,
+			}))
+			app.Post("/", timeout.New(func(c fiber.Ctx) error {
+				defer close(finished)
+				<-c.Context().Done()
+				_, _, _, _ = c.IP(), c.Query("a"), c.Cookies("b"), c.GetReqHeaders()
+				<-release
+				return nil
+			}, timeout.Config{Timeout: 10 * time.Millisecond}))
+
+			req := httptest.NewRequest(http.MethodPost, "/?a=1", strings.NewReader("body"))
+			req.TransferEncoding = []string{"chunked"}
+			req.Header.Set(fiber.HeaderCookie, "b=2")
+			req.Header.Set(fiber.HeaderReferer, "https://example.com/")
+			req.Header.Set(fiber.HeaderUserAgent, "test")
+			req.Header.Set(fiber.HeaderXForwardedFor, "203.0.113.7")
+			resp, err := app.Test(req)
+			free()
+			assert.NoError(t, err)
+			assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+			<-finished
+
+			var logs map[string]any
+			assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+			assert.Equal(t, tc.want, logs)
+		})
+	}
+}
+
+// Not parallel, and measured against GetRespHeaders so an upgrade does not break it.
+func Test_Res_Headers_Allocs(t *testing.T) {
+	app := fiber.New()
+	c := app.AcquireCtx(&fasthttp.RequestCtx{})
+	defer app.ReleaseCtx(c)
+	for i := range 10 {
+		c.Set("X-Header-"+strconv.Itoa(i), "value")
+	}
+
+	want := testing.AllocsPerRun(100, func() { _ = c.GetRespHeaders() })
+	got := testing.AllocsPerRun(100, func() { _ = responseHeaders(app, c.Response()) })
+	assert.Equal(t, want, got)
+}
+
+type ctxValueKey struct{}
+
+func Test_Logger_HookReadsUserContext(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf).Hook(zerolog.HookFunc(func(e *zerolog.Event, _ zerolog.Level, _ string) {
+		if v, ok := e.GetCtx().Value(ctxValueKey{}).(string); ok {
+			e.Str("ctx_value", v)
+		}
+		if id := requestid.FromContext(e.GetCtx()); id != "" {
+			e.Str("hook_request_id", id)
+		}
+	}))
+
+	app := fiber.New()
+	app.Use(requestid.New())
+	app.Use(New(Config{Logger: &logger}))
+	app.Get("/", func(c fiber.Ctx) error {
+		c.SetContext(context.WithValue(c.Context(), ctxValueKey{}, "from-user-context"))
+		return c.SendStatus(fiber.StatusOK)
+	})
+
+	req := httptest.NewRequest(fiber.MethodGet, "/", nil)
+	req.Header.Set(fiber.HeaderXRequestID, "rid-123")
+	resp, err := app.Test(req)
+	assert.NoError(t, err)
+	assert.Equal(t, fiber.StatusOK, resp.StatusCode)
+
+	var logs map[string]any
+	assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+	assert.Equal(t, "from-user-context", logs["ctx_value"])
+	assert.Equal(t, "rid-123", logs["hook_request_id"])
+}
+
+func Test_Logger_TimedOutHandler_HookContext(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf).Hook(zerolog.HookFunc(func(e *zerolog.Event, _ zerolog.Level, _ string) {
+		if v, ok := e.GetCtx().Value(ctxValueKey{}).(string); ok {
+			e.Str("ctx_value", v)
+		}
+		e.Str("hook_request_id", requestid.FromContext(e.GetCtx()))
+	}))
+	wrote := make(chan struct{})
+
+	app := fiber.New()
+	app.Use(requestid.New())
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(context.WithValue(c.Context(), ctxValueKey{}, "from-user-context"))
+		return c.Next()
+	})
+	app.Use(New(Config{Logger: &logger}))
+	app.Get("/", timeout.New(func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		c.Locals("late", true)
+		close(wrote)
+		return nil
+	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.NoError(t, err)
+	assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+	<-wrote
+
+	var logs map[string]any
+	assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+	assert.Equal(t, "from-user-context", logs["ctx_value"])
+	assert.Empty(t, logs["hook_request_id"])
+}
+
+func Test_Logger_SSE_HookReadsLocals(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf).Hook(zerolog.HookFunc(func(e *zerolog.Event, _ zerolog.Level, _ string) {
+		e.Str("hook_request_id", requestid.FromContext(e.GetCtx()))
+	}))
+
+	app := fiber.New()
+	app.Use(requestid.New())
+	app.Use(New(Config{Logger: &logger}))
+	app.Get("/", sse.New(sse.Config{Handler: func(c fiber.Ctx, _ *sse.Stream) error {
+		c.Locals("late", true)
+		return nil
+	}}))
+
+	req := httptest.NewRequest(fiber.MethodGet, "/", nil)
+	req.Header.Set(fiber.HeaderXRequestID, "rid-123")
+	resp, err := app.Test(req)
+	assert.NoError(t, err)
+	_, err = io.ReadAll(resp.Body)
+	assert.NoError(t, err)
+
+	var logs map[string]any
+	assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+	assert.Equal(t, "rid-123", logs["hook_request_id"])
 }

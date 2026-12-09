@@ -373,6 +373,35 @@ func TestCoalescingConnCloseFailsStalledWriterWithoutWriteDeadline(t *testing.T)
 	assert.True(t, src.isClosed())
 }
 
+func TestCoalescingConnLateWriterKeepsCloseBound(t *testing.T) {
+	c, src := attachedConn(t)
+	feedAndRead(t, c, src, "frame1frame2")
+	_, err := c.Write([]byte("reply"))
+	require.NoError(t, err)
+	src.stallWrites()
+
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	select {
+	case <-src.writing:
+	case <-time.After(time.Second):
+		t.Fatal("Close never flushed what was pending")
+	}
+
+	require.NoError(t, c.SetWriteDeadline(time.Time{}))
+	require.NoError(t, c.SetDeadline(time.Time{}))
+	_, err = c.Write([]byte("late"))
+	require.ErrorIs(t, err, net.ErrClosed)
+
+	src.mu.Lock()
+	last := src.writeDeadlines[len(src.writeDeadlines)-1]
+	src.mu.Unlock()
+	assert.False(t, last.IsZero(), "a late writer lifted the bound on Close's flush")
+
+	src.release()
+	require.NoError(t, <-closed)
+}
+
 func TestCoalescingConnReaderDoesNotWaitForStalledWriter(t *testing.T) {
 	c, src := attachedConn(t)
 	src.stallWrites()
@@ -485,7 +514,7 @@ func TestCoalescingConnWriteErrorIsSticky(t *testing.T) {
 
 func TestFrameReaderCopyIsExactAndTrimmed(t *testing.T) {
 	fr := &frameReader{}
-	msg, err := fr.readAll(bytes.NewReader(bytes.Repeat([]byte{'x'}, frameBufferRetained)))
+	msg, err := fr.readAll(bytes.NewReader(bytes.Repeat([]byte{'x'}, frameBufferRetained)), 0)
 	require.NoError(t, err)
 	assert.Len(t, msg, frameBufferRetained)
 	assert.Equal(t, len(msg), cap(msg))
@@ -494,11 +523,28 @@ func TestFrameReaderCopyIsExactAndTrimmed(t *testing.T) {
 
 	// Past the cap the buffer is handed over instead of copied, having grown
 	// by at most a quarter.
-	msg, err = fr.readAll(bytes.NewReader(bytes.Repeat([]byte{'x'}, frameBufferRetained+1)))
+	msg, err = fr.readAll(bytes.NewReader(bytes.Repeat([]byte{'x'}, frameBufferRetained+1)), 0)
 	require.NoError(t, err)
 	assert.Len(t, msg, frameBufferRetained+1)
 	assert.LessOrEqual(t, cap(msg), frameBufferRetained+frameBufferRetained/4)
 	assert.Nil(t, fr.buf, "a buffer past the cap is not kept")
+}
+
+func TestFrameReaderLimit(t *testing.T) {
+	fr := &frameReader{}
+	// A message that fills the limit exactly is read, one byte more is not,
+	// whether the overflow lands in the pooled buffer or past it.
+	for _, limit := range []int64{frameBufferInitial, frameBufferRetained + 1, frameBufferRetained * 2} {
+		msg, err := fr.readAll(bytes.NewReader(make([]byte, limit)), limit)
+		require.NoError(t, err)
+		assert.Len(t, msg, int(limit))
+		fr.trim()
+
+		msg, err = fr.readAll(bytes.NewReader(make([]byte, limit+1)), limit)
+		require.ErrorIs(t, err, ErrReadLimit)
+		assert.Nil(t, msg)
+		fr.trim()
+	}
 }
 
 // clientFrame builds one masked client frame (payload up to 125 bytes).
@@ -743,4 +789,41 @@ func listenTestApp(t *testing.T, app *fiber.App) string {
 		assert.NoError(t, <-served)
 	})
 	return ln.Addr().String()
+}
+
+// The library reads through a bufio reader sized by ReadBufferSize. When
+// fasthttp has buffered a burst past the handshake, the stash is drained in
+// those buffer-sized reads; the batch must stay set until the reader has
+// consumed the fill.
+func TestCoalescingConnStashDrainedInBufferReadsStillCoalesces(t *testing.T) {
+	src, raw := newScriptedConn(), newScriptedConn()
+	stash := bytes.Repeat([]byte("x"), 1536) // one full 1024-byte read, then a partial one
+	src.reads <- stash
+	c := newCoalescingConn()
+	c.maxDelay = time.Hour
+	c.attach(&hijackedConn{scriptedConn: src, raw: raw})
+
+	buf := make([]byte, 1024)
+	n, err := c.Read(buf)
+	require.NoError(t, err)
+	assert.Equal(t, 1024, n)
+
+	_, err = c.Write([]byte("r1"))
+	require.NoError(t, err)
+	assert.Empty(t, raw.written(), "a reply queued between stash reads is held")
+
+	n, err = c.Read(buf)
+	require.NoError(t, err)
+	assert.Equal(t, 512, n)
+	assert.Empty(t, raw.written(), "draining the rest of the stash must not flush early")
+
+	_, err = c.Write([]byte("r2"))
+	require.NoError(t, err)
+	assert.Empty(t, raw.written(), "both replies are held for the pipelined burst")
+	// The reader coming back for more flushes what was held.
+	raw.reads <- []byte("next")
+	n, err = c.Read(buf)
+	require.NoError(t, err)
+	assert.Equal(t, "next", string(buf[:n]))
+	assert.Equal(t, [][]byte{[]byte("r1r2")}, raw.written())
 }

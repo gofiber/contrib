@@ -5,9 +5,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/static"
 	"github.com/stretchr/testify/require"
 )
 
@@ -498,5 +501,285 @@ func TestNewWithFileContent(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 200, w6.StatusCode)
 		require.Equal(t, "success", string(bodyBytes))
+	})
+}
+
+// getBody sends a GET request for target and returns the status code and body.
+func getBody(t *testing.T, app *fiber.App, target string) (int, string) {
+	t.Helper()
+
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, target, nil), fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	return resp.StatusCode, string(body)
+}
+
+// docsPage returns the Swagger UI page served at /docs with cfg.
+func docsPage(t *testing.T, cfg Config) string {
+	t.Helper()
+
+	app := fiber.New()
+	app.Use(New(cfg))
+
+	status, page := getBody(t, app, "/docs")
+	require.Equal(t, fiber.StatusOK, status)
+
+	return page
+}
+
+func TestAssetURLs(t *testing.T) {
+	t.Run("Default assets load from unpkg", func(t *testing.T) {
+		page := docsPage(t, Config{})
+
+		require.Contains(t, page, `src="https://unpkg.com/swagger-ui-dist/swagger-ui-bundle.js"`)
+		require.Contains(t, page, `src="https://unpkg.com/swagger-ui-dist/swagger-ui-standalone-preset.js"`)
+		require.Contains(t, page, `href="https://unpkg.com/swagger-ui-dist/swagger-ui.css"`)
+		require.Contains(t, page, `href="https://unpkg.com/swagger-ui-dist/favicon-32x32.png"`)
+		require.Contains(t, page, `href="https://unpkg.com/swagger-ui-dist/favicon-16x16.png"`)
+	})
+
+	t.Run("SwaggerDistURL loads every asset from that folder", func(t *testing.T) {
+		page := docsPage(t, Config{SwaggerDistURL: "/swagger-ui"})
+
+		require.Contains(t, page, `src="/swagger-ui/swagger-ui-bundle.js"`)
+		require.Contains(t, page, `src="/swagger-ui/swagger-ui-standalone-preset.js"`)
+		require.Contains(t, page, `href="/swagger-ui/swagger-ui.css"`)
+		require.Contains(t, page, `href="/swagger-ui/favicon-32x32.png"`)
+		require.Contains(t, page, `href="/swagger-ui/favicon-16x16.png"`)
+		require.NotContains(t, page, "unpkg.com")
+	})
+
+	t.Run("SwaggerDistURL as an absolute URL with a trailing slash", func(t *testing.T) {
+		page := docsPage(t, Config{SwaggerDistURL: "https://cdn.example.com/swagger-ui-dist/"})
+
+		require.Contains(t, page, `src="https://cdn.example.com/swagger-ui-dist/swagger-ui-bundle.js"`)
+		require.Contains(t, page, `src="https://cdn.example.com/swagger-ui-dist/swagger-ui-standalone-preset.js"`)
+		require.Contains(t, page, `href="https://cdn.example.com/swagger-ui-dist/swagger-ui.css"`)
+		require.Contains(t, page, `href="https://cdn.example.com/swagger-ui-dist/favicon-32x32.png"`)
+		require.Contains(t, page, `href="https://cdn.example.com/swagger-ui-dist/favicon-16x16.png"`)
+		require.NotContains(t, page, "unpkg.com")
+	})
+
+	t.Run("Asset URLs override SwaggerDistURL", func(t *testing.T) {
+		page := docsPage(t, Config{
+			SwaggerDistURL:   "/swagger-ui",
+			SwaggerStylesURL: "/theme/swagger-ui.css",
+			Favicon32:        "/favicon.png",
+		})
+
+		require.Contains(t, page, `src="/swagger-ui/swagger-ui-bundle.js"`)
+		require.Contains(t, page, `src="/swagger-ui/swagger-ui-standalone-preset.js"`)
+		require.Contains(t, page, `href="/theme/swagger-ui.css"`)
+		require.Contains(t, page, `href="/favicon.png"`)
+		require.Contains(t, page, `href="/swagger-ui/favicon-16x16.png"`)
+		require.NotContains(t, page, "/swagger-ui/swagger-ui.css")
+		require.NotContains(t, page, "/swagger-ui/favicon-32x32.png")
+		require.NotContains(t, page, "unpkg.com")
+	})
+
+	t.Run("Asset URLs without SwaggerDistURL", func(t *testing.T) {
+		page := docsPage(t, Config{
+			SwaggerURL:       "/assets/bundle.js",
+			SwaggerPresetURL: "/assets/preset.js",
+			SwaggerStylesURL: "/assets/styles.css",
+			Favicon32:        "/assets/favicon-32.png",
+			Favicon16:        "/assets/favicon-16.png",
+		})
+
+		require.Contains(t, page, `src="/assets/bundle.js"`)
+		require.Contains(t, page, `src="/assets/preset.js"`)
+		require.Contains(t, page, `href="/assets/styles.css"`)
+		require.Contains(t, page, `href="/assets/favicon-32.png"`)
+		require.Contains(t, page, `href="/assets/favicon-16.png"`)
+		require.NotContains(t, page, "unpkg.com")
+	})
+
+	t.Run("A single favicon is used for both sizes", func(t *testing.T) {
+		for _, cfg := range []Config{{Favicon32: "/favicon.png"}, {Favicon16: "/favicon.png"}} {
+			page := docsPage(t, cfg)
+
+			require.Equal(t, 2, strings.Count(page, `href="/favicon.png"`))
+			require.NotContains(t, page, "favicon-32x32.png")
+			require.NotContains(t, page, "favicon-16x16.png")
+		}
+	})
+}
+
+func TestTemplate(t *testing.T) {
+	t.Run("Custom template renders the page", func(t *testing.T) {
+		page := docsPage(t, Config{
+			Title:          "Custom docs",
+			SwaggerDistURL: "/swagger-ui",
+			Template: `<title>{{ .Title }}</title>` +
+				`<link rel="stylesheet" href="{{ .SwaggerStylesURL }}">` +
+				`<link rel="icon" href="{{ .Favicon32 }}" sizes="32x32">` +
+				`<link rel="icon" href="{{ .Favicon16 }}" sizes="16x16">` +
+				`<script src="{{ .AssetsURL }}"></script>` +
+				`<script src="{{ .SwaggerPresetURL }}"></script>` +
+				`<p>{{ .SpecURL }} {{ .OAuth2CallbackURL }} {{ .BasePath }} {{ .Path }}</p>`,
+		})
+
+		require.Equal(t, `<title>Custom docs</title>`+
+			`<link rel="stylesheet" href="/swagger-ui/swagger-ui.css">`+
+			`<link rel="icon" href="/swagger-ui/favicon-32x32.png" sizes="32x32">`+
+			`<link rel="icon" href="/swagger-ui/favicon-16x16.png" sizes="16x16">`+
+			`<script src="/swagger-ui/swagger-ui-bundle.js"></script>`+
+			`<script src="/swagger-ui/swagger-ui-standalone-preset.js"></script>`+
+			`<p>/swagger.json /docs/oauth2-callback / docs</p>`, page)
+	})
+
+	t.Run("Without a template the default page is served", func(t *testing.T) {
+		page := docsPage(t, Config{Template: ""})
+
+		require.Contains(t, page, `<title>Fiber API documentation</title>`)
+		require.Contains(t, page, `<div id="swagger-ui"></div>`)
+		require.Contains(t, page, `SwaggerUIBundle(`)
+	})
+
+	t.Run("Invalid template panics", func(t *testing.T) {
+		// templatePanic returns the error New panics with for tpl
+		templatePanic := func(tpl string) (err error) {
+			defer func() {
+				r := recover()
+				require.NotNil(t, r, "New did not panic")
+				var ok bool
+				err, ok = r.(error)
+				require.True(t, ok, "New panicked with %v", r)
+			}()
+			New(Config{Template: tpl})
+			return nil
+		}
+
+		require.ErrorContains(t, templatePanic("{{ .Title "), "template: swaggerui", "template that does not parse")
+		require.ErrorContains(t, templatePanic("{{ .Unknown }}"), "cannot execute template", "template that does not execute")
+	})
+}
+
+func TestSelfHostedAssets(t *testing.T) {
+	assets := fstest.MapFS{
+		"swagger-ui-bundle.js":            {Data: []byte("bundle")},
+		"swagger-ui-standalone-preset.js": {Data: []byte("preset")},
+		"swagger-ui.css":                  {Data: []byte("styles")},
+		"favicon-32x32.png":               {Data: []byte("favicon 32")},
+		"favicon-16x16.png":               {Data: []byte("favicon 16")},
+	}
+
+	app := fiber.New()
+	app.Use("/swagger-ui", static.New("", static.Config{FS: assets}))
+	app.Use(New(Config{SwaggerDistURL: "/swagger-ui"}))
+
+	status, page := getBody(t, app, "/docs")
+	require.Equal(t, fiber.StatusOK, status)
+	require.NotContains(t, page, "unpkg.com")
+
+	for name, file := range assets {
+		assetURL := "/swagger-ui/" + name
+		require.Contains(t, page, `"`+assetURL+`"`)
+
+		status, body := getBody(t, app, assetURL)
+		require.Equal(t, fiber.StatusOK, status, assetURL)
+		require.Equal(t, string(file.Data), body, assetURL)
+	}
+}
+
+func TestOAuth2Callback(t *testing.T) {
+	// Marker from the docui script that hands an OAuth2 login back to Swagger UI
+	const callbackMarker = "window.opener.swaggerUIRedirectOauth2"
+
+	requireCallback := func(t *testing.T, app *fiber.App, target string) {
+		t.Helper()
+
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, target, nil), fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, fiber.StatusOK, resp.StatusCode, target)
+		require.Equal(t, "text/html; charset=utf-8", resp.Header.Get(fiber.HeaderContentType), target)
+		require.Contains(t, string(body), callbackMarker, target)
+	}
+
+	t.Run("Callback page is served", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New())
+
+		requireCallback(t, app, "/docs/oauth2-callback")
+		requireCallback(t, app, "/docs/oauth2-callback?code=abc&state=xyz")
+	})
+
+	t.Run("Default page sends the callback path", func(t *testing.T) {
+		page := docsPage(t, Config{})
+
+		require.Contains(t, page, `oauth2RedirectUrl: '\/docs\/oauth2-callback'`)
+	})
+
+	t.Run("Callback follows BasePath and Path", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{BasePath: "/api/v1", Path: "swagger"}))
+
+		requireCallback(t, app, "/api/v1/swagger/oauth2-callback")
+
+		status, _ := getBody(t, app, "/docs/oauth2-callback")
+		require.Equal(t, fiber.StatusNotFound, status)
+	})
+
+	t.Run("BasePath without a leading slash", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{BasePath: "api"}))
+
+		status, _ := getBody(t, app, "/api/docs")
+		require.Equal(t, fiber.StatusOK, status)
+		requireCallback(t, app, "/api/docs/oauth2-callback")
+	})
+
+	t.Run("Next skips the callback", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{Next: func(fiber.Ctx) bool { return true }}))
+
+		status, _ := getBody(t, app, "/docs/oauth2-callback")
+		require.Equal(t, fiber.StatusNotFound, status)
+	})
+
+	t.Run("Callback with multiple Swagger instances", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{BasePath: "/api/v1"}))
+		app.Use(New(Config{BasePath: "/api/v2"}))
+
+		requireCallback(t, app, "/api/v1/docs/oauth2-callback")
+		requireCallback(t, app, "/api/v2/docs/oauth2-callback")
+	})
+
+	t.Run("Template does not replace the callback page", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{Template: "<p>custom page</p>"}))
+
+		status, page := getBody(t, app, "/docs")
+		require.Equal(t, fiber.StatusOK, status)
+		require.Equal(t, "<p>custom page</p>", page)
+
+		requireCallback(t, app, "/docs/oauth2-callback")
+		_, callback := getBody(t, app, "/docs/oauth2-callback")
+		require.NotContains(t, callback, "custom page")
+	})
+
+	t.Run("OAuth2CallbackURL is sent to the provider and the callback keeps its path", func(t *testing.T) {
+		const callbackURL = "https://api.example.com/docs/oauth2-callback"
+
+		app := fiber.New()
+		app.Use(New(Config{OAuth2CallbackURL: callbackURL}))
+
+		status, page := getBody(t, app, "/docs")
+		require.Equal(t, fiber.StatusOK, status)
+		require.Contains(t, page, `oauth2RedirectUrl: 'https:\/\/api.example.com\/docs\/oauth2-callback'`)
+
+		requireCallback(t, app, "/docs/oauth2-callback")
+
+		page = docsPage(t, Config{OAuth2CallbackURL: callbackURL, Template: "{{ .OAuth2CallbackURL }}"})
+		require.Equal(t, callbackURL, page)
 	})
 }
