@@ -189,11 +189,15 @@ func Run[Deps, Output any](agent *ai.Agent[Deps, Output], config ...RunConfig[De
 // respondJSON writes the default response. A deferred run does not get here:
 // runSupervised fails it with errDeferred.
 func respondJSON[Output any](c fiber.Ctx, result *ai.RunResult[Output]) error {
-	return c.JSON(runResponse[Output]{
+	err := c.JSON(runResponse[Output]{
 		Output:         result.Output,
 		RunID:          result.RunID(),
 		ConversationID: result.ConversationID(),
 	})
+	if err != nil {
+		return newError(err)
+	}
+	return nil
 }
 
 // errDeferred reports a run that stopped for approvals or external tool results.

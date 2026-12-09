@@ -328,6 +328,24 @@ func Test_Run_AgentErrorsAreMappedAndHidden(t *testing.T) {
 	require.Equal(t, fiber.StatusInternalServerError, fiberErr.Code)
 }
 
+func Test_Run_EncodeErrorsAreHidden(t *testing.T) {
+	t.Parallel()
+
+	model := fakes.NewTestModel()
+	model.CustomOutputArgs = json.RawMessage(`{}`)
+
+	var log errorLog
+	app := newApp("/ask", Run(ai.NewAgent[struct{}, unencodable](model)), log.config())
+
+	resp, body := post(t, app, "/ask", runBody)
+	require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+	require.Equal(t, "Internal Server Error", body)
+
+	runErr, ok := errors.AsType[*Error](log.err())
+	require.True(t, ok)
+	require.ErrorContains(t, runErr.Err, "cannot encode the payload")
+}
+
 func Test_Run_UsageLimitIsTooManyRequests(t *testing.T) {
 	t.Parallel()
 
