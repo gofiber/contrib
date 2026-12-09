@@ -8,7 +8,7 @@ id: paseto
 [![Discord](https://img.shields.io/discord/704680098577514527?style=flat&label=%F0%9F%92%AC%20discord&color=00ACD7)](https://gofiber.io/discord)
 ![Test](https://github.com/gofiber/contrib/workflows/Test%20paseto/badge.svg)
 
-PASETO returns a Web Token (PASETO) auth middleware.
+PASETO returns a Web Token (PASETO) auth middleware supporting PASETO v2, v3, and v4 tokens.
 
 - For valid token, it sets the payload data in Ctx.Locals (and in the underlying `context.Context` when `PassLocalsToContext` is enabled) and calls next handler.
 - For invalid token, it returns "401 - Unauthorized" error.
@@ -34,22 +34,34 @@ go get -u github.com/o1egl/paseto
 ```go
 pasetoware.New(config ...pasetoware.Config) func(fiber.Ctx) error
 pasetoware.FromContext(ctx any) interface{}
+pasetoware.CreateToken(key []byte, dataInfo string, duration time.Duration, purpose pasetoware.TokenPurpose) (string, error)
+pasetoware.CreateTokenWithVersion(key []byte, dataInfo string, duration time.Duration, purpose pasetoware.TokenPurpose, version pasetoware.Version, implicit []byte) (string, error)
 ```
 
 `FromContext` accepts a `fiber.Ctx`, `fiber.CustomCtx`, `*fasthttp.RequestCtx`, or a standard `context.Context` (e.g. the value returned by `c.Context()` when `PassLocalsToContext` is enabled).
 
 ## Config
 
-| Property       | Type                            | Description                                                                                                                                                                                             | Default                         |
-|:---------------|:--------------------------------|:--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:--------------------------------|
-| Next           | `func(fiber.Ctx) bool`          | Defines a function to skip this middleware when it returns true.                                                                                                                                        | `nil`                           |
-| SuccessHandler | `func(fiber.Ctx) error`         | SuccessHandler defines a function which is executed for a valid token.                                                                                                                                  | `c.Next()`                      |
-| ErrorHandler   | `func(fiber.Ctx, error) error`  | ErrorHandler defines a function which is executed for an invalid token.                                                                                                                                 | `401 Invalid or expired PASETO` |
-| Validate       | `PayloadValidator`              | Defines a function to validate if payload is valid. Optional. In case payload used is created using `CreateToken` function. If token is created using another function, this function must be provided. | `nil`                           |
-| SymmetricKey   | `[]byte`                        | Secret key to encrypt token. If present the middleware will generate local tokens.                                                                                                                      | `nil`                           |
-| PrivateKey     | `ed25519.PrivateKey`            | Secret key to sign the tokens. If present (along with its `PublicKey`) the middleware will generate public tokens.                                                                                      | `nil`                           |  
-| PublicKey      | `crypto.PublicKey`              | Public key to verify the tokens. If present (along with `PrivateKey`) the middleware will generate public tokens.                                                                                       | `nil`                           |  
-| Extractor      | `Extractor`                     | Extractor defines a function to extract the token from the request.                                                                                                                                     | `FromAuthHeader("Bearer")`      |
+| Property       | Type                           | Description                                                                                                                                                                                                                                   | Default                    |
+|:---------------|:-------------------------------|:----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:---------------------------|
+| Next           | `func(fiber.Ctx) bool`         | Defines a function to skip this middleware when it returns true.                                                                                                                                                                              | `nil`                      |
+| SuccessHandler | `func(fiber.Ctx) error`        | SuccessHandler defines a function which is executed for a valid token.                                                                                                                                                                        | `c.Next()`                 |
+| ErrorHandler   | `func(fiber.Ctx, error) error` | ErrorHandler defines a function which is executed for an invalid token.                                                                                                                                                                       | `401 Invalid or expired PASETO` |
+| Validate       | `PayloadValidator`             | Defines a function to validate if payload is valid. Optional when the token is created with `CreateToken` or `CreateTokenWithVersion`. If created another way, this function must be provided.                                                | `nil`                      |
+| SymmetricKey   | `[]byte`                       | 32-byte secret key to decrypt local tokens (`Version2`, `Version3`, or `Version4`). Cannot be combined with `PublicKey` or `PrivateKey`.                                                                                                      | `nil`                      |
+| PrivateKey     | `ed25519.PrivateKey`           | Required alongside `PublicKey` when validating `Version2` public tokens. Not required for `Version3` or `Version4` middleware verification.                                                                                                   | `nil`                      |
+| PublicKey      | `crypto.PublicKey`             | Public key to verify public tokens. Accepted types: `Version2`: `ed25519.PublicKey` (with `PrivateKey`); `Version3`: `*ecdsa.PublicKey` / `ecdsa.PublicKey` (P-384) or `paseto.V3AsymmetricPublicKey`; `Version4`: `ed25519.PublicKey` / `*ed25519.PublicKey` or `paseto.V4AsymmetricPublicKey`. | `nil`                      |
+| Extractor      | `Extractor`                    | Extractor defines a function to extract the token from the request.                                                                                                                                                                           | `FromAuthHeader("Bearer")` |
+| Version        | `Version`                      | PASETO protocol version to validate: `Version2` (`2`), `Version3` (`3`), or `Version4` (`4`).                                                                                                                                                  | `Version2`                 |
+| Implicit       | `[]byte`                       | Optional implicit assertion bytes for `Version3` and `Version4` tokens. Panics if set with `Version2`.                                                                                                                                        | `nil`                      |
+
+### Key Types by Version
+
+- **Local tokens (`PurposeLocal`):** 32-byte symmetric key for `Version2`, `Version3`, and `Version4`.
+- **Public tokens (`PurposePublic`):**
+  - **`Version2`:** `ed25519.PrivateKey` for signing (`CreateToken` / `CreateTokenWithVersion`); `ed25519.PublicKey` + `ed25519.PrivateKey` in `Config`.
+  - **`Version3`:** P-384 ECDSA private key as a raw 48-byte scalar or PKCS#8 DER-encoded bytes for signing (`CreateTokenWithVersion`); `*ecdsa.PublicKey` / `ecdsa.PublicKey` (P-384) or `aidanwoods.dev/go-paseto`'s `paseto.V3AsymmetricPublicKey` in `Config.PublicKey`.
+  - **`Version4`:** 64-byte `ed25519.PrivateKey` for signing (`CreateTokenWithVersion`); `ed25519.PublicKey`, `*ed25519.PublicKey`, or `aidanwoods.dev/go-paseto`'s `paseto.V4AsymmetricPublicKey` in `Config.PublicKey`.
 
 ## Available Extractors
 
@@ -203,6 +215,59 @@ _Response_
 
 ```text
 Welcome john
+```
+
+### PASETO v4 (Public Token + Implicit Assertion)
+
+```go
+package main
+
+import (
+    "crypto/ed25519"
+    "crypto/rand"
+    "time"
+
+    "github.com/gofiber/fiber/v3"
+
+    pasetoware "github.com/gofiber/contrib/v3/paseto"
+)
+
+var (
+    pubKey, privKey, _ = ed25519.GenerateKey(rand.Reader)
+    implicitAssertion  = []byte("tenant-42")
+)
+
+func main() {
+    app := fiber.New()
+
+    app.Post("/login", func(c fiber.Ctx) error {
+        token, err := pasetoware.CreateTokenWithVersion(
+            privKey,
+            "john",
+            12*time.Hour,
+            pasetoware.PurposePublic,
+            pasetoware.Version4,
+            implicitAssertion,
+        )
+        if err != nil {
+            return c.SendStatus(fiber.StatusInternalServerError)
+        }
+        return c.JSON(fiber.Map{"token": token})
+    })
+
+    apiGroup := app.Group("api", pasetoware.New(pasetoware.Config{
+        PublicKey: pubKey,
+        Version:   pasetoware.Version4,
+        Implicit:  implicitAssertion,
+    }))
+
+    apiGroup.Get("/restricted", func(c fiber.Ctx) error {
+        payload := pasetoware.FromContext(c).(string)
+        return c.SendString("Welcome " + payload)
+    })
+
+    _ = app.Listen(":8088")
+}
 ```
 
 ### SymmetricKey + Custom Validator callback

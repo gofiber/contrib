@@ -5,11 +5,11 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"time"
 
 	"aidanwoods.dev/go-paseto"
-	"github.com/google/uuid"
 	o1eglpaseto "github.com/o1egl/paseto"
 )
 
@@ -24,9 +24,9 @@ const (
 type Version int
 
 const (
-	Version2 Version = iota
-	Version3
-	Version4
+	Version2 Version = 2
+	Version3 Version = 3
+	Version4 Version = 4
 )
 
 var (
@@ -35,6 +35,7 @@ var (
 	ErrDataUnmarshal        = errors.New("can't unmarshal token data to Payload type")
 	ErrUnsupportedPublicKey = errors.New("unsupported public key type for PASETO version")
 	ErrUnsupportedVersion   = errors.New("unsupported PASETO version")
+	ErrImplicitNotSupported = errors.New("implicit assertions are not supported in PASETO v2")
 	pasetoObject            = o1eglpaseto.NewV2()
 )
 
@@ -49,18 +50,29 @@ type PayloadCreator func(key []byte, dataInfo string, duration time.Duration, pu
 
 // CreateToken Create a new v2 Token Payload that will be stored in PASETO
 func CreateToken(key []byte, dataInfo string, duration time.Duration, purpose TokenPurpose) (string, error) {
-	return CreateTokenWithVersion(key, dataInfo, duration, purpose, Version2)
+	return CreateTokenWithVersion(key, dataInfo, duration, purpose, Version2, nil)
 }
 
 // CreateTokenWithVersion creates a new Token Payload for the specified PASETO version (Version2, Version3, or Version4).
 // For Version3 PurposePublic, key may be raw P-384 scalar bytes (48 bytes) or PKCS#8 DER-encoded ECDSA private key bytes.
-func CreateTokenWithVersion(key []byte, dataInfo string, duration time.Duration, purpose TokenPurpose, version Version, implicit ...[]byte) (string, error) {
-	if version == Version2 {
-		payload, err := NewPayload(dataInfo, duration)
-		if err != nil {
-			return "", err
-		}
+// For Version2, implicit must be empty or nil.
+func CreateTokenWithVersion(key []byte, dataInfo string, duration time.Duration, purpose TokenPurpose, version Version, implicit []byte) (string, error) {
+	switch version {
+	case Version2, Version3, Version4:
+	default:
+		return "", ErrUnsupportedVersion
+	}
 
+	if version == Version2 && len(implicit) > 0 {
+		return "", ErrImplicitNotSupported
+	}
+
+	payload, err := NewPayload(dataInfo, duration)
+	if err != nil {
+		return "", err
+	}
+
+	if version == Version2 {
 		switch purpose {
 		case PurposeLocal:
 			return pasetoObject.Encrypt(key, payload, nil)
@@ -71,23 +83,13 @@ func CreateTokenWithVersion(key []byte, dataInfo string, duration time.Duration,
 		}
 	}
 
-	tokenID, err := uuid.NewRandom()
+	claimsJSON, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
-	timeNow := time.Now()
-	tok := paseto.NewToken()
-	tok.SetAudience(pasetoTokenAudience)
-	tok.SetJti(tokenID.String())
-	tok.SetSubject(pasetoTokenSubject)
-	tok.SetIssuedAt(timeNow)
-	tok.SetExpiration(timeNow.Add(duration))
-	tok.SetNotBefore(timeNow)
-	tok.SetString(pasetoTokenField, dataInfo)
-
-	var imp []byte
-	if len(implicit) > 0 {
-		imp = implicit[0]
+	tok, err := paseto.NewTokenFromClaimsJSON(claimsJSON, nil)
+	if err != nil {
+		return "", err
 	}
 
 	switch version {
@@ -97,26 +99,26 @@ func CreateTokenWithVersion(key []byte, dataInfo string, duration time.Duration,
 			if err != nil {
 				return "", err
 			}
-			return tok.V3Sign(sk, imp), nil
+			return tok.V3Sign(sk, implicit), nil
 		}
 		symKey, err := paseto.V3SymmetricKeyFromBytes(key)
 		if err != nil {
 			return "", err
 		}
-		return tok.V3Encrypt(symKey, imp), nil
+		return tok.V3Encrypt(symKey, implicit), nil
 	case Version4:
 		if purpose == PurposePublic {
 			sk, err := paseto.NewV4AsymmetricSecretKeyFromBytes(key)
 			if err != nil {
 				return "", err
 			}
-			return tok.V4Sign(sk, imp), nil
+			return tok.V4Sign(sk, implicit), nil
 		}
 		symKey, err := paseto.V4SymmetricKeyFromBytes(key)
 		if err != nil {
 			return "", err
 		}
-		return tok.V4Encrypt(symKey, imp), nil
+		return tok.V4Encrypt(symKey, implicit), nil
 	default:
 		return "", ErrUnsupportedVersion
 	}
@@ -145,21 +147,13 @@ func decryptToken(config Config, token string) ([]byte, error) {
 		}
 		return outData, nil
 	case Version3:
-		symKey, err := paseto.V3SymmetricKeyFromBytes(config.SymmetricKey)
-		if err != nil {
-			return nil, err
-		}
-		tok, err := paseto.NewParserWithoutExpiryCheck().ParseV3Local(symKey, token, config.Implicit)
+		tok, err := paseto.NewParserWithoutExpiryCheck().ParseV3Local(config.v3SymKey, token, config.Implicit)
 		if err != nil {
 			return nil, err
 		}
 		return tok.ClaimsJSON(), nil
 	case Version4:
-		symKey, err := paseto.V4SymmetricKeyFromBytes(config.SymmetricKey)
-		if err != nil {
-			return nil, err
-		}
-		tok, err := paseto.NewParserWithoutExpiryCheck().ParseV4Local(symKey, token, config.Implicit)
+		tok, err := paseto.NewParserWithoutExpiryCheck().ParseV4Local(config.v4SymKey, token, config.Implicit)
 		if err != nil {
 			return nil, err
 		}
@@ -178,21 +172,13 @@ func verifyToken(config Config, token string) ([]byte, error) {
 		}
 		return outData, nil
 	case Version3:
-		pubKey, err := toV3PublicKey(config.PublicKey)
-		if err != nil {
-			return nil, err
-		}
-		tok, err := paseto.NewParserWithoutExpiryCheck().ParseV3Public(pubKey, token, config.Implicit)
+		tok, err := paseto.NewParserWithoutExpiryCheck().ParseV3Public(config.v3PubKey, token, config.Implicit)
 		if err != nil {
 			return nil, err
 		}
 		return tok.ClaimsJSON(), nil
 	case Version4:
-		pubKey, err := toV4PublicKey(config.PublicKey)
-		if err != nil {
-			return nil, err
-		}
-		tok, err := paseto.NewParserWithoutExpiryCheck().ParseV4Public(pubKey, token, config.Implicit)
+		tok, err := paseto.NewParserWithoutExpiryCheck().ParseV4Public(config.v4PubKey, token, config.Implicit)
 		if err != nil {
 			return nil, err
 		}
@@ -205,13 +191,24 @@ func verifyToken(config Config, token string) ([]byte, error) {
 func toV3PublicKey(key any) (paseto.V3AsymmetricPublicKey, error) {
 	switch k := key.(type) {
 	case paseto.V3AsymmetricPublicKey:
+		if k == (paseto.V3AsymmetricPublicKey{}) {
+			return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
+		}
 		return k, nil
+	case *paseto.V3AsymmetricPublicKey:
+		if k == nil || *k == (paseto.V3AsymmetricPublicKey{}) {
+			return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
+		}
+		return *k, nil
 	case *ecdsa.PublicKey:
-		if k == nil {
+		if k == nil || k.X == nil || k.Y == nil {
 			return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
 		}
 		return paseto.NewV3AsymmetricPublicKeyFromEcdsa(*k)
 	case ecdsa.PublicKey:
+		if k.X == nil || k.Y == nil {
+			return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
+		}
 		return paseto.NewV3AsymmetricPublicKeyFromEcdsa(k)
 	default:
 		return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
@@ -221,7 +218,12 @@ func toV3PublicKey(key any) (paseto.V3AsymmetricPublicKey, error) {
 func toV4PublicKey(key any) (paseto.V4AsymmetricPublicKey, error) {
 	switch k := key.(type) {
 	case paseto.V4AsymmetricPublicKey:
-		return k, nil
+		return paseto.NewV4AsymmetricPublicKeyFromBytes(k.ExportBytes())
+	case *paseto.V4AsymmetricPublicKey:
+		if k == nil {
+			return paseto.V4AsymmetricPublicKey{}, ErrUnsupportedPublicKey
+		}
+		return paseto.NewV4AsymmetricPublicKeyFromBytes(k.ExportBytes())
 	case ed25519.PublicKey:
 		return paseto.NewV4AsymmetricPublicKeyFromEd25519(k)
 	case *ed25519.PublicKey:
