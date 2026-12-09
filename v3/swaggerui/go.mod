@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/go-openapi/runtime/server-middleware v0.33.5
-	github.com/gofiber/fiber/v3 v3.7.0
+	github.com/gofiber/fiber/v3 v3.7.1-0.20261208234907-af9f7f560acf
 	github.com/stretchr/testify v1.12.1
 	gopkg.in/yaml.v3 v3.0.1
 )
