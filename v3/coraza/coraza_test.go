@@ -660,7 +660,8 @@ SecRule ARGS_POST "@contains ../" "id:1001,phase:2,deny,status:403"`
 		{"quoted-printable note closing the re-serialized form", "multipart/form-data; boundary=A", qpNote("hello=0D=0A--A--=0D=0A") + phpUpload + "--A--\r\n", true, http.StatusBadRequest},
 		{"control: one boundary parameter", "multipart/form-data; boundary=A", boundaryB, false, http.StatusForbidden},
 		{"duplicate boundary parameter", "multipart/form-data; boundary=A; boundary*=utf-8''B", boundaryB, false, http.StatusBadRequest},
-		{"control: quoted boundary* parameter", "multipart/form-data; boundary=A; boundary*=\"utf-8';'A\"", boundaryNested, false, http.StatusForbidden},
+		// fasthttp reads no boundary once a boundary* parameter is present, so handlers cannot read this form either.
+		{"quoted boundary* parameter", "multipart/form-data; boundary=A; boundary*=\"utf-8';'A\"", boundaryNested, false, http.StatusBadRequest},
 		{"boundary* parameter", "multipart/form-data; boundary=A; boundary*=\u00a0\"utf-8';'A\"", boundaryNested, false, http.StatusBadRequest},
 		{"pre-parsed boundary* parameter", "multipart/form-data; boundary=A; boundary*=\u00a0\"utf-8';'A\"", boundaryNested, true, http.StatusBadRequest},
 		{"control: plain field", "multipart/form-data; boundary=A", part(`name="folder"`, "../../etc") + "--A--\r\n", false, http.StatusForbidden},
