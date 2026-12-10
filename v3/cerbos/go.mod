@@ -3,7 +3,7 @@ module github.com/gofiber/contrib/v3/cerbos
 go 1.26.11
 
 require (
-	github.com/cerbos/cerbos-sdk-go v0.4.3
+	github.com/cerbos/cerbos-sdk-go v0.4.6
 	github.com/gofiber/fiber/v3 v3.7.0
 	github.com/stretchr/testify v1.12.1
 	github.com/testcontainers/testcontainers-go v0.45.0
@@ -49,7 +49,7 @@ require (
 	github.com/gofiber/utils/v2 v2.6.6 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3 // indirect
+	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.4 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.34.0 // indirect
 	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
 	github.com/hashicorp/go-retryablehttp v0.7.8 // indirect
