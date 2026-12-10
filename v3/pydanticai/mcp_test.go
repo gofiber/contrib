@@ -293,26 +293,53 @@ func Test_MCP_ToolsActOnBehalfOfTheUser(t *testing.T) {
 func Test_MCP_CredentialsStayWithTheServer(t *testing.T) {
 	t.Parallel()
 
-	catalog := newMCPCatalog(t)
-	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, catalog.URL, http.StatusTemporaryRedirect)
-	}))
-	t.Cleanup(redirect.Close)
+	// redirected runs an agent whose MCP server redirects every request to another origin.
+	redirected := func(t *testing.T, client *http.Client) (*mcpCatalog, string) {
+		t.Helper()
+		catalog := newMCPCatalog(t)
+		redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, catalog.URL, http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(redirect.Close)
 
-	agent := ai.NewAgent[struct{}, string](fakes.NewTestModel())
-	agent.AddToolset(aimcp.NewHTTPToolset[struct{}](aimcp.HTTPToolsetConfig{
-		URL:     redirect.URL,
-		Headers: map[string]string{"Authorization": "Bearer secret"},
-	}, aimcp.WithID("catalog")))
+		agent := ai.NewAgent[struct{}, string](fakes.NewTestModel())
+		agent.AddToolset(aimcp.NewHTTPToolset[struct{}](aimcp.HTTPToolsetConfig{
+			URL:     redirect.URL,
+			Headers: map[string]string{"Authorization": "Bearer secret"},
+			Client:  client,
+		}, aimcp.WithID("catalog")))
 
-	_, body := post(t, newApp("/agui", AGUI(agent)), "/agui", aguiBody)
-	require.Equal(t, []string{"search", "weather"}, toolCallNames(aguiEvents(t, body)), "the redirect was followed")
-
-	requests := catalog.authorizations()
-	require.NotEmpty(t, requests)
-	for _, authorization := range requests {
-		require.Empty(t, authorization, "the other origin got the credentials")
+		_, body := post(t, newApp("/agui", AGUI(agent)), "/agui", aguiBody)
+		return catalog, body
 	}
+
+	// By default the MCP SDK follows a redirect only within the origin of the request.
+	t.Run("the redirect is not followed", func(t *testing.T) {
+		t.Parallel()
+
+		catalog, body := redirected(t, nil)
+		require.Empty(t, toolCallNames(aguiEvents(t, body)), "the redirect was followed")
+		require.Empty(t, catalog.authorizations(), "the other origin got a request")
+	})
+
+	// A client that follows every redirect still sends the headers only to the origin of the toolset.
+	t.Run("a client that follows the redirect", func(t *testing.T) {
+		t.Parallel()
+
+		catalog, body := redirected(t, &http.Client{CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}})
+		require.Equal(t, []string{"search", "weather"}, toolCallNames(aguiEvents(t, body)), "the redirect was followed")
+
+		requests := catalog.authorizations()
+		require.NotEmpty(t, requests)
+		for _, authorization := range requests {
+			require.Empty(t, authorization, "the other origin got the credentials")
+		}
+	})
 }
 
 func Test_MCP_ASessionThatAllRequestsShare(t *testing.T) {
