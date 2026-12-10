@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"iter"
-	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -60,8 +58,9 @@ type StreamConfig[Deps, A any] struct {
 
 	// OnClose is called once when the stream is over, with the dependencies of the
 	// run. err is nil for a normal end, otherwise the agent error, the context error
-	// of Timeout or the write error of a client that left. The end of the response
-	// waits for it, so keep it short. A panic in it is logged and recovered.
+	// of Timeout or the write error of a client that left, sse.ErrWriteTimeout for
+	// one that stopped reading. The end of the response waits for it, so keep it
+	// short. A panic in it is logged and recovered.
 	//
 	// A request that the handler turns away, which it answers with an error status
 	// instead of a stream, gets neither OnClose nor OnRunEnd. Every stream that it set
@@ -87,8 +86,9 @@ type StreamConfig[Deps, A any] struct {
 	Adapter A
 
 	// Timeout bounds the duration of one run: when it elapses the run is canceled
-	// and the stream ends, and a client that stopped reading has its connection
-	// closed 5 seconds later. The deadline of the request context does not apply.
+	// and the stream ends. The deadline of the request context does not apply. A
+	// client that keeps its connection open without reading has it closed once a
+	// write to it has been blocked for 5 seconds, which ends the run as well.
 	//
 	// Optional. Default: 0 (no timeout)
 	Timeout time.Duration
@@ -111,8 +111,8 @@ type StreamConfig[Deps, A any] struct {
 	// Optional. Default: false
 	CancelOnShutdown bool
 
-	// grace overrides streamEndGrace; tests shorten it.
-	grace time.Duration
+	// writeTimeout overrides streamWriteTimeout; tests shorten it.
+	writeTimeout time.Duration
 }
 
 // AGUIConfig is the StreamConfig of AGUI, with an agui.Config as Adapter.
@@ -429,7 +429,10 @@ func relay[E, Deps any](
 	}
 }
 
-const streamEndGrace = 5 * time.Second
+// streamWriteTimeout bounds a write of a stream to its client. A client that keeps its
+// connection open without reading makes the write block instead of fail, which holds
+// the run and the connection until TCP gives up.
+const streamWriteTimeout = 5 * time.Second
 
 // serveStream sends what serve writes as a server-sent events response for a run
 // it supervises. The context of serve ends when a write fails, the client is gone,
@@ -443,280 +446,97 @@ func serveStream[Deps, A any](
 ) error {
 	// A request that a middleware gave up on is never answered, so run nothing. Whoever
 	// still answers it reads the status of the context error, as from Run.
-	if err := context.Cause(c.Context()); err != nil {
+	parent := c.Context()
+	if err := context.Cause(parent); err != nil {
 		return newError(err)
 	}
 
 	// The run outlives the handler: keep the request values, not its cancellation.
-	run, options := supervise(context.WithoutCancel(c.Context()), supervision[Deps]{
+	run, options := supervise(context.WithoutCancel(parent), supervision[Deps]{
 		Deps:     deps,
 		OnRunEnd: opts.OnRunEnd,
 		Timeout:  opts.Timeout,
 		Shutdown: shutdownSignal(c, opts.CancelOnShutdown),
 	}, options)
-	hold := newRequestHold(c, c.RequestCtx().Conn(), run, cmp.Or(opts.grace, streamEndGrace), func(err error) {
+	end := newStreamEnd(run, func(err error) {
 		if opts.OnClose != nil {
 			safely("OnClose", func() { opts.OnClose(deps, err) })
 		}
 	})
-	// fasthttp closes the user values of a request once it is done with the response,
-	// which is later than the Close of the body when a compressor reads it.
-	c.RequestCtx().SetUserValue(responseDoneKey{}, responseDone{hold})
 	config := sse.Config{
 		HeartbeatInterval: heartbeatInterval(opts.HeartbeatInterval),
 		DisableHeartbeat:  opts.DisableHeartbeat,
+		WriteTimeout:      cmp.Or(opts.writeTimeout, streamWriteTimeout),
 		Handler: func(_ fiber.Ctx, stream *sse.Stream) error {
-			hold.started.Store(true)
 			err := serve(stream.Context(), run, options, func(data []byte) error {
 				// Safe: Event writes the string before it returns.
 				return stream.Event(sse.Event{Data: utils.UnsafeString(data)})
 			})
 			// The verdict of serve is the end of the stream: the sse middleware would report
 			// a heartbeat that failed after the last event of a run that completed.
-			hold.streamEnded(err)
+			end.streamEnded(err)
 			return err
 		},
-		OnClose: func(_ fiber.Ctx, err error) { hold.streamEnded(err) },
+		OnClose: func(_ fiber.Ctx, err error) { end.release(err) },
+		// A middleware or the error handler replaced the response, so the run never starts.
+		OnDiscard: func(fiber.Ctx) { end.release(errStreamFailed) },
 	}
-	return sse.New(config)(hold)
-}
-
-// supervised is the run that a hold serves: a supervisedRun, or the fake of a test.
-type supervised interface {
-	Context() context.Context
-	// AfterExpiry calls fn once when the server ends the run, not when it is canceled.
-	AfterExpiry(fn func()) (stop func() bool)
-	Cancel()
-	End(err error)
-}
-
-// requestHold is the fiber.Ctx that sse writes to. It holds the request until the
-// run has ended, as fasthttp reuses a request once its connection is done with
-// it, and closes the connection of a client that stopped reading.
-type requestHold struct {
-	fiber.Ctx
-
-	run      supervised
-	onClose  func(err error)
-	ended    chan error
-	released sync.Once
-	// started is set when the handler of the stream runs. The sse middleware starts it
-	// with the first read of the body, so a body that is closed unread never runs it.
-	started atomic.Bool
-
-	// conn is the connection of the request, taken while the handler runs.
-	conn net.Conn
-	// base is the origin of writing. Its monotonic clock reading keeps a step of the
-	// wall clock, as an NTP correction or a restored snapshot, from changing how long
-	// a write has been blocked.
-	base time.Time
-	// writing is when fasthttp started the write it is in, in ns since base plus one;
-	// 0 if none.
-	writing atomic.Int64
-	// taken is set once fasthttp reads or closes the body, which it never does for a
-	// response that it drops.
-	taken atomic.Bool
-
-	grace time.Duration
-
-	mu sync.Mutex
-	// done is set by finish: the connection is left alone.
-	done  bool
-	check *time.Timer
-
-	// stopExpiry stops the call to expire once fasthttp is done: it would only
-	// start a goroutine.
-	stopExpiry func() bool
-}
-
-func newRequestHold(c fiber.Ctx, conn net.Conn, run supervised, grace time.Duration, onClose func(err error)) *requestHold {
-	h := &requestHold{
-		Ctx:     c,
-		run:     run,
-		onClose: onClose,
-		ended:   make(chan error, 1),
-		conn:    conn,
-		base:    time.Now(),
-		grace:   grace,
-	}
-	h.stopExpiry = run.AfterExpiry(h.expire)
-	return h
-}
-
-// stamp is the value of writing for a write that starts now.
-func (h *requestHold) stamp() int64 { return int64(time.Since(h.base)) + 1 }
-
-// streamEnded reports why the stream ended, the first time.
-func (h *requestHold) streamEnded(err error) {
-	select {
-	case h.ended <- err:
-	default:
-	}
-}
-
-// release cancels the run if it is still going, waits for it and reports its end,
-// once.
-func (h *requestHold) release() {
-	h.released.Do(func() {
-		var err error
-		select {
-		case err = <-h.ended:
-			// The run is over, but fasthttp may still be writing its end, which Timeout
-			// and a shutdown give a grace for: finish cancels the run.
-		default:
-			h.run.Cancel()
-			err = <-h.ended
-		}
-		h.run.End(err)
-		h.onClose(err)
-	})
-}
-
-// expire looks for a client that stopped reading: its blocked write only fails
-// when TCP gives up.
-func (h *requestHold) expire() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.done || h.conn == nil {
-		return
-	}
-	h.check = time.AfterFunc(h.grace, h.cut)
-}
-
-// cut closes the connection if a write has been blocked for the grace.
-func (h *requestHold) cut() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.done {
-		return
-	}
-	if !h.taken.Load() {
-		// A grace after the server ended the run, fasthttp has neither read nor closed the
-		// body, and may never do: it drops the response of a request that a middleware
-		// answered for, as timeout does. Nothing is written, so the run lets go of its
-		// timers, and no check follows unless fasthttp reads the body after all: see resume.
-		h.run.Cancel()
-		return
-	}
-	next := h.grace
-	if since := h.writing.Load(); since != 0 {
-		blocked := time.Since(h.base) - time.Duration(since-1)
-		if blocked >= h.grace {
-			_ = h.conn.Close()
-			return
-		}
-		next -= blocked
-	}
-	h.check.Reset(next)
-}
-
-// finish is called once nothing of the stream is written any more: fasthttp is done
-// with the response, or the stream never started. Nothing is left to cut, and the
-// run lets go of its timers.
-func (h *requestHold) finish() {
-	h.stopExpiry()
-	h.mu.Lock()
-	h.done = true
-	if h.check != nil {
-		h.check.Stop()
-	}
-	h.mu.Unlock()
-	h.run.Cancel()
-}
-
-// resume takes up the check that cut gave up for a body that fasthttp had not taken:
-// it reads the body now, so a client that stops reading is cut after all.
-func (h *requestHold) resume() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.check != nil {
-		h.check.Reset(h.grace)
-	}
-}
-
-type responseDoneKey struct{}
-
-// responseDone is stored in the request, which fasthttp resets after it wrote the
-// response, or could not, and closes the values of that implement io.Closer.
-type responseDone struct{ hold *requestHold }
-
-func (d responseDone) Close() error {
-	d.hold.finish()
-	return nil
-}
-
-// Context is the context of the run, which sse derives the stream context from.
-func (h *requestHold) Context() context.Context { return h.run.Context() }
-
-// SendStream is how the sse middleware sends its stream, which starts with the
-// first read of the body: the response is the hold's from here on.
-func (h *requestHold) SendStream(stream io.Reader, size ...int) error {
-	inner, ok := stream.(io.ReadCloser)
-	if !ok {
-		inner = io.NopCloser(stream)
-	}
-	body := &holdingBody{ReadCloser: inner, hold: h}
-	err := h.Ctx.SendStream(body, size...)
+	// sse derives the context of the stream from that of the request: make it the run's.
+	c.SetContext(run.Context())
+	err := sse.New(config)(c)
+	c.SetContext(parent)
 	// A middleware gave up on the request while the stream was set up: it is answered as
-	// in serveStream. The stream is taken back, and as it never started, there is no end
-	// of it to report.
-	if cause := context.Cause(h.Ctx.Context()); err == nil && cause != nil {
-		body.discard()
-		h.Ctx.Response().ResetBody()
-		h.finish()
+	// above. The stream is taken back, and as it never started, there is no end of it to report.
+	if cause := context.Cause(parent); err == nil && cause != nil {
+		end.quiet.Store(true)
+		c.Response().ResetBody()
 		return newError(cause)
 	}
 	return err
 }
 
-type holdingBody struct {
-	io.ReadCloser
-	hold *requestHold
-
-	closing  sync.Once
-	closeErr error
+// supervised is the run whose end a stream reports: a supervisedRun, or the fake of a test.
+type supervised interface {
+	Cancel()
+	End(err error)
 }
 
-// discard closes the stream of a response that is not sent after all, without an end
-// of it to report. Whatever closes the body later finds it closed.
-func (b *holdingBody) discard() {
-	b.closing.Do(func() { b.closeErr = b.ReadCloser.Close() })
+// streamEnd reports the end of a stream once: to OnRunEnd and then to OnClose, with
+// the first verdict of the stream.
+type streamEnd struct {
+	run      supervised
+	onClose  func(err error)
+	verdict  chan error
+	released sync.Once
+	// quiet is set for a stream that the handler takes back, as it answers the request
+	// with an error status instead: it reports nothing.
+	quiet atomic.Bool
 }
 
-func (b *holdingBody) Read(p []byte) (int, error) {
-	if !b.hold.taken.Swap(true) {
-		b.hold.resume()
+func newStreamEnd(run supervised, onClose func(err error)) *streamEnd {
+	return &streamEnd{run: run, onClose: onClose, verdict: make(chan error, 1)}
+}
+
+// streamEnded records why the stream ended, the first time.
+func (e *streamEnd) streamEnded(err error) {
+	select {
+	case e.verdict <- err:
+	default:
 	}
-	b.hold.writing.Store(0)
-	n, err := b.ReadCloser.Read(p)
-	if n > 0 {
-		b.hold.writing.Store(b.hold.stamp())
-	}
-	return n, err
 }
 
-// Close ends the stream. It does not return before the run has ended.
-func (b *holdingBody) Close() error {
-	b.closing.Do(func() {
-		b.hold.taken.Store(true)
-		// The callbacks of release are not a write to the client.
-		b.hold.writing.Store(0)
-		b.closeErr = b.ReadCloser.Close()
-		if !b.hold.started.Load() {
-			// Closing waited for a stream that started: this one never will, and nothing of
-			// it is written. So nothing is left to look after, and what replaced the response
-			// may never be done with it: fasthttp abandons a request that a middleware
-			// answered for, as timeout does.
-			b.hold.streamEnded(errStreamFailed)
-			b.hold.release()
-			b.hold.finish()
-			return
+// release reports the end of the stream once, with the first verdict, err if there is
+// none yet, and lets the run go of its timers. sse calls it once Handler has returned,
+// or instead of Handler for a stream that is never sent, and the end of the response
+// waits for it.
+func (e *streamEnd) release(err error) {
+	e.streamEnded(err)
+	e.released.Do(func() {
+		err := <-e.verdict
+		if !e.quiet.Load() {
+			e.run.End(err)
+			e.onClose(err)
 		}
-		b.hold.release()
-		// fasthttp calls Close when it has read the stream or cannot write it, and a
-		// compressor when it has read it, while the server may still be writing what it
-		// compressed. The rest of the response is being written until fasthttp is done.
-		b.hold.writing.Store(b.hold.stamp())
+		e.run.Cancel()
 	})
-	return b.closeErr
 }

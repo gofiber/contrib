@@ -542,10 +542,9 @@ type supervisedRun[Deps any] struct {
 	panicked atomic.Pointer[error]
 	ended    sync.Once
 
-	ctx     context.Context
-	cancel  context.CancelCauseFunc
-	stop    context.CancelFunc
-	expires bool
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	stop   context.CancelFunc
 }
 
 // supervise starts to supervise a run and returns it with the options that run the
@@ -554,7 +553,7 @@ type supervisedRun[Deps any] struct {
 func supervise[Deps any](
 	parent context.Context, cfg supervision[Deps], options []ai.RunOption,
 ) (*supervisedRun[Deps], []ai.RunOption) {
-	r := &supervisedRun[Deps]{deps: cfg.Deps, onRunEnd: cfg.OnRunEnd, expires: cfg.Timeout > 0 || cfg.Shutdown != nil}
+	r := &supervisedRun[Deps]{deps: cfg.Deps, onRunEnd: cfg.OnRunEnd}
 	// Each context layer costs the agent, which records every context it is given, so
 	// make only the layers that the run needs.
 	ctx := parent
@@ -581,23 +580,6 @@ func awaitShutdown(ctx context.Context, cancel context.CancelCauseFunc, shutdown
 
 // Context is the context of the run: canceled, timed out or shut down.
 func (r *supervisedRun[Deps]) Context() context.Context { return r.ctx }
-
-// AfterExpiry calls fn once, on its own goroutine, when the server ends the run (a
-// deadline passed or it shut down), not when the run is canceled. The returned
-// function stops the call.
-func (r *supervisedRun[Deps]) AfterExpiry(fn func()) (stop func() bool) {
-	if !r.expires {
-		return notStopped
-	}
-	return context.AfterFunc(r.ctx, func() {
-		cause := context.Cause(r.ctx)
-		if errors.Is(cause, errShutdown) || errors.Is(cause, context.DeadlineExceeded) {
-			fn()
-		}
-	})
-}
-
-func notStopped() bool { return false }
 
 // Failure returns the error that a run which failed with err reports, and whether
 // a panic of a tool is why: it outranks the error that it caused. A panic that the
