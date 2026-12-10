@@ -5,7 +5,7 @@ go 1.26.10
 require (
 	github.com/gofiber/fiber/v3 v3.7.0
 	github.com/gofiber/utils/v2 v2.6.6
-	github.com/open-policy-agent/opa v1.23.1
+	github.com/open-policy-agent/opa v1.23.2
 	github.com/stretchr/testify v1.12.1
 )
 
