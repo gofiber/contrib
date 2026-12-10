@@ -3756,6 +3756,9 @@ func Test_serveStream_ARequestThatAMiddlewareGaveUpOnWhileTheStreamWasSetUp(t *t
 	response := &c.RequestCtx().Response
 	require.False(t, response.IsBodyStream(), "nothing is sent")
 	require.Empty(t, response.Body())
+	require.NotEqual(t, fiber.MIMETextEventStream, string(response.Header.ContentType()), "the answer is not an event stream")
+	require.Empty(t, response.Header.Peek(fiber.HeaderCacheControl))
+	require.Empty(t, response.Header.Peek("X-Accel-Buffering"))
 }
 
 // serveTestStream answers c with the stream that serve writes, as AGUI and Vercel do

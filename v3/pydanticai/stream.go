@@ -59,8 +59,10 @@ type StreamConfig[Deps, A any] struct {
 	// OnClose is called once when the stream is over, with the dependencies of the
 	// run. err is nil for a normal end, otherwise the agent error, the context error
 	// of Timeout or the write error of a client that left, sse.ErrWriteTimeout for
-	// one that stopped reading. The end of the response waits for it, so keep it
-	// short. A panic in it is logged and recovered.
+	// one that stopped reading while the run went on. A run that completed before what
+	// it wrote last reached the client reports nil, even if that write is cut later.
+	// The end of the response waits for it, so keep it short. A panic in it is logged
+	// and recovered.
 	//
 	// A request that the handler turns away, which it answers with an error status
 	// instead of a stream, gets neither OnClose nor OnRunEnd. Every stream that it set
@@ -88,7 +90,8 @@ type StreamConfig[Deps, A any] struct {
 	// Timeout bounds the duration of one run: when it elapses the run is canceled
 	// and the stream ends. The deadline of the request context does not apply. A
 	// client that keeps its connection open without reading has it closed once a
-	// write to it has been blocked for 5 seconds, which ends the run as well.
+	// write to it has been blocked for 5 seconds, which ends the run as well if it
+	// is still going.
 	//
 	// Optional. Default: 0 (no timeout)
 	Timeout time.Duration
@@ -490,6 +493,10 @@ func serveStream[Deps, A any](
 	if cause := context.Cause(parent); err == nil && cause != nil {
 		end.quiet.Store(true)
 		c.Response().ResetBody()
+		// Nor is the answer an event stream: the error handler sets the headers of its own.
+		for _, header := range [...]string{fiber.HeaderContentType, fiber.HeaderCacheControl, "X-Accel-Buffering"} {
+			c.Response().Header.Del(header)
+		}
 		return newError(cause)
 	}
 	return err
