@@ -502,9 +502,12 @@ func serveStream[Deps, A any](
 		// A middleware or the error handler replaced the response, so the run never starts.
 		OnDiscard: func(fiber.Ctx) { end.release(errStreamFailed) },
 	}
-	// sse sets Cache-Control: a stream taken back below answers with the one a middleware set
-	// before. Copied, as Set reuses the bytes.
-	cacheControl := string(c.Response().Header.Peek(fiber.HeaderCacheControl))
+	// sse sets Cache-Control: a stream taken back below answers with what a middleware set
+	// before, every line of it. Copied, as Set reuses the bytes.
+	var cacheControl []string
+	for _, value := range c.Response().Header.PeekAll(fiber.HeaderCacheControl) {
+		cacheControl = append(cacheControl, string(value))
+	}
 	// sse derives the context of the stream from that of the request: make it the run's.
 	c.SetContext(run.Context())
 	err := sse.New(config)(c)
@@ -517,10 +520,9 @@ func serveStream[Deps, A any](
 		// Nor is the answer an event stream: the error handler sets the headers of its own.
 		c.Response().Header.Del(fiber.HeaderContentType)
 		c.Response().Header.Del("X-Accel-Buffering")
-		if cacheControl != "" {
-			c.Response().Header.Set(fiber.HeaderCacheControl, cacheControl)
-		} else {
-			c.Response().Header.Del(fiber.HeaderCacheControl)
+		c.Response().Header.Del(fiber.HeaderCacheControl)
+		for _, value := range cacheControl {
+			c.Response().Header.Add(fiber.HeaderCacheControl, value)
 		}
 		return newError(cause)
 	}

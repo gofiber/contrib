@@ -3194,6 +3194,32 @@ func Test_ARequestCtxWithoutAServer(t *testing.T) {
 	}
 }
 
+// A RequestCtx built with Init, as an adaptor of net/http builds one, has a connection whose
+// write deadline cannot be set: the stream is served without the cut.
+func Test_ARequestCtxBuiltWithInit(t *testing.T) {
+	t.Parallel()
+
+	closed := make(chan error, 1)
+	app := newApp("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
+		OnClose: func(_ struct{}, err error) { closed <- err },
+	}))
+	var request fasthttp.Request
+	request.Header.SetMethod(fiber.MethodPost)
+	request.SetRequestURI("/agui")
+	request.Header.SetContentType(fiber.MIMEApplicationJSON)
+	request.SetBodyString(aguiBody)
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init(&request, nil, nil)
+
+	require.NotPanics(t, func() { app.Handler()(ctx) })
+	require.Equal(t, fiber.StatusOK, ctx.Response.StatusCode())
+	var body string
+	require.NotPanics(t, func() { body = string(ctx.Response.Body()) }, "the stream set a write deadline")
+	events := aguiEvents(t, body)
+	require.Equal(t, agui.EventRunFinished, events[len(events)-1].Type)
+	require.NoError(t, receive(t, closed, "OnClose"))
+}
+
 // app.Test hands the body over once the handler is done, so these tests use a real socket.
 
 func listen(t *testing.T, app *fiber.App) string {
@@ -3749,8 +3775,13 @@ func (c *gaveUpWhileSetUp) Err() error {
 func Test_serveStream_ARequestThatAMiddlewareGaveUpOnWhileTheStreamWasSetUp(t *testing.T) {
 	t.Parallel()
 
-	// The Cache-Control that a middleware set before goes out with the error, and none if none did.
-	for name, cacheControl := range map[string]string{"no Cache-Control": "", "the Cache-Control of a middleware": "no-store"} {
+	// The Cache-Control that a middleware set before goes out with the error, every line of it, and
+	// none if none did.
+	for name, cacheControl := range map[string][]string{
+		"no Cache-Control":                    nil,
+		"the Cache-Control of a middleware":   {"no-store"},
+		"Cache-Control on more than one line": {"private", "no-store"},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -3758,8 +3789,8 @@ func Test_serveStream_ARequestThatAMiddlewareGaveUpOnWhileTheStreamWasSetUp(t *t
 			c := app.AcquireCtx(new(fasthttp.RequestCtx))
 			t.Cleanup(func() { app.ReleaseCtx(c) })
 			c.SetContext(&gaveUpWhileSetUp{Context: context.Background()})
-			if cacheControl != "" {
-				c.Set(fiber.HeaderCacheControl, cacheControl)
+			for _, value := range cacheControl {
+				c.Response().Header.Add(fiber.HeaderCacheControl, value)
 			}
 			cfg := StreamConfig[struct{}, struct{}]{
 				OnRunEnd: func(struct{}, *ai.RunInfo, error) { t.Error("OnRunEnd was called for a stream that was taken back") },
@@ -3777,7 +3808,11 @@ func Test_serveStream_ARequestThatAMiddlewareGaveUpOnWhileTheStreamWasSetUp(t *t
 			require.False(t, response.IsBodyStream(), "nothing is sent")
 			require.Empty(t, response.Body())
 			require.NotEqual(t, fiber.MIMETextEventStream, string(response.Header.ContentType()), "the answer is not an event stream")
-			require.Equal(t, cacheControl, string(response.Header.Peek(fiber.HeaderCacheControl)))
+			var sent []string
+			for _, value := range response.Header.PeekAll(fiber.HeaderCacheControl) {
+				sent = append(sent, string(value))
+			}
+			require.Equal(t, cacheControl, sent)
 			require.Empty(t, response.Header.Peek("X-Accel-Buffering"))
 		})
 	}
