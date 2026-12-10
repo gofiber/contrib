@@ -98,8 +98,9 @@ type StreamConfig[Deps, A any] struct {
 	// run as well if it is still going, with sse.ErrWriteTimeout. Waiting for the
 	// next event does not count. A negative value turns the cut off: the deadline
 	// of fiber.Config.WriteTimeout then applies to the stream as to any response,
-	// and the first write after it fails and ends the stream. Timeout bounds the
-	// run itself.
+	// and the first write after it fails and ends the stream. Without that deadline,
+	// a write to a client that stopped reading stays blocked, and neither Timeout
+	// nor a shutdown ends the stream. Timeout bounds the run itself.
 	//
 	// Optional. Default: 5 * time.Second
 	WriteTimeout time.Duration
