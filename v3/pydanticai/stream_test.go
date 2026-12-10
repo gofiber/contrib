@@ -3114,10 +3114,11 @@ func Test_CancelOnShutdownDoesNotWaitForAClientThatStoppedReading(t *testing.T) 
 
 	closed := make(chan error, 1)
 	app := fiber.New()
-	app.Post("/agui", AGUI(talkativeAgent(), withWriteTimeout(AGUIConfig[struct{}]{
+	app.Post("/agui", AGUI(talkativeAgent(), AGUIConfig[struct{}]{
 		CancelOnShutdown: true,
+		WriteTimeout:     time.Second,
 		OnClose:          func(_ struct{}, err error) { closed <- err },
-	}, time.Second)))
+	}))
 
 	postAndStopReading(t, app, "/agui", aguiBody)
 	time.Sleep(300 * time.Millisecond) // the writes to the client block, for less than the write timeout
@@ -3394,10 +3395,11 @@ func Test_ARewrittenResponseOfAnAbandonedRequestLeavesItsConnectionAlone(t *test
 	const timeout, writeTimeout = 100 * time.Millisecond, 20 * time.Millisecond
 	model, called := unreachableModel()
 	closed := make(chan error, 1)
-	stream := AGUI(ai.NewAgent[struct{}, string](model), withWriteTimeout(AGUIConfig[struct{}]{
-		Timeout: timeout,
-		OnClose: func(_ struct{}, err error) { closed <- err },
-	}, writeTimeout))
+	stream := AGUI(ai.NewAgent[struct{}, string](model), AGUIConfig[struct{}]{
+		Timeout:      timeout,
+		WriteTimeout: writeTimeout,
+		OnClose:      func(_ struct{}, err error) { closed <- err },
+	})
 	app := fiber.New()
 	// What maps errors to responses rewrites that of the request, which closes its stream unread.
 	app.Use(func(c fiber.Ctx) error {
@@ -3449,10 +3451,11 @@ func Test_AStreamWhoseClientStoppedReadingIsCut(t *testing.T) {
 
 	ends, closed := make(chan error, 1), make(chan error, 1)
 	app := fiber.New()
-	app.Post("/agui", AGUI(talkativeAgent(), withWriteTimeout(AGUIConfig[struct{}]{
-		OnRunEnd: func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
-		OnClose:  func(_ struct{}, err error) { closed <- err },
-	}, 100*time.Millisecond)))
+	app.Post("/agui", AGUI(talkativeAgent(), AGUIConfig[struct{}]{
+		WriteTimeout: 100 * time.Millisecond,
+		OnRunEnd:     func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
+		OnClose:      func(_ struct{}, err error) { closed <- err },
+	}))
 
 	// The run is stuck in a write that its context does not reach, until the write timeout closes the connection.
 	postAndStopReading(t, app, "/agui", aguiBody)
@@ -3517,13 +3520,12 @@ func Test_TheEndOfAStreamToAClientThatStoppedReadingIsCut(t *testing.T) {
 			t.Parallel()
 
 			closed := make(chan error, 1)
-			config := AGUIConfig[struct{}]{
-				CancelOnShutdown: shutdown,
-				OnClose:          func(_ struct{}, err error) { closed <- err },
-			}
 			app := fiber.New()
-			app.Post("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()),
-				withWriteTimeout(config, 50*time.Millisecond)))
+			app.Post("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
+				CancelOnShutdown: shutdown,
+				WriteTimeout:     50 * time.Millisecond,
+				OnClose:          func(_ struct{}, err error) { closed <- err },
+			}))
 
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
@@ -3561,10 +3563,11 @@ func Test_TimeoutLeavesTheClientOfARunThatIsSlowToEnd(t *testing.T) {
 		return textResponse("late"), nil
 	}))
 	closed := make(chan error, 1)
-	app := newApp("/agui", AGUI(agent, withWriteTimeout(AGUIConfig[struct{}]{
-		Timeout: 200 * time.Millisecond,
-		OnClose: func(_ struct{}, err error) { closed <- err },
-	}, 100*time.Millisecond)))
+	app := newApp("/agui", AGUI(agent, AGUIConfig[struct{}]{
+		Timeout:      200 * time.Millisecond,
+		WriteTimeout: 100 * time.Millisecond,
+		OnClose:      func(_ struct{}, err error) { closed <- err },
+	}))
 
 	// The client reads, so nothing blocks: the stream is not cut.
 	response, _ := openStream(t, listen(t, app)+"/agui", aguiBody)
@@ -3580,8 +3583,7 @@ func Test_AConnectionServesTheNextRequestAfterAStreamThatTimedOut(t *testing.T) 
 	t.Parallel()
 
 	app := fiber.New()
-	app.Post("/agui", AGUI(slowAgent(), withWriteTimeout(
-		AGUIConfig[struct{}]{Timeout: 50 * time.Millisecond}, 100*time.Millisecond)))
+	app.Post("/agui", AGUI(slowAgent(), AGUIConfig[struct{}]{Timeout: 50 * time.Millisecond, WriteTimeout: 100 * time.Millisecond}))
 	url := listen(t, app) + "/agui"
 	client := &http.Client{Transport: &http.Transport{}}
 	t.Cleanup(client.CloseIdleConnections)
@@ -3605,6 +3607,16 @@ func Test_AConnectionServesTheNextRequestAfterAStreamThatTimedOut(t *testing.T) 
 	stream()
 	time.Sleep(300 * time.Millisecond) // past the write deadline of the last write of the stream
 	require.True(t, stream(), "the connection was closed")
+}
+
+func Test_streamWriteTimeout(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, 5*time.Second, streamWriteTimeout(0))
+	require.Zero(t, streamWriteTimeout(-1), "a negative value turns the cut off")
+	require.Zero(t, streamWriteTimeout(-time.Hour))
+	require.Equal(t, time.Nanosecond, streamWriteTimeout(time.Nanosecond))
+	require.Equal(t, time.Minute, streamWriteTimeout(time.Minute), "a longer timeout is used as it is")
 }
 
 func Test_heartbeatInterval(t *testing.T) {
@@ -3770,13 +3782,6 @@ func serveTestStream(
 		func(ctx context.Context, _ *supervisedRun[struct{}], _ []ai.RunOption, send func(data []byte) error) error {
 			return serve(ctx, send)
 		})
-}
-
-// withWriteTimeout returns cfg with writeTimeout as the time that a write to a client that stopped
-// reading may block.
-func withWriteTimeout[Deps, A any](cfg StreamConfig[Deps, A], writeTimeout time.Duration) StreamConfig[Deps, A] {
-	cfg.writeTimeout = writeTimeout
-	return cfg
 }
 
 // fatalRecorder is a testing.TB that records how a test failed, instead of failing.

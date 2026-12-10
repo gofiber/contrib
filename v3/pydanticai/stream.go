@@ -1,7 +1,6 @@
 package pydanticai
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,13 +87,20 @@ type StreamConfig[Deps, A any] struct {
 	Adapter A
 
 	// Timeout bounds the duration of one run: when it elapses the run is canceled
-	// and the stream ends. The deadline of the request context does not apply. A
-	// client that keeps its connection open without reading has it closed once a
-	// write to it has been blocked for 5 seconds, which ends the run as well if it
-	// is still going.
+	// and the stream ends. The deadline of the request context does not apply.
 	//
 	// Optional. Default: 0 (no timeout)
 	Timeout time.Duration
+
+	// WriteTimeout bounds a write of the stream to its client. A client that keeps
+	// its connection open without reading makes a write block instead of fail: once
+	// one has been blocked for this long, the connection is closed, which ends the
+	// run as well if it is still going, with sse.ErrWriteTimeout. Waiting for the
+	// next event does not count. A negative value turns the cut off, and
+	// fiber.Config.WriteTimeout then bounds the whole stream.
+	//
+	// Optional. Default: 5 * time.Second
+	WriteTimeout time.Duration
 
 	// HeartbeatInterval is the interval of the comment lines that keep an idle
 	// stream open and reveal a client that left. A value <= 0 uses the default.
@@ -113,9 +119,6 @@ type StreamConfig[Deps, A any] struct {
 	//
 	// Optional. Default: false
 	CancelOnShutdown bool
-
-	// writeTimeout overrides streamWriteTimeout; tests shorten it.
-	writeTimeout time.Duration
 }
 
 // AGUIConfig is the StreamConfig of AGUI, with an agui.Config as Adapter.
@@ -432,10 +435,23 @@ func relay[E, Deps any](
 	}
 }
 
-// streamWriteTimeout bounds a write of a stream to its client. A client that keeps its
-// connection open without reading makes the write block instead of fail, which holds
-// the run and the connection until TCP gives up.
-const streamWriteTimeout = 5 * time.Second
+// defaultStreamWriteTimeout bounds a write of a stream to its client. A client that
+// keeps its connection open without reading makes the write block instead of fail,
+// which holds the run and the connection until TCP gives up.
+const defaultStreamWriteTimeout = 5 * time.Second
+
+// streamWriteTimeout returns the WriteTimeout of a stream: zero is five seconds,
+// negative is none (returned as zero, which the sse middleware takes as none).
+func streamWriteTimeout(configured time.Duration) time.Duration {
+	switch {
+	case configured == 0:
+		return defaultStreamWriteTimeout
+	case configured < 0:
+		return 0
+	default:
+		return configured
+	}
+}
 
 // serveStream sends what serve writes as a server-sent events response for a run
 // it supervises. The context of serve ends when a write fails, the client is gone,
@@ -469,7 +485,7 @@ func serveStream[Deps, A any](
 	config := sse.Config{
 		HeartbeatInterval: heartbeatInterval(opts.HeartbeatInterval),
 		DisableHeartbeat:  opts.DisableHeartbeat,
-		WriteTimeout:      cmp.Or(opts.writeTimeout, streamWriteTimeout),
+		WriteTimeout:      streamWriteTimeout(opts.WriteTimeout),
 		Handler: func(_ fiber.Ctx, stream *sse.Stream) error {
 			err := serve(stream.Context(), run, options, func(data []byte) error {
 				// Safe: Event writes the string before it returns.
