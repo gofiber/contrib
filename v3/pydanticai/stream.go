@@ -96,8 +96,10 @@ type StreamConfig[Deps, A any] struct {
 	// its connection open without reading makes a write block instead of fail: once
 	// one has been blocked for this long, the connection is closed, which ends the
 	// run as well if it is still going, with sse.ErrWriteTimeout. Waiting for the
-	// next event does not count. A negative value turns the cut off, and
-	// fiber.Config.WriteTimeout then bounds the whole stream.
+	// next event does not count. A negative value turns the cut off: the deadline
+	// of fiber.Config.WriteTimeout then applies to the stream as to any response,
+	// and the first write after it fails and ends the stream. Timeout bounds the
+	// run itself.
 	//
 	// Optional. Default: 5 * time.Second
 	WriteTimeout time.Duration
@@ -500,6 +502,9 @@ func serveStream[Deps, A any](
 		// A middleware or the error handler replaced the response, so the run never starts.
 		OnDiscard: func(fiber.Ctx) { end.release(errStreamFailed) },
 	}
+	// sse sets Cache-Control: a stream taken back below answers with the one a middleware set
+	// before. Copied, as Set reuses the bytes.
+	cacheControl := string(c.Response().Header.Peek(fiber.HeaderCacheControl))
 	// sse derives the context of the stream from that of the request: make it the run's.
 	c.SetContext(run.Context())
 	err := sse.New(config)(c)
@@ -510,8 +515,12 @@ func serveStream[Deps, A any](
 		end.quiet.Store(true)
 		c.Response().ResetBody()
 		// Nor is the answer an event stream: the error handler sets the headers of its own.
-		for _, header := range [...]string{fiber.HeaderContentType, fiber.HeaderCacheControl, "X-Accel-Buffering"} {
-			c.Response().Header.Del(header)
+		c.Response().Header.Del(fiber.HeaderContentType)
+		c.Response().Header.Del("X-Accel-Buffering")
+		if cacheControl != "" {
+			c.Response().Header.Set(fiber.HeaderCacheControl, cacheControl)
+		} else {
+			c.Response().Header.Del(fiber.HeaderCacheControl)
 		}
 		return newError(cause)
 	}

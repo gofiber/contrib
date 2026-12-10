@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/Kludex/pydantic-ai-go v0.8.0
-	github.com/gofiber/fiber/v3 v3.7.1-0.20261210062713-f17efb96b782
+	github.com/gofiber/fiber/v3 v3.7.1-0.20261210072105-675802e66012
 	github.com/gofiber/utils/v2 v2.6.6
 	github.com/modelcontextprotocol/go-sdk v1.7.0
 	github.com/stretchr/testify v1.12.1

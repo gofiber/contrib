@@ -3749,28 +3749,38 @@ func (c *gaveUpWhileSetUp) Err() error {
 func Test_serveStream_ARequestThatAMiddlewareGaveUpOnWhileTheStreamWasSetUp(t *testing.T) {
 	t.Parallel()
 
-	app := fiber.New()
-	c := app.AcquireCtx(new(fasthttp.RequestCtx))
-	t.Cleanup(func() { app.ReleaseCtx(c) })
-	c.SetContext(&gaveUpWhileSetUp{Context: context.Background()})
-	cfg := StreamConfig[struct{}, struct{}]{
-		OnRunEnd: func(struct{}, *ai.RunInfo, error) { t.Error("OnRunEnd was called for a stream that was taken back") },
-		OnClose:  func(struct{}, error) { t.Error("OnClose was called for a stream that was taken back") },
-	}
+	// The Cache-Control that a middleware set before goes out with the error, and none if none did.
+	for name, cacheControl := range map[string]string{"no Cache-Control": "", "the Cache-Control of a middleware": "no-store"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	err := serveTestStream(c, &cfg, func(context.Context, func(data []byte) error) error {
-		t.Error("the stream started")
-		return nil
-	})
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	_, ok := errors.AsType[*Error](err)
-	require.True(t, ok, "whoever still answers the request reads its status, as from Run")
-	response := &c.RequestCtx().Response
-	require.False(t, response.IsBodyStream(), "nothing is sent")
-	require.Empty(t, response.Body())
-	require.NotEqual(t, fiber.MIMETextEventStream, string(response.Header.ContentType()), "the answer is not an event stream")
-	require.Empty(t, response.Header.Peek(fiber.HeaderCacheControl))
-	require.Empty(t, response.Header.Peek("X-Accel-Buffering"))
+			app := fiber.New()
+			c := app.AcquireCtx(new(fasthttp.RequestCtx))
+			t.Cleanup(func() { app.ReleaseCtx(c) })
+			c.SetContext(&gaveUpWhileSetUp{Context: context.Background()})
+			if cacheControl != "" {
+				c.Set(fiber.HeaderCacheControl, cacheControl)
+			}
+			cfg := StreamConfig[struct{}, struct{}]{
+				OnRunEnd: func(struct{}, *ai.RunInfo, error) { t.Error("OnRunEnd was called for a stream that was taken back") },
+				OnClose:  func(struct{}, error) { t.Error("OnClose was called for a stream that was taken back") },
+			}
+
+			err := serveTestStream(c, &cfg, func(context.Context, func(data []byte) error) error {
+				t.Error("the stream started")
+				return nil
+			})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			_, ok := errors.AsType[*Error](err)
+			require.True(t, ok, "whoever still answers the request reads its status, as from Run")
+			response := &c.RequestCtx().Response
+			require.False(t, response.IsBodyStream(), "nothing is sent")
+			require.Empty(t, response.Body())
+			require.NotEqual(t, fiber.MIMETextEventStream, string(response.Header.ContentType()), "the answer is not an event stream")
+			require.Equal(t, cacheControl, string(response.Header.Peek(fiber.HeaderCacheControl)))
+			require.Empty(t, response.Header.Peek("X-Accel-Buffering"))
+		})
+	}
 }
 
 // serveTestStream answers c with the stream that serve writes, as AGUI and Vercel do
