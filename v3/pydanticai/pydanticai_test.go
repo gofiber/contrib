@@ -1078,9 +1078,15 @@ func execute[Deps any](agent *ai.Agent[Deps, string], cfg supervision[Deps]) (*a
 	return runSupervised(context.Background(), agent, "Hi", nil, cfg)
 }
 
+// expiry returns a channel that is closed when the server ends run, as a deadline passed
+// or it shut down, and not when its owner cancels it.
 func expiry[Deps any](run *supervisedRun[Deps]) <-chan struct{} {
 	expired := make(chan struct{})
-	run.AfterExpiry(func() { close(expired) })
+	context.AfterFunc(run.Context(), func() {
+		if cause := context.Cause(run.Context()); errors.Is(cause, errShutdown) || errors.Is(cause, context.DeadlineExceeded) {
+			close(expired)
+		}
+	})
 	return expired
 }
 
@@ -1406,27 +1412,6 @@ func Test_supervisedRun(t *testing.T) {
 			close(shutdown)
 			run := newRun(t, supervision[struct{}]{Shutdown: shutdown})
 			<-expiry(run)
-		})
-	})
-
-	t.Run("only a run with a timeout or a shutdown to watch can expire", func(t *testing.T) {
-		t.Parallel()
-
-		plain := newRun(t, supervision[struct{}]{})
-		require.False(t, plain.AfterExpiry(func() {})(), "nothing is waiting for the run to expire")
-
-		watching := newRun(t, supervision[struct{}]{Shutdown: make(chan struct{})})
-		require.True(t, watching.AfterExpiry(func() {})(), "a run that watches the shutdown can expire")
-
-		// A call that was stopped is not made, whatever happens to the run.
-		synctest.Test(t, func(t *testing.T) {
-			bounded := newRun(t, supervision[struct{}]{Timeout: time.Hour})
-			called := make(chan struct{})
-			require.True(t, bounded.AfterExpiry(func() { close(called) })(), "the call was waiting, and it is stopped")
-			time.Sleep(2 * time.Hour) // the deadline passes
-			synctest.Wait()
-			require.Error(t, bounded.Context().Err())
-			require.False(t, fired(called))
 		})
 	})
 

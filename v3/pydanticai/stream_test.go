@@ -3,7 +3,6 @@ package pydanticai
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,6 +35,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
+	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -3114,13 +3114,14 @@ func Test_CancelOnShutdownDoesNotWaitForAClientThatStoppedReading(t *testing.T) 
 
 	closed := make(chan error, 1)
 	app := fiber.New()
-	app.Post("/agui", AGUI(talkativeAgent(), withStreamEndGrace(AGUIConfig[struct{}]{
+	app.Post("/agui", AGUI(talkativeAgent(), AGUIConfig[struct{}]{
 		CancelOnShutdown: true,
+		WriteTimeout:     time.Second,
 		OnClose:          func(_ struct{}, err error) { closed <- err },
-	}, 100*time.Millisecond)))
+	}))
 
 	postAndStopReading(t, app, "/agui", aguiBody)
-	time.Sleep(300 * time.Millisecond) // the writes to the client block
+	time.Sleep(300 * time.Millisecond) // the writes to the client block, for less than the write timeout
 
 	begin := time.Now()
 	require.NoError(t, app.ShutdownWithTimeout(10*time.Second))
@@ -3193,6 +3194,32 @@ func Test_ARequestCtxWithoutAServer(t *testing.T) {
 	}
 }
 
+// A RequestCtx built with Init, as an adaptor of net/http builds one, has a connection whose
+// write deadline cannot be set: the stream is served without the cut.
+func Test_ARequestCtxBuiltWithInit(t *testing.T) {
+	t.Parallel()
+
+	closed := make(chan error, 1)
+	app := newApp("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
+		OnClose: func(_ struct{}, err error) { closed <- err },
+	}))
+	var request fasthttp.Request
+	request.Header.SetMethod(fiber.MethodPost)
+	request.SetRequestURI("/agui")
+	request.Header.SetContentType(fiber.MIMEApplicationJSON)
+	request.SetBodyString(aguiBody)
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init(&request, nil, nil)
+
+	require.NotPanics(t, func() { app.Handler()(ctx) })
+	require.Equal(t, fiber.StatusOK, ctx.Response.StatusCode())
+	var body string
+	require.NotPanics(t, func() { body = string(ctx.Response.Body()) }, "the stream set a write deadline")
+	events := aguiEvents(t, body)
+	require.Equal(t, agui.EventRunFinished, events[len(events)-1].Type)
+	require.NoError(t, receive(t, closed, "OnClose"))
+}
+
 // app.Test hands the body over once the handler is done, so these tests use a real socket.
 
 func listen(t *testing.T, app *fiber.App) string {
@@ -3253,6 +3280,7 @@ func Test_AGUI_FlushesEventsWhileTheRunIsStillWorking(t *testing.T) {
 	require.Contains(t, rest, `"type":"RUN_FINISHED"`)
 }
 
+// compress leaves an event stream alone, so each event reaches the client as it is written.
 func Test_AGUI_StreamsThroughCompress(t *testing.T) {
 	t.Parallel()
 
@@ -3265,12 +3293,10 @@ func Test_AGUI_StreamsThroughCompress(t *testing.T) {
 	}))
 
 	response, _ := openStream(t, listen(t, app)+"/agui", aguiBody, func(request *http.Request) {
-		request.Header.Set(fiber.HeaderAcceptEncoding, "gzip") // set by hand, so net/http leaves the body encoded
+		request.Header.Set(fiber.HeaderAcceptEncoding, "gzip") // set by hand, so net/http would leave an encoded body
 	})
-	require.Equal(t, "gzip", response.Header.Get(fiber.HeaderContentEncoding))
-	reader, err := gzip.NewReader(response.Body)
-	require.NoError(t, err)
-	scanner := newSSEReader(reader)
+	require.Empty(t, response.Header.Get(fiber.HeaderContentEncoding))
+	scanner := newSSEReader(response.Body)
 
 	record, ok := scanner.NextData()
 	require.True(t, ok)
@@ -3278,7 +3304,6 @@ func Test_AGUI_StreamsThroughCompress(t *testing.T) {
 
 	close(release)
 	require.Contains(t, strings.Join(drain(scanner), ""), `"type":"RUN_FINISHED"`)
-	// Closing the compressed body closes the body of the handler, which ends the hold.
 	require.NoError(t, receive(t, closed, "OnClose"))
 }
 
@@ -3335,9 +3360,7 @@ func Test_AGUI_ClosedSocketCancelsRunBehindCompress(t *testing.T) {
 	response, closeConnection := openStream(t, listen(t, app)+"/agui", aguiBody, func(request *http.Request) {
 		request.Header.Set(fiber.HeaderAcceptEncoding, "gzip")
 	})
-	reader, err := gzip.NewReader(response.Body)
-	require.NoError(t, err)
-	record, ok := newSSEReader(reader).NextData()
+	record, ok := newSSEReader(response.Body).NextData()
 	require.True(t, ok)
 	require.Contains(t, record, `"type":"RUN_STARTED"`)
 	receive(t, started, "the model call")
@@ -3395,13 +3418,14 @@ func talkativeAgent() *ai.Agent[struct{}, string] {
 func Test_ARewrittenResponseOfAnAbandonedRequestLeavesItsConnectionAlone(t *testing.T) {
 	t.Parallel()
 
-	const timeout, grace = 100 * time.Millisecond, 20 * time.Millisecond
+	const timeout, writeTimeout = 100 * time.Millisecond, 20 * time.Millisecond
 	model, called := unreachableModel()
 	closed := make(chan error, 1)
-	stream := AGUI(ai.NewAgent[struct{}, string](model), withStreamEndGrace(AGUIConfig[struct{}]{
-		Timeout: timeout,
-		OnClose: func(_ struct{}, err error) { closed <- err },
-	}, grace))
+	stream := AGUI(ai.NewAgent[struct{}, string](model), AGUIConfig[struct{}]{
+		Timeout:      timeout,
+		WriteTimeout: writeTimeout,
+		OnClose:      func(_ struct{}, err error) { closed <- err },
+	})
 	app := fiber.New()
 	// What maps errors to responses rewrites that of the request, which closes its stream unread.
 	app.Use(func(c fiber.Ctx) error {
@@ -3442,30 +3466,31 @@ func Test_ARewrittenResponseOfAnAbandonedRequestLeavesItsConnectionAlone(t *test
 		len(aguiBody), aguiBody)))
 	require.ErrorIs(t, receive(t, closed, "OnClose"), ai.ErrRunCancelled)
 
-	// Timeout ends the run now, and nothing of its stream is written to a client that could have stopped reading.
-	time.Sleep(timeout + 10*grace)
+	// Timeout would have ended the run by now, and nothing of its stream is written to the connection.
+	time.Sleep(timeout + 10*writeTimeout)
 	require.Equal(t, fiber.StatusOK, status("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n"), "the connection serves the next request")
 	require.False(t, called.Load(), "the agent ran for a response that was rewritten")
 }
 
-func Test_TimeoutEndsAStreamWhoseClientStoppedReading(t *testing.T) {
+func Test_AStreamWhoseClientStoppedReadingIsCut(t *testing.T) {
 	t.Parallel()
 
 	ends, closed := make(chan error, 1), make(chan error, 1)
 	app := fiber.New()
-	app.Post("/agui", AGUI(talkativeAgent(), withStreamEndGrace(AGUIConfig[struct{}]{
-		Timeout:  200 * time.Millisecond,
-		OnRunEnd: func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
-		OnClose:  func(_ struct{}, err error) { closed <- err },
-	}, 100*time.Millisecond)))
+	app.Post("/agui", AGUI(talkativeAgent(), AGUIConfig[struct{}]{
+		WriteTimeout: 100 * time.Millisecond,
+		OnRunEnd:     func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
+		OnClose:      func(_ struct{}, err error) { closed <- err },
+	}))
 
-	// The run is stuck in a write that its context does not reach, until the grace closes the connection.
+	// The run is stuck in a write that its context does not reach, until the write timeout closes the connection.
 	postAndStopReading(t, app, "/agui", aguiBody)
-	require.Error(t, receive(t, ends, "OnRunEnd"))
-	require.Error(t, receive(t, closed, "OnClose"))
+	require.ErrorIs(t, receive(t, ends, "OnRunEnd"), sse.ErrWriteTimeout)
+	require.ErrorIs(t, receive(t, closed, "OnClose"), sse.ErrWriteTimeout)
 }
 
-// stallingListener blocks every write after the first until the connection is closed.
+// stallingListener blocks every write after the first until the connection is closed or
+// the write deadline passes, as a client that stopped reading does.
 type stallingListener struct{ net.Listener }
 
 func (l stallingListener) Accept() (net.Conn, error) {
@@ -3478,17 +3503,33 @@ func (l stallingListener) Accept() (net.Conn, error) {
 
 type stallingConn struct {
 	net.Conn
-	writes atomic.Int32
-	closed chan struct{}
-	once   sync.Once
+	deadline atomic.Pointer[time.Time]
+	writes   atomic.Int32
+	closed   chan struct{}
+	once     sync.Once
+}
+
+func (c *stallingConn) SetWriteDeadline(deadline time.Time) error {
+	c.deadline.Store(&deadline)
+	return c.Conn.SetWriteDeadline(deadline)
 }
 
 func (c *stallingConn) Write(p []byte) (int, error) {
 	if c.writes.Add(1) == 1 {
 		return c.Conn.Write(p)
 	}
-	<-c.closed
-	return 0, net.ErrClosed
+	var expired <-chan time.Time
+	if deadline := c.deadline.Load(); deadline != nil && !deadline.IsZero() {
+		timer := time.NewTimer(time.Until(*deadline))
+		defer timer.Stop()
+		expired = timer.C
+	}
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
+	case <-expired:
+		return 0, os.ErrDeadlineExceeded
+	}
 }
 
 func (c *stallingConn) Close() error {
@@ -3496,8 +3537,8 @@ func (c *stallingConn) Close() error {
 	return c.Conn.Close()
 }
 
-// The compressor closes the stream once it has read it, while the server still writes to the client.
-func Test_CompressKeepsTheCutOfAClientThatStoppedReading(t *testing.T) {
+// The run is over, and what it wrote last is still on its way to a client that stopped reading.
+func Test_TheEndOfAStreamToAClientThatStoppedReadingIsCut(t *testing.T) {
 	t.Parallel()
 
 	for _, shutdown := range []bool{false, true} {
@@ -3505,17 +3546,12 @@ func Test_CompressKeepsTheCutOfAClientThatStoppedReading(t *testing.T) {
 			t.Parallel()
 
 			closed := make(chan error, 1)
-			config := AGUIConfig[struct{}]{
-				CancelOnShutdown: shutdown,
-				OnClose:          func(_ struct{}, err error) { closed <- err },
-			}
-			if !shutdown {
-				config.Timeout = 200 * time.Millisecond
-			}
 			app := fiber.New()
-			app.Use(compress.New())
-			app.Post("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()),
-				withStreamEndGrace(config, 50*time.Millisecond)))
+			app.Post("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
+				CancelOnShutdown: shutdown,
+				WriteTimeout:     50 * time.Millisecond,
+				OnClose:          func(_ struct{}, err error) { closed <- err },
+			}))
 
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
@@ -3526,7 +3562,7 @@ func Test_CompressKeepsTheCutOfAClientThatStoppedReading(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = conn.Close() })
 			_, err = fmt.Fprintf(conn, "POST /agui HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"+
-				"Accept-Encoding: gzip\r\nContent-Length: %d\r\n\r\n%s", len(aguiBody), aguiBody)
+				"Content-Length: %d\r\n\r\n%s", len(aguiBody), aguiBody)
 			require.NoError(t, err)
 
 			// The run is over, and the server is stuck writing the end of the stream.
@@ -3535,7 +3571,7 @@ func Test_CompressKeepsTheCutOfAClientThatStoppedReading(t *testing.T) {
 				require.NoError(t, app.ShutdownWithTimeout(observeTimeout), "the shutdown waited for the client")
 			}
 
-			// The connection is closed once the write was blocked for the grace.
+			// The connection is closed once the write was blocked for the write timeout.
 			require.NoError(t, conn.SetReadDeadline(time.Now().Add(observeTimeout)))
 			_, err = io.Copy(io.Discard, conn)
 			require.NoError(t, err, "the connection of the client was not closed")
@@ -3553,10 +3589,11 @@ func Test_TimeoutLeavesTheClientOfARunThatIsSlowToEnd(t *testing.T) {
 		return textResponse("late"), nil
 	}))
 	closed := make(chan error, 1)
-	app := newApp("/agui", AGUI(agent, withStreamEndGrace(AGUIConfig[struct{}]{
-		Timeout: 200 * time.Millisecond,
-		OnClose: func(_ struct{}, err error) { closed <- err },
-	}, 100*time.Millisecond)))
+	app := newApp("/agui", AGUI(agent, AGUIConfig[struct{}]{
+		Timeout:      200 * time.Millisecond,
+		WriteTimeout: 100 * time.Millisecond,
+		OnClose:      func(_ struct{}, err error) { closed <- err },
+	}))
 
 	// The client reads, so nothing blocks: the stream is not cut.
 	response, _ := openStream(t, listen(t, app)+"/agui", aguiBody)
@@ -3567,45 +3604,45 @@ func Test_TimeoutLeavesTheClientOfARunThatIsSlowToEnd(t *testing.T) {
 	require.ErrorIs(t, receive(t, closed, "OnClose"), context.DeadlineExceeded)
 }
 
+// The write deadline of the stream is lifted once the response is done.
 func Test_AConnectionServesTheNextRequestAfterAStreamThatTimedOut(t *testing.T) {
 	t.Parallel()
 
-	for _, compressed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("compress: %v", compressed), func(t *testing.T) {
-			t.Parallel()
+	app := fiber.New()
+	app.Post("/agui", AGUI(slowAgent(), AGUIConfig[struct{}]{Timeout: 50 * time.Millisecond, WriteTimeout: 100 * time.Millisecond}))
+	url := listen(t, app) + "/agui"
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
 
-			app := fiber.New()
-			if compressed {
-				app.Use(compress.New())
-			}
-			app.Post("/agui", AGUI(slowAgent(), withStreamEndGrace(
-				AGUIConfig[struct{}]{Timeout: 50 * time.Millisecond}, 100*time.Millisecond)))
-			url := listen(t, app) + "/agui"
-			client := &http.Client{Transport: &http.Transport{}} // asks for gzip, and decodes it
-			t.Cleanup(client.CloseIdleConnections)
-
-			stream := func() bool {
-				var reused bool
-				trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused }}
-				ctx, cancel := context.WithTimeout(httptrace.WithClientTrace(context.Background(), trace), 2*observeTimeout)
-				defer cancel()
-				request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(aguiBody))
-				require.NoError(t, err)
-				request.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
-				response, err := client.Do(request)
-				require.NoError(t, err)
-				defer func() { _ = response.Body.Close() }()
-				require.Equal(t, compressed, response.Uncompressed, "the transport decoded the stream if it was compressed")
-				events := readAGUIEvents(t, response.Body)
-				require.Equal(t, agui.EventRunFinished, events[len(events)-1].Type)
-				return reused
-			}
-
-			stream()
-			time.Sleep(300 * time.Millisecond) // past the grace
-			require.True(t, stream(), "the connection was closed")
-		})
+	stream := func() bool {
+		var reused bool
+		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused }}
+		ctx, cancel := context.WithTimeout(httptrace.WithClientTrace(context.Background(), trace), 2*observeTimeout)
+		defer cancel()
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(aguiBody))
+		require.NoError(t, err)
+		request.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+		response, err := client.Do(request)
+		require.NoError(t, err)
+		defer func() { _ = response.Body.Close() }()
+		events := readAGUIEvents(t, response.Body)
+		require.Equal(t, agui.EventRunFinished, events[len(events)-1].Type)
+		return reused
 	}
+
+	stream()
+	time.Sleep(300 * time.Millisecond) // past the write deadline of the last write of the stream
+	require.True(t, stream(), "the connection was closed")
+}
+
+func Test_streamWriteTimeout(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, 5*time.Second, streamWriteTimeout(0))
+	require.Zero(t, streamWriteTimeout(-1), "a negative value turns the cut off")
+	require.Zero(t, streamWriteTimeout(-time.Hour))
+	require.Equal(t, time.Nanosecond, streamWriteTimeout(time.Nanosecond))
+	require.Equal(t, time.Minute, streamWriteTimeout(time.Minute), "a longer timeout is used as it is")
 }
 
 func Test_heartbeatInterval(t *testing.T) {
@@ -3650,45 +3687,13 @@ func Test_relay_AWriteThatFailsAfterTheRunCompletedDoesNotFailIt(t *testing.T) {
 	require.ErrorIs(t, relayed(failing(`"finish"`)), gone, "the client was not told")
 }
 
-type closeRecorder struct {
-	net.Conn
-	closed atomic.Bool
-}
-
-func (c *closeRecorder) Close() error {
-	c.closed.Store(true)
-	return nil
-}
-
-// fakeRun is a supervised run, and the test is the server: expire ends the run.
+// fakeRun is a supervised run that records what the end of its stream does with it.
 type fakeRun struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	stopped atomic.Bool
-
-	mu     sync.Mutex
-	calls  []string
-	expiry func() // what the hold asked to be called when the server ends the run
+	mu    sync.Mutex
+	calls []string
 }
 
-func newFakeRun() *fakeRun {
-	ctx, cancel := context.WithCancel(context.Background())
-	return &fakeRun{ctx: ctx, cancel: cancel}
-}
-
-func (f *fakeRun) Context() context.Context { return f.ctx }
-
-func (f *fakeRun) AfterExpiry(fn func()) (stop func() bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.expiry = fn
-	return func() bool { return !f.stopped.Swap(true) }
-}
-
-func (f *fakeRun) Cancel() {
-	f.record("cancel")
-	f.cancel()
-}
+func (f *fakeRun) Cancel() { f.record("cancel") }
 
 func (f *fakeRun) End(err error) { f.record("end " + text(err)) }
 
@@ -3704,15 +3709,6 @@ func (f *fakeRun) recorded() string {
 	return strings.Join(f.calls, ", ")
 }
 
-func (f *fakeRun) expire(t *testing.T) {
-	t.Helper()
-	f.mu.Lock()
-	expiry := f.expiry
-	f.mu.Unlock()
-	require.NotNil(t, expiry, "the hold asked to be told when the server ends the run")
-	expiry()
-}
-
 func text(err error) string {
 	if err == nil {
 		return "ok"
@@ -3720,474 +3716,106 @@ func text(err error) string {
 	return err.Error()
 }
 
-// newTestHold returns the hold of a fake run, which records OnClose, on a recorded connection.
-func newTestHold(grace time.Duration) (*requestHold, *fakeRun, *closeRecorder) {
-	run, conn := newFakeRun(), new(closeRecorder)
-	hold := newRequestHold(nil, conn, run, grace, func(err error) { run.record("close " + text(err)) })
-	return hold, run, conn
-}
-
-// stampWrite records that fasthttp started a write ago, as holdingBody.Read does.
-func (h *requestHold) stampWrite(ago time.Duration) {
-	h.taken.Store(true)
-	h.writing.Store(int64(time.Since(h.base)-ago) + 1)
-}
-
-func Test_requestHold_expire(t *testing.T) {
-	t.Parallel()
-
-	const grace = time.Hour // no check fires during the test
-
-	t.Run("a check is armed", func(t *testing.T) {
-		t.Parallel()
-
-		h, _, _ := newTestHold(grace)
-		t.Cleanup(h.finish)
-		h.expire()
-		require.NotNil(t, h.check)
-	})
-
-	t.Run("no check without a connection", func(t *testing.T) {
-		t.Parallel()
-
-		// A RequestCtx that no server serves has none.
-		h := newRequestHold(nil, nil, newFakeRun(), grace, func(error) {})
-		h.expire()
-		require.Nil(t, h.check)
-	})
-
-	t.Run("no check once fasthttp is done with the body", func(t *testing.T) {
-		t.Parallel()
-
-		h, _, _ := newTestHold(grace)
-		h.finish()
-		h.expire()
-		require.Nil(t, h.check)
-	})
-}
-
-func Test_requestHold_cut(t *testing.T) {
-	t.Parallel()
-
-	// armed returns a hold whose check is armed and whose write is blocked for blocked, if not 0.
-	armed := func(t *testing.T, grace, blocked time.Duration) (*requestHold, *closeRecorder) {
-		t.Helper()
-		h, _, conn := newTestHold(grace)
-		h.taken.Store(true) // fasthttp read the body
-		if blocked > 0 {
-			h.stampWrite(blocked)
-		}
-		h.expire()
-		t.Cleanup(h.finish)
-		return h, conn
-	}
-
-	t.Run("a write that is blocked for the grace", func(t *testing.T) {
-		t.Parallel()
-
-		h, conn := armed(t, time.Hour, time.Hour)
-		h.cut()
-		require.True(t, conn.closed.Load())
-	})
-
-	t.Run("no write", func(t *testing.T) {
-		t.Parallel()
-
-		h, conn := armed(t, time.Hour, 0)
-		h.cut()
-		require.False(t, conn.closed.Load(), "the client reads, and the run has nothing to send")
-	})
-
-	t.Run("a write that is blocked for part of the grace", func(t *testing.T) {
-		t.Parallel()
-
-		const grace = time.Second
-		h, conn := armed(t, grace, grace-100*time.Millisecond)
-		h.cut()
-		require.False(t, conn.closed.Load())
-		// The next check comes when the write was blocked for the grace, not a grace later.
-		require.Eventually(t, conn.closed.Load, grace/2, time.Millisecond)
-	})
-
-	// fasthttp drops the response of a request that the timeout middleware gave up on, also
-	// one whose stream was set up a moment before: it neither reads nor closes the body, and
-	// never resets the request.
-	t.Run("a body that fasthttp neither read nor closed", func(t *testing.T) {
-		t.Parallel()
-
-		h, run, conn := newTestHold(10 * time.Millisecond)
-		h.expire()
-		require.Eventually(t, func() bool { return run.recorded() == "cancel" }, observeTimeout, time.Millisecond,
-			"the run lets go of its timers")
-		h.mu.Lock()
-		rearmed := h.check.Stop()
-		h.mu.Unlock()
-		require.False(t, rearmed, "no check follows: nothing will ever be done with the response")
-		require.False(t, conn.closed.Load())
-		require.Empty(t, h.ended, "no end is reported for a stream that was dropped")
-	})
-
-	t.Run("a body that fasthttp reads after the check gave up", func(t *testing.T) {
-		t.Parallel()
-
-		h, run, conn := newTestHold(10 * time.Millisecond)
-		t.Cleanup(h.finish)
-		h.expire()
-		require.Eventually(t, func() bool { return run.recorded() == "cancel" }, observeTimeout, time.Millisecond)
-
-		// The client stops reading what fasthttp then reads of the stream.
-		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: h}
-		_, err := body.Read(make([]byte, 16))
-		require.NoError(t, err)
-		require.Eventually(t, conn.closed.Load, observeTimeout, time.Millisecond,
-			"the connection of a client that stopped reading is closed after all")
-	})
-
-	t.Run("a body that fasthttp is done with", func(t *testing.T) {
-		t.Parallel()
-
-		h, conn := armed(t, time.Hour, time.Hour)
-		h.finish()
-		require.False(t, h.check.Stop(), "finish stopped the check")
-		h.cut() // a check that fired while finish stopped it
-		require.False(t, conn.closed.Load(), "the connection serves another request")
-	})
-}
-
-func Test_requestHold_release(t *testing.T) {
+func Test_streamEnd(t *testing.T) {
 	t.Parallel()
 
 	failure := errors.New("the client went away")
+	newEnd := func() (*streamEnd, *fakeRun) {
+		run := new(fakeRun)
+		return newStreamEnd(run, func(err error) { run.record("close " + text(err)) }), run
+	}
 
-	t.Run("reports how the stream ended, once", func(t *testing.T) {
+	t.Run("reports the verdict of the stream, once", func(t *testing.T) {
 		t.Parallel()
 
-		hold, run, _ := newTestHold(time.Hour)
-		hold.streamEnded(failure)
-
+		end, run := newEnd()
+		end.streamEnded(failure)
 		var wg sync.WaitGroup
 		for range 3 {
-			wg.Go(hold.release)
+			wg.Go(func() { end.release(nil) })
 		}
 		wg.Wait()
-		hold.release()
-		require.Equal(t, "end the client went away, close the client went away", run.recorded(),
-			"the run is ended, and then OnClose is told, each once")
-		require.NoError(t, run.Context().Err(), "a run that is over keeps its context for finish")
+		end.release(nil)
+		require.Equal(t, "end the client went away, close the client went away, cancel", run.recorded(),
+			"the run is ended, OnClose is told and the run lets go of its timers, each once")
 	})
 
-	t.Run("waits for the run to return", func(t *testing.T) {
+	t.Run("without a verdict, what ended the stream", func(t *testing.T) {
 		t.Parallel()
 
-		hold, run, _ := newTestHold(time.Hour)
-		released := make(chan struct{})
-		go func() {
-			hold.release()
-			close(released)
-		}()
-
-		receive(t, run.Context().Done(), "the run to be canceled") // first, so that it can return
-		select {
-		case <-released:
-			t.Fatal("the hold let go of the request while the run was still running")
-		case <-time.After(50 * time.Millisecond):
-		}
-
-		hold.streamEnded(nil)
-		receive(t, released, "the release to return")
-		require.Equal(t, "cancel, end ok, close ok", run.recorded())
-	})
-
-	t.Run("the context of the stream is the context of the run", func(t *testing.T) {
-		t.Parallel()
-
-		hold, run, _ := newTestHold(time.Hour)
-		require.Equal(t, run.Context(), hold.Context())
-	})
-}
-
-func Test_requestHold_expiry(t *testing.T) {
-	t.Parallel()
-
-	hold, run, conn := newTestHold(20 * time.Millisecond)
-	t.Cleanup(hold.finish)
-	hold.stampWrite(time.Hour) // a write to a client that stopped reading
-
-	run.expire(t) // the server ended the run
-	require.Eventually(t, conn.closed.Load, observeTimeout, time.Millisecond)
-}
-
-func Test_holdingBody_Read(t *testing.T) {
-	t.Parallel()
-
-	hold, _, _ := newTestHold(time.Hour)
-	t.Cleanup(hold.finish)
-	body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
-
-	// Blocked time comes from the monotonic clock, which a step of the wall clock does not move.
-	require.Contains(t, hold.base.String(), "m=", "the base has a monotonic clock reading")
-
-	p := make([]byte, 16)
-	n, err := body.Read(p)
-	require.NoError(t, err)
-	require.Equal(t, "events", string(p[:n]))
-	since := hold.writing.Load()
-	require.Positive(t, since, "fasthttp is writing what it read")
-	require.Less(t, since, int64(time.Minute), "an offset from the base, not a Unix time")
-
-	_, err = body.Read(p)
-	require.ErrorIs(t, err, io.EOF)
-	require.Zero(t, hold.writing.Load(), "no write is in flight while fasthttp waits for the next read")
-}
-
-func Test_holdingBody_Close(t *testing.T) {
-	t.Parallel()
-
-	t.Run("a compressor closes the body while the server writes what it compressed", func(t *testing.T) {
-		t.Parallel()
-
-		const grace = 50 * time.Millisecond
-		run, conn := newFakeRun(), new(closeRecorder)
-		var (
-			hold         *requestHold
-			inCallback   int64 = -1
-			closedDuring bool
-		)
-		hold = newRequestHold(nil, conn, run, grace, func(err error) {
-			inCallback = hold.writing.Load()
-			time.Sleep(4 * grace) // a slow OnClose, while the check runs
-			closedDuring = conn.closed.Load()
-			run.record("close " + text(err))
-		})
-		hold.started.Store(true) // the handler ran, and reported its end
-		hold.streamEnded(nil)
-		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
-
-		// The server ended the run during a blocked write: the check is armed.
-		hold.stampWrite(time.Hour)
-		hold.expire()
-
-		// A compressor closes the body once it has read the stream, and the check goes on.
-		require.NoError(t, body.Close())
-		require.Zero(t, inCallback, "the callbacks are not a write to the client")
-		require.False(t, closedDuring, "a slow OnClose does not get the connection closed")
-		require.Equal(t, "end ok, close ok", run.recorded(), "Close ends the run")
-		require.False(t, run.stopped.Load(), "the server can still end the run")
-		require.NotZero(t, hold.writing.Load(), "the rest of the response is being written")
-		require.Eventually(t, conn.closed.Load, observeTimeout, time.Millisecond,
-			"the connection of a client that stopped reading is closed")
-	})
-
-	t.Run("a run that is still going is canceled", func(t *testing.T) {
-		t.Parallel()
-
-		hold, run, _ := newTestHold(time.Hour)
-		hold.started.Store(true) // the handler runs, and reports its end when the run is canceled
-		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
-		closed := make(chan error, 1)
-		go func() { closed <- body.Close() }()
-
-		receive(t, run.Context().Done(), "the run to be canceled")
-		hold.streamEnded(nil)
-		require.NoError(t, receive(t, closed, "Close"))
-		require.Equal(t, "cancel, end ok, close ok", run.recorded())
-	})
-
-	t.Run("once, however often and from wherever it is called", func(t *testing.T) {
-		t.Parallel()
-
-		hold, run, _ := newTestHold(time.Hour)
-		hold.started.Store(true)
-		hold.streamEnded(nil)
-		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
-
-		var (
-			wg   sync.WaitGroup
-			errs [3]error
-		)
-		for i := range errs {
-			wg.Go(func() { errs[i] = body.Close() })
-		}
-		wg.Wait()
-		for _, err := range errs {
-			require.NoError(t, err)
-		}
-		require.NoError(t, body.Close())
-		require.Equal(t, "end ok, close ok", run.recorded())
-	})
-
-	// The sse middleware starts the handler of a stream with the first read of the body.
-	t.Run("a body that is closed unread", func(t *testing.T) {
-		t.Parallel()
-
-		hold, run, conn := newTestHold(time.Millisecond)
-		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
-
-		// Nothing will report the end of a stream that never starts.
-		require.NoError(t, receive(t, func() chan error {
-			closed := make(chan error, 1)
-			go func() { closed <- body.Close() }()
-			return closed
-		}(), "Close"))
-		// Nor may fasthttp report that it is done with a response that was replaced: it
-		// abandons a request that the timeout middleware answered.
-		require.Equal(t, "end "+text(errStreamFailed)+", close "+text(errStreamFailed)+", cancel", run.recorded(),
-			"the run lets go of its timers")
-		require.True(t, run.stopped.Load(), "the server can end the run, and nothing is left to look for")
-		hold.expire()
-		require.Nil(t, hold.check, "no check of the connection, which serves other requests by now")
-		require.False(t, conn.closed.Load())
-	})
-
-	t.Run("a body that was read", func(t *testing.T) {
-		t.Parallel()
-
-		hold, run, _ := newTestHold(time.Hour)
-		hold.started.Store(true) // the handler ran, and OnClose reported its end
-		hold.streamEnded(nil)
-		body := &holdingBody{ReadCloser: io.NopCloser(strings.NewReader("events")), hold: hold}
-
-		require.NoError(t, body.Close())
-		require.Equal(t, "end ok, close ok", run.recorded(), "the end that OnClose reported, not a failure")
-	})
-}
-
-func Test_requestHold_finish(t *testing.T) {
-	t.Parallel()
-
-	const grace = 20 * time.Millisecond
-	hold, run, conn := newTestHold(grace)
-	hold.stampWrite(time.Hour)
-	hold.expire()
-
-	// fasthttp closes the values of a request once the response is done.
-	require.NoError(t, responseDone{hold}.Close())
-	time.Sleep(4 * grace) // a check that finish did not stop would have fired by now
-	require.False(t, conn.closed.Load(), "the connection of the next request is left alone")
-	require.True(t, run.stopped.Load(), "the server can end the run, and nothing is left to look for")
-	require.Equal(t, "cancel", run.recorded(), "the run lets go of its timers")
-}
-
-// lazyStream starts its handler with the first read, as the sse stream does, and Close waits for it.
-type lazyStream struct {
-	hold    *requestHold
-	started bool
-	done    chan struct{}
-}
-
-func (s *lazyStream) Read([]byte) (int, error) {
-	if !s.started {
-		s.started = true
-		s.done = make(chan struct{})
-		s.hold.started.Store(true)
-		go func() {
-			s.hold.streamEnded(nil)
-			close(s.done)
-		}()
-	}
-	return 0, io.EOF
-}
-
-func (s *lazyStream) Close() error {
-	if s.started {
-		<-s.done
-	}
-	return nil
-}
-
-type closedRecorder struct {
-	io.Reader
-	closed atomic.Bool
-}
-
-func (c *closedRecorder) Close() error {
-	c.closed.Store(true)
-	return nil
-}
-
-func Test_requestHold_SendStream(t *testing.T) {
-	t.Parallel()
-
-	// newCtx returns a request context and a cancel with a cause, as a timeout middleware has.
-	newCtx := func(t *testing.T) (fiber.Ctx, context.CancelCauseFunc) {
-		t.Helper()
-		app := fiber.New()
-		c := app.AcquireCtx(new(fasthttp.RequestCtx))
-		t.Cleanup(func() { app.ReleaseCtx(c) })
-		ctx, cancel := context.WithCancelCause(context.Background())
-		c.SetContext(ctx)
-		return c, cancel
-	}
-
-	t.Run("wraps the stream of the sse middleware and runs it once", func(t *testing.T) {
-		t.Parallel()
-
-		c, _ := newCtx(t)
-		run := newFakeRun()
-		hold := newRequestHold(c, new(closeRecorder), run, time.Hour, func(err error) { run.record("close " + text(err)) })
-		stream := &lazyStream{hold: hold}
-
-		require.NoError(t, hold.SendStream(stream))
-		body, ok := c.RequestCtx().Response.BodyStream().(*holdingBody)
-		require.True(t, ok, "the response is sent through the hold")
-		require.Equal(t, stream, body.ReadCloser)
-
-		_, err := body.Read(make([]byte, 8))
-		require.ErrorIs(t, err, io.EOF)
-		require.NoError(t, body.Close())
-		require.Equal(t, "end ok, close ok", run.recorded())
-	})
-
-	t.Run("a stream that cannot be closed", func(t *testing.T) {
-		t.Parallel()
-
-		c, _ := newCtx(t)
-		run := newFakeRun()
-		hold := newRequestHold(c, new(closeRecorder), run, time.Hour, func(err error) { run.record("close " + text(err)) })
-		hold.started.Store(true)
-		hold.streamEnded(nil)
-
-		require.NoError(t, hold.SendStream(strings.NewReader("events")))
-		require.NoError(t, c.RequestCtx().Response.CloseBodyStream())
-		require.Equal(t, "end ok, close ok", run.recorded())
-	})
-
-	t.Run("a body that is closed unread does not wait for a stream that never starts", func(t *testing.T) {
-		t.Parallel()
-
-		c, _ := newCtx(t)
-		run := newFakeRun()
-		hold := newRequestHold(c, new(closeRecorder), run, time.Hour, func(err error) { run.record("close " + text(err)) })
-		require.NoError(t, hold.SendStream(&lazyStream{hold: hold}))
-
-		// fasthttp closes the response as it drops it, with nothing read.
-		closed := make(chan error, 1)
-		go func() { closed <- c.RequestCtx().Response.CloseBodyStream() }()
-		require.NoError(t, receive(t, closed, "the body to be closed"))
+		end, run := newEnd()
+		end.release(errStreamFailed)
 		require.Equal(t, "end "+text(errStreamFailed)+", close "+text(errStreamFailed)+", cancel", run.recorded())
 	})
 
-	t.Run("a middleware gave up on the request", func(t *testing.T) {
+	t.Run("a stream that the handler took back reports nothing", func(t *testing.T) {
 		t.Parallel()
 
-		gaveUp := errors.New("the middleware gave up")
-		c, cancel := newCtx(t)
-		run := newFakeRun()
-		hold := newRequestHold(c, new(closeRecorder), run, time.Hour, func(err error) { run.record("close " + text(err)) })
-		cancel(gaveUp)
-		stream := &closedRecorder{Reader: strings.NewReader("")}
-
-		err := hold.SendStream(stream)
-		require.ErrorIs(t, err, gaveUp)
-		_, ok := errors.AsType[*Error](err)
-		require.True(t, ok, "whoever still answers the request reads its status, as from Run")
-		response := &c.RequestCtx().Response
-		require.False(t, response.IsBodyStream(), "nothing is sent")
-		require.Empty(t, response.Body())
-		require.True(t, stream.closed.Load(), "the stream of the middleware is closed")
+		end, run := newEnd()
+		end.quiet.Store(true)
+		end.release(errStreamFailed)
 		require.Equal(t, "cancel", run.recorded(), "the run lets go of its timers, and neither a run nor a stream ended")
-		require.True(t, run.stopped.Load(), "the server can end the run, and nothing is left to look for")
 	})
+}
+
+// gaveUpWhileSetUp is the context of a request that a middleware gives up on while the
+// stream is set up: the first check finds it alive, the next ones do not.
+type gaveUpWhileSetUp struct {
+	context.Context
+	checks atomic.Int32
+}
+
+func (c *gaveUpWhileSetUp) Err() error {
+	if c.checks.Add(1) == 1 {
+		return nil
+	}
+	return context.DeadlineExceeded
+}
+
+func Test_serveStream_ARequestThatAMiddlewareGaveUpOnWhileTheStreamWasSetUp(t *testing.T) {
+	t.Parallel()
+
+	// The Cache-Control that a middleware set before goes out with the error, every line of it, and
+	// none if none did.
+	for name, cacheControl := range map[string][]string{
+		"no Cache-Control":                    nil,
+		"the Cache-Control of a middleware":   {"no-store"},
+		"Cache-Control on more than one line": {"private", "no-store"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			app := fiber.New()
+			c := app.AcquireCtx(new(fasthttp.RequestCtx))
+			t.Cleanup(func() { app.ReleaseCtx(c) })
+			c.SetContext(&gaveUpWhileSetUp{Context: context.Background()})
+			for _, value := range cacheControl {
+				c.Response().Header.Add(fiber.HeaderCacheControl, value)
+			}
+			cfg := StreamConfig[struct{}, struct{}]{
+				OnRunEnd: func(struct{}, *ai.RunInfo, error) { t.Error("OnRunEnd was called for a stream that was taken back") },
+				OnClose:  func(struct{}, error) { t.Error("OnClose was called for a stream that was taken back") },
+			}
+
+			err := serveTestStream(c, &cfg, func(context.Context, func(data []byte) error) error {
+				t.Error("the stream started")
+				return nil
+			})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			_, ok := errors.AsType[*Error](err)
+			require.True(t, ok, "whoever still answers the request reads its status, as from Run")
+			response := &c.RequestCtx().Response
+			require.False(t, response.IsBodyStream(), "nothing is sent")
+			require.Empty(t, response.Body())
+			require.NotEqual(t, fiber.MIMETextEventStream, string(response.Header.ContentType()), "the answer is not an event stream")
+			var sent []string
+			for _, value := range response.Header.PeekAll(fiber.HeaderCacheControl) {
+				sent = append(sent, string(value))
+			}
+			require.Equal(t, cacheControl, sent)
+			require.Empty(t, response.Header.Peek("X-Accel-Buffering"))
+		})
+	}
 }
 
 // serveTestStream answers c with the stream that serve writes, as AGUI and Vercel do
@@ -4199,12 +3827,6 @@ func serveTestStream(
 		func(ctx context.Context, _ *supervisedRun[struct{}], _ []ai.RunOption, send func(data []byte) error) error {
 			return serve(ctx, send)
 		})
-}
-
-// withStreamEndGrace returns cfg with grace as the time that a write to a stalled client may block.
-func withStreamEndGrace[Deps, A any](cfg StreamConfig[Deps, A], grace time.Duration) StreamConfig[Deps, A] {
-	cfg.grace = grace
-	return cfg
 }
 
 // fatalRecorder is a testing.TB that records how a test failed, instead of failing.

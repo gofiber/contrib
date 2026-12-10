@@ -373,6 +373,7 @@ Both are forms of one type, `StreamConfig`, whose `Adapter` is an `agui.Config` 
 | OnRunEnd          | `func(Deps, *ai.RunInfo, error)`          | Called once when the run has ended, before `OnClose`, with what the run consumed.                            | `nil`                                  |
 | Adapter           | `agui.Config` or `vercel.Config`          | Settings of the protocol: its version, the request limits and the sanitization of the history of the client. | the zero value                         |
 | Timeout           | `time.Duration`                           | Ends a run that takes longer.                                                                                | `0` (no timeout)                       |
+| WriteTimeout      | `time.Duration`                           | Closes the connection of a client that has not taken a write for that long. A negative value turns it off.   | `5 * time.Second`                      |
 | HeartbeatInterval | `time.Duration`                           | Interval of the comment lines that keep a stream open and reveal a client that left.                         | `5 * time.Second`                      |
 | DisableHeartbeat  | `bool`                                    | Turns the heartbeat off.                                                                                     | `false`                                |
 | CancelOnShutdown  | `bool`                                    | Cancels the run when the server starts shutting down, instead of waiting for it.                             | `false`                                |
@@ -409,9 +410,10 @@ Both are forms of one type, `StreamConfig`, whose `Adapter` is an `agui.Config` 
 ## Timeouts, disconnects and shutdown
 
 - **Disconnects.** While a stream is open, `AGUI` and `Vercel` write a comment line every `HeartbeatInterval`. A write that fails cancels the run, so a client that closed its connection is noticed within a few heartbeats. With `DisableHeartbeat`, it is noticed only when the next event fails to write, so set a `Timeout` as well.
-- **Timeout.** `AGUI` and `Vercel` have none by default: set one to bound a run whose client keeps its connection open without reading, which nothing else notices. `Run` and `MCP` cannot notice a client that left at all, so their default is 5 minutes.
+- **Timeout.** `AGUI` and `Vercel` have none by default: set one to bound a run. `Run` and `MCP` cannot notice a client that left at all, so their default is 5 minutes.
+- **Clients that stop reading.** A client that keeps its connection open without reading makes the writes to it block instead of fail, once the socket buffers are full. When a write of `AGUI` or `Vercel` has been blocked for `WriteTimeout`, 5 seconds by default, the connection is closed and the run canceled, and `OnRunEnd` and `OnClose` receive `sse.ErrWriteTimeout`. A run that completed before its last events or the end of the response reached the client has reported its end already, with nil: the connection is still closed once that write has been blocked for `WriteTimeout`. A stream that waits for the next event is not cut, however long it waits. A negative `WriteTimeout` turns the cut off: a write to a client that stopped reading then stays blocked until the deadline of `fiber.Config.WriteTimeout`, and without one, neither `Timeout` nor a shutdown ends that stream.
 - **Shutdown.** A shutdown waits for the runs in flight. With `CancelOnShutdown`, the handlers cancel them when the server starts shutting down, and `OnRunEnd` and `OnClose` receive an error that wraps `ai.ErrRunCancelled`.
-- **`WriteTimeout`.** `fiber.Config.WriteTimeout` applies to a whole response and cuts every stream that takes longer. Leave it at zero, or set it above the longest run that you accept.
+- **`WriteTimeout`.** `fiber.Config.WriteTimeout` sets a deadline for the writes of a whole response, such as one of `Run` or `MCP`. It does not apply to the streams of `AGUI` and `Vercel`, whose writes each get their own `WriteTimeout`, as above, unless that is turned off: then the first write of a stream after the deadline fails and ends it. An idle stream without heartbeats is not cut until it writes again; `Timeout` bounds the run itself.
 
 How a stream ends:
 
@@ -443,7 +445,7 @@ app.Post("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[Deps]{Deps: d
 
 - **`cors`** comes first, because a preflight request carries no credentials.
 - **`timeout`** cancels a run of `Run`. It does not stop a stream or an `MCP` call that has started: their `Timeout` does. A request that it gave up on before the run started is not run.
-- **`compress`** works in front of the streaming handlers: each event still reaches the client as it is written.
+- **`compress`** leaves the streams of `AGUI` and `Vercel` alone, as it does every event stream: each event reaches the client as it is written, uncompressed.
 - **[`hostauthorization`](https://docs.gofiber.io/next/middleware/hostauthorization)** belongs in front of `AGUI`, `Vercel` and `Run` on a server that browsers can reach and that authenticates nobody, such as one on the machine of a developer. It turns away a page of another site that reaches the server by DNS rebinding, which `cors` does not. `MCP` checks the `Origin` header itself.
 
 ## Requests
