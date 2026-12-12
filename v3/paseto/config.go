@@ -8,9 +8,10 @@ import (
 	"fmt"
 	"time"
 
+	"aidanwoods.dev/go-paseto"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
-	"github.com/o1egl/paseto"
+	o1eglpaseto "github.com/o1egl/paseto"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -44,7 +45,7 @@ type Config struct {
 	// PrivateKey to sign public tokens
 	//
 	// If it's set the middleware will use public tokens
-	// Required if SymmetricKey is not set
+	// Required if SymmetricKey is not set (Version2 only)
 	PrivateKey ed25519.PrivateKey
 
 	// PublicKey to verify public tokens
@@ -56,6 +57,20 @@ type Config struct {
 	// Extractor defines a function to extract the token from the request.
 	// Optional. Default: FromAuthHeader("Bearer").
 	Extractor extractors.Extractor
+
+	// Version defines the PASETO protocol version to validate (Version2, Version3, or Version4).
+	// Optional. Default: Version2
+	Version Version
+
+	// Implicit defines optional implicit assertion bytes for PASETO v3/v4 tokens.
+	// Optional. Default: nil
+	Implicit []byte
+
+	// Pre-converted keys populated by configDefault for v3/v4 so invalid keys fail at startup.
+	v3SymKey paseto.V3SymmetricKey
+	v4SymKey paseto.V4SymmetricKey
+	v3PubKey paseto.V3AsymmetricPublicKey
+	v4PubKey paseto.V4AsymmetricPublicKey
 }
 
 // ConfigDefault is the default config
@@ -65,6 +80,7 @@ var ConfigDefault = Config{
 	Validate:       nil,
 	SymmetricKey:   nil,
 	Extractor:      extractors.FromAuthHeader("Bearer"),
+	Version:        Version2,
 }
 
 func defaultErrorHandler(c fiber.Ctx, err error) error {
@@ -77,7 +93,7 @@ func defaultErrorHandler(c fiber.Ctx, err error) error {
 }
 
 func defaultValidateFunc(data []byte) (any, error) {
-	var payload paseto.JSONToken
+	var payload o1eglpaseto.JSONToken
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return nil, ErrDataUnmarshal
 	}
@@ -86,8 +102,8 @@ func defaultValidateFunc(data []byte) (any, error) {
 		return nil, ErrExpiredToken
 	}
 	if err := payload.Validate(
-		paseto.ValidAt(time.Now()), paseto.Subject(pasetoTokenSubject),
-		paseto.ForAudience(pasetoTokenAudience),
+		o1eglpaseto.ValidAt(time.Now()), o1eglpaseto.Subject(pasetoTokenSubject),
+		o1eglpaseto.ForAudience(pasetoTokenAudience),
 	); err != nil {
 		return "", err
 	}
@@ -124,6 +140,20 @@ func configDefault(authConfigs ...Config) Config {
 		config.Extractor = extractors.FromAuthHeader("Bearer")
 	}
 
+	if config.Version == 0 {
+		config.Version = Version2
+	}
+
+	switch config.Version {
+	case Version2, Version3, Version4:
+	default:
+		panic(fmt.Sprintf("Fiber: PASETO middleware: unsupported PASETO version %d", config.Version))
+	}
+
+	if config.Version == Version2 && len(config.Implicit) > 0 {
+		panic("Fiber: PASETO middleware: implicit assertions are not supported in PASETO v2")
+	}
+
 	if config.SymmetricKey != nil {
 		if len(config.SymmetricKey) != chacha20poly1305.KeySize {
 			panic(
@@ -137,8 +167,44 @@ func configDefault(authConfigs ...Config) Config {
 		if config.PublicKey != nil || config.PrivateKey != nil {
 			panic("Fiber: PASETO middleware: can't use PublicKey or PrivateKey with SymmetricKey")
 		}
-	} else if config.PublicKey == nil || config.PrivateKey == nil {
-		panic("Fiber: PASETO middleware: need both PublicKey and PrivateKey")
+
+		switch config.Version {
+		case Version3:
+			symKey, err := paseto.V3SymmetricKeyFromBytes(config.SymmetricKey)
+			if err != nil {
+				panic(fmt.Sprintf("Fiber: PASETO middleware: invalid v3 symmetric key: %v", err))
+			}
+			config.v3SymKey = symKey
+		case Version4:
+			symKey, err := paseto.V4SymmetricKeyFromBytes(config.SymmetricKey)
+			if err != nil {
+				panic(fmt.Sprintf("Fiber: PASETO middleware: invalid v4 symmetric key: %v", err))
+			}
+			config.v4SymKey = symKey
+		}
+	} else if config.Version == Version2 {
+		if config.PublicKey == nil || config.PrivateKey == nil {
+			panic("Fiber: PASETO middleware: need both PublicKey and PrivateKey")
+		}
+	} else {
+		if config.PublicKey == nil {
+			panic("Fiber: PASETO middleware: need PublicKey")
+		}
+
+		switch config.Version {
+		case Version3:
+			pubKey, err := toV3PublicKey(config.PublicKey)
+			if err != nil {
+				panic(fmt.Sprintf("Fiber: PASETO middleware: invalid v3 public key: %v", err))
+			}
+			config.v3PubKey = pubKey
+		case Version4:
+			pubKey, err := toV4PublicKey(config.PublicKey)
+			if err != nil {
+				panic(fmt.Sprintf("Fiber: PASETO middleware: invalid v4 public key: %v", err))
+			}
+			config.v4PubKey = pubKey
+		}
 	}
 
 	return config
