@@ -10,8 +10,8 @@ github.com/fxamacker/cbor/v2 v2.10.0 h1:HVF3T5vYwLqO81ebPirWEPNv2SMrUMD3HLnKgEr6
 github.com/fxamacker/cbor/v2 v2.10.0/go.mod h1:uSwlToFuT9BZAKRxxVm3qQC8DR4tlWl7D6pf20iRYH4=
 github.com/goccy/go-yaml v1.19.2 h1:PmFC1S6h8ljIz6gMRBopkjP1TVT7xuwrButHID66PoM=
 github.com/goccy/go-yaml v1.19.2/go.mod h1:XBurs7gK8ATbW4ZPGKgcbrY1Br56PdM69F7LkFRi1kA=
-github.com/gofiber/fiber/v3 v3.7.0 h1:aF+GfB7nP9Dd0wVsv6wmr8675v66OGfjSyoDhPmvKEo=
-github.com/gofiber/fiber/v3 v3.7.0/go.mod h1:7dlbpUZ789TJg4q/VfdS1UWDtB6Fl/Smk6ZYZusMpAQ=
+github.com/gofiber/fiber/v3 v3.8.0 h1:yzYnmhu7/aOzVTjFuVwd5F7zx8Wgbp5oI7iPEIRMq+M=
+github.com/gofiber/fiber/v3 v3.8.0/go.mod h1:JTJy+LkEI+vMWcys5zjLJPyfmgQ4ykVVcPpbMNIg+OY=
 github.com/gofiber/schema v1.11.2 h1:NkzTdyXzizYw4Mtn7mfccl6mDvXTgbyN8bA6CDCwsis=
 github.com/gofiber/schema v1.11.2/go.mod h1:I/XJCYksHGxe1zGTGH+v7EKyljGdahwQPlf1Cj0/Fqk=
 github.com/gofiber/utils/v2 v2.6.6 h1:sQh7xRZSzcq6WG/l311J4GTbeJy0AcSf+9MEo8t6350=
@@ -58,8 +58,8 @@ github.com/valllabh/ocsf-schema-golang v1.0.3 h1:eR8k/3jP/OOqB8LRCtdJ4U+vlgd/gk5
 github.com/valllabh/ocsf-schema-golang v1.0.3/go.mod h1:sZ3as9xqm1SSK5feFWIR2CuGeGRhsM7TR1MbpBctzPk=
 github.com/valyala/bytebufferpool v1.0.0 h1:GqA5TC/0021Y/b9FG4Oi9Mr3q7XYx6KllzawFIhcdPw=
 github.com/valyala/bytebufferpool v1.0.0/go.mod h1:6bBcMArwyJ5K/AmCkWv1jt77kVWyCJ6HpOuEn7z0Csc=
-github.com/valyala/fasthttp v1.82.0 h1:IdQvlpDLiVMIqMmXOgEMRm+1x+JAhQB7/fknYDNOxsw=
-github.com/valyala/fasthttp v1.82.0/go.mod h1:1Fd1Iv36qOEq3SfEmpOm2vLQu7eWyHH/ai+W/wScPbM=
+github.com/valyala/fasthttp v1.83.0 h1:ItCR+a6Ul1dmWRHUGK5qMREcYcndRc8lRZTy6ygwGug=
+github.com/valyala/fasthttp v1.83.0/go.mod h1:cETsIctHKkn3rHp09ALVAfIVRzwtygQG2PetssxPwOw=
 github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
 github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
 github.com/yosida95/uritemplate/v3 v3.0.2 h1:Ed3Oyj9yrmi9087+NczuL5BwkIc4wvTb5zIM+UJPGz4=
