@@ -489,6 +489,9 @@ func serveStream[Deps, A any](
 		HeartbeatInterval: heartbeatInterval(opts.HeartbeatInterval),
 		DisableHeartbeat:  opts.DisableHeartbeat,
 		WriteTimeout:      streamWriteTimeout(opts.WriteTimeout),
+		// CancelOnShutdown decides what a shutdown does to the run, which then ends the stream
+		// with its last event: without it the shutdown waits for the run.
+		KeepOpenOnShutdown: true,
 		Handler: func(_ fiber.Ctx, stream *sse.Stream) error {
 			err := serve(stream.Context(), run, options, func(data []byte) error {
 				// Safe: Event writes the string before it returns.

@@ -1256,14 +1256,15 @@ func Test_Stream_Heartbeat(t *testing.T) {
 
 			_, body := post(t, newApp(protocol.path, protocol.handler(slowAgent(), config)), protocol.path, protocol.body)
 			data, heartbeats := parseSSE(body)
-			require.Positive(t, heartbeats, "an idle stream should carry heartbeat comments")
+			// sse opens every stream with an empty comment, which reads as one heartbeat.
+			require.Greater(t, heartbeats, 1, "an idle stream should carry heartbeat comments")
 			require.Equal(t, "done", protocol.text(t, body))
 			require.Len(t, data, protocol.records)
 
 			config.DisableHeartbeat = true
 			_, body = post(t, newApp(protocol.path, protocol.handler(slowAgent(), config)), protocol.path, protocol.body)
 			_, heartbeats = parseSSE(body)
-			require.Zero(t, heartbeats)
+			require.Equal(t, 1, heartbeats, "only the comment that opens the stream")
 		})
 	}
 }
