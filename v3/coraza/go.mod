@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/corazawaf/coraza/v3 v3.8.1
 	github.com/gofiber/fiber/v3 v3.7.0
-	github.com/valyala/fasthttp v1.82.0
+	github.com/valyala/fasthttp v1.83.0
 )
 
 require (
