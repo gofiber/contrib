@@ -1126,17 +1126,22 @@ func Test_Logger_TimedOutHandler(t *testing.T) {
 	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
 	assert.NoError(t, err)
 	assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+	// Fiber sends its timeout response with Connection: close, so the entry carries that header too.
+	assert.True(t, resp.Close)
 
 	var logs map[string]any
 	assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
 	assert.Equal(t, map[string]any{
-		"level":         "error",
-		"message":       "Server error",
-		FieldStatus:     float64(fiber.StatusServiceUnavailable),
-		FieldResBody:    fiber.ErrServiceUnavailable.Message,
-		FieldBytesSent:  float64(len(fiber.ErrServiceUnavailable.Message)),
-		FieldRequestID:  "",
-		FieldResHeaders: map[string]any{fiber.HeaderContentType: fiber.MIMETextPlainCharsetUTF8},
+		"level":        "error",
+		"message":      "Server error",
+		FieldStatus:    float64(fiber.StatusServiceUnavailable),
+		FieldResBody:   fiber.ErrServiceUnavailable.Message,
+		FieldBytesSent: float64(len(fiber.ErrServiceUnavailable.Message)),
+		FieldRequestID: "",
+		FieldResHeaders: map[string]any{
+			fiber.HeaderConnection:  "close",
+			fiber.HeaderContentType: fiber.MIMETextPlainCharsetUTF8,
+		},
 	}, logs)
 }
 
