@@ -8,7 +8,7 @@ require (
 	github.com/gofiber/utils/v2 v2.6.6
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/stretchr/testify v1.12.1
-	github.com/valyala/fasthttp v1.82.0
+	github.com/valyala/fasthttp v1.83.0
 )
 
 require (
