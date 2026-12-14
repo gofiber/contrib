@@ -17,7 +17,7 @@ require (
 	github.com/goccy/go-json v0.12.0 // indirect
 	github.com/gofiber/schema v1.11.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/klauspost/compress v1.20.5 // indirect
+	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/lestrrat-go/blackmagic v1.0.4 // indirect
 	github.com/lestrrat-go/dsig v1.5.0 // indirect
 	github.com/lestrrat-go/dsig-secp256k1 v1.0.0 // indirect
