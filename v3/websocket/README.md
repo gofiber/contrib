@@ -8,7 +8,7 @@ id: websocket
 [![Discord](https://img.shields.io/discord/704680098577514527?style=flat&label=%F0%9F%92%AC%20discord&color=00ACD7)](https://gofiber.io/discord)
 ![Test](https://github.com/gofiber/contrib/workflows/Test%20websocket/badge.svg)
 
-Based on [Fasthttp WebSocket](https://github.com/fasthttp/websocket) for [Fiber](https://github.com/gofiber/fiber) with available `fiber.Ctx` methods like [Locals](https://docs.gofiber.io/api/ctx#locals), [Params](https://docs.gofiber.io/api/ctx#params), [Query](https://docs.gofiber.io/api/ctx#query) and [Cookies](https://docs.gofiber.io/api/ctx#cookies).
+Based on [`github.com/valyala/fasthttp/websocket`](https://github.com/valyala/fasthttp/tree/master/websocket) for [Fiber](https://github.com/gofiber/fiber) with available `fiber.Ctx` methods like [Locals](https://docs.gofiber.io/api/ctx#locals), [Params](https://docs.gofiber.io/api/ctx#params), [Query](https://docs.gofiber.io/api/ctx#query) and [Cookies](https://docs.gofiber.io/api/ctx#cookies).
 
 For a plain WebSocket event-bus helper, use the [`event`](./event/README.md) subpackage. It keeps ordinary WebSocket wire compatibility and is separate from the Socket.IO protocol implementation in `github.com/gofiber/contrib/v3/socketio`.
 
@@ -40,10 +40,10 @@ func New(handler func(*websocket.Conn), config ...websocket.Config) fiber.Handle
 | Subprotocols        | `[]string`                   | Subprotocols this server supports, in order of preference. The first entry the client also offers is negotiated.               | `nil`                  |
 | Origins             | `[]string`                   | Allowed Origins based on the Origin header, compared case-insensitively. If empty, everything is allowed.                     | `nil`                  |
 | AllowEmptyOrigin    | `bool`                       | Allows connections without an Origin header when Origins is configured. Useful for non-browser clients.                       | `false`                |
-| ReadBufferSize      | `int`                        | ReadBufferSize specifies the I/O buffer size in bytes for incoming messages.                                                  | `0` (Use default size) |
-| WriteBufferSize     | `int`                        | WriteBufferSize specifies the I/O buffer size in bytes for outgoing messages.                                                 | `0` (Use default size) |
-| WriteBufferPool     | `websocket.BufferPool`       | WriteBufferPool is a pool of buffers for write operations.                                                                    | `nil`                  |
-| EnableCompression   | `bool`                       | EnableCompression specifies if the client should attempt to negotiate per message compression (RFC 7692).                     | `false`                |
+| ReadBufferSize      | `int`                        | Deprecated: has no effect, the connection sizes its own buffers.                                                              | `0`                    |
+| WriteBufferSize     | `int`                        | Deprecated: has no effect, the connection sizes its own buffers.                                                              | `0`                    |
+| WriteBufferPool     | `websocket.BufferPool`       | Deprecated: has no effect, write buffers are pooled by the connection.                                                        | `nil`                  |
+| EnableCompression   | `bool`                       | Negotiates per-message compression (RFC 7692) without context takeover when the client offers it. Messages below 512 bytes are sent uncompressed. | `false`                |
 | RecoverHandler      | `func(*websocket.Conn)`      | RecoverHandler is a panic handler function that recovers from panics.                                                         | `defaultRecover`       |
 
 ## Example
@@ -81,7 +81,7 @@ func main() {
         log.Println(c.Query("v"))         // 1.0
         log.Println(c.Cookies("session")) // ""
 
-        // websocket.Conn bindings https://pkg.go.dev/github.com/fasthttp/websocket?tab=doc#pkg-index
+        // websocket.Conn has the methods of https://pkg.go.dev/github.com/gorilla/websocket#Conn
         var (
             mt  int
             msg []byte
@@ -124,17 +124,16 @@ assertion:
 | Reason                                                     | Status                    |
 |:-----------------------------------------------------------|:--------------------------|
 | Origin not in `Origins` (RFC 6455 section 4.2.2)            | `403 Forbidden`           |
-| Missing/blank `Sec-WebSocket-Key`, unsupported version, or only one of the `Upgrade`/`Connection` signals | `400 Bad Request` |
+| Only one of the `Upgrade`/`Connection` signals, `Connection: close`, HTTP/1.0, a request body, an unsupported version, or a missing, repeated or malformed `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, `Sec-WebSocket-Protocol` or `Sec-WebSocket-Extensions` | `400 Bad Request` |
 | Request method is not `GET`                                 | `405 Method Not Allowed`  |
-| Earlier middleware set `Sec-WebSocket-Extensions` on the response (application extensions are unsupported) | `500 Internal Server Error` |
+| Earlier middleware set `Sec-WebSocket-Extensions` on the response (application extensions are unsupported), or a `Sec-WebSocket-Protocol` that is not one token | `500 Internal Server Error` |
 
 Rejected handshakes also carry `Sec-WebSocket-Version: 13` so a client that asked for
 another version learns which one the server speaks (RFC 6455 section 4.4). Headers set
 by earlier middleware are left in place.
 
 The `Err` field of the `*websocket.UpgradeError` holds why the handshake was refused,
-usually the upgrader's [`HandshakeError`](https://pkg.go.dev/github.com/fasthttp/websocket#HandshakeError),
-such as `websocket: request origin not allowed by Upgrader.CheckOrigin`, and its
+usually the error from the library's `Accept`, such as `websocket: origin not allowed`, and its
 `StatusCode()` method returns the status. `Error()` returns only the status text, so
 the reason reaches the client only if the `ErrorHandler` sends it. To log it:
 
@@ -156,25 +155,61 @@ answered with `500 Internal Server Error`.
 
 ## Reads and writes
 
-`c.ReadMessage()` reads messages up to 64 KiB into a pooled buffer and returns an exact-size
-copy; a larger message comes back in its own buffer, as from the library's `ReadMessage`.
-Bound message size with `SetReadLimit`: `ReadMessage` and `ReadJSON` apply it to the message as read, so
-with `EnableCompression` it bounds what a compressed message inflates to, not only the bytes on
-the wire. For zero-copy reads use `NextReader` with your own buffer; only the wire size is
-checked there, so bound what you read from it yourself.
+`c.ReadMessage()` returns a buffer the caller owns. Without a read limit the library reads the
+message whole and `ReadMessage` returns an exact-size copy. With one, it reads messages up to
+64 KiB into a pooled buffer and returns an exact-size copy, and a larger message comes back in
+its own buffer. Bound message size with `SetReadLimit`: `ReadMessage`, `ReadJSON` and
+`NextReader` apply it to the message as read, so with `EnableCompression` it bounds what a
+compressed message inflates to, not only the bytes on the wire. For zero-copy reads use
+`NextReader` with your own buffer.
 
-Replies to a burst of pipelined frames leave in one write instead of one per frame: writes
-made while the handler still has unread frames wait until it asks for the next one, at most
-64 KiB or 1 ms. Writes made while nothing is waiting to be read go out immediately, so
-push-only handlers are unaffected, and frames are never reordered. With 5-byte frames and
-16 in flight per connection, server CPU per frame goes from 5.7 µs to 1.0 µs.
+The upgrade runs through the library's `Accept`. fasthttp still sends the 101, so middleware
+running after `c.Next()` sees the status and headers and can add its own. `c.NetConn()`
+returns the socket.
 
-To own the connection the upgrade runs through the library's `net/http` `Upgrader` on a
-fasthttp-backed hijack. fasthttp still sends the 101, so middleware running after `c.Next()`
-sees the status and headers and can add its own, and `Sec-WebSocket-Key` is validated as
-RFC 6455 requires. `c.NetConn()` returns the middleware's connection; its `UnsafeConn()`
-is the socket underneath. `Close` sends what is pending, waiting at most 100 ms for a peer
-that is not reading, and interrupts a write stalled on that peer.
+## Compared to versions based on `github.com/fasthttp/websocket`
+
+`*websocket.Conn` keeps the methods of gorilla's connection, emulated on the library's
+context-based API, with these differences:
+
+- `c.Conn` is no longer a `*github.com/fasthttp/websocket.Conn`, and `WritePreparedMessage`
+  is gone. `JoinMessages` takes any value with a `NextReader` method, so `c.Conn` and `c`
+  both work.
+- Errors come from `github.com/valyala/fasthttp/websocket`: a peer's Close frame is its
+  `CloseError`, which `IsCloseError` and `IsUnexpectedCloseError` understand.
+  `errors.As` with `*github.com/fasthttp/websocket.CloseError` and comparisons with that
+  package's `ErrCloseSent` or `ErrReadLimit` no longer match; use this package's.
+  `UpgradeError.Err` is the library's error rather than a `HandshakeError`.
+- The library answers every ping and the peer's Close frame itself. A ping handler cannot
+  withhold the Pong, and a close handler cannot change the reply. An error a ping or pong
+  handler returns ends the read, as before, and also closes the connection. The close
+  handler also runs for the Close frame the library sends after a protocol error by the
+  peer, which then fails the read with that `CloseError`.
+- `WriteControl` sends a Ping or Close frame from its own goroutine and returns without its
+  write error. A Ping carries the library's payload rather than the one given, and is skipped
+  while an earlier one waits for its Pong, at most until the earlier Ping's deadline
+  (`WriteMessage` uses the write deadline). The library only sees a Pong while a read is in
+  progress, so a handler that pings but never reads sends the next Ping only once that
+  deadline has passed, and none after a Ping without one. A Pong can only be sent from a
+  ping handler, where the library sends it anyway; elsewhere `WriteControl` returns an error.
+- A Close frame without a status is sent as a normal closure, and one with a code RFC 6455
+  section 7.4 does not allow on the wire is refused. After `WriteControl` of a Close frame,
+  `Close` waits up to 100 ms for the close handshake before it closes the socket. Until the
+  peer's reply arrives the library reads on its own between your reads: data messages that
+  arrive meanwhile can be discarded, and the ping and pong handlers can run on its goroutine.
+- `EnableWriteCompression` and `SetCompressionLevel` have no effect.
+- A read or write that runs past its deadline closes the connection, and so does a write
+  started after its deadline. A `Read` of a `NextReader` after the read deadline fails even
+  when the rest of the message has already arrived.
+- Writes of pipelined replies are no longer coalesced into fewer socket writes, and
+  `c.NetConn()` returns the socket rather than a wrapper with an `UnsafeConn` method.
+- The handshake is checked more strictly; the `400` row above lists what is refused. A request
+  with several defects can get a different status than before, as the origin is checked after
+  the handshake headers.
+- Empty and repeated `Subprotocols` entries are dropped, and `New` panics on one that is not an
+  HTTP token. A Sec-WebSocket-Protocol set on the response by earlier middleware must be one
+  subprotocol, and is only kept when the client offered it.
+- A refused handshake answers `405` with an `Allow: GET` header.
 
 ## Note with cache middleware
 
@@ -242,7 +277,7 @@ app.Get("/ws/:id", websocket.New(func(c *websocket.Conn) {}, cfg))
 
 ## Note for WebSocket subprotocols
 
-The config `Subprotocols` only helps you negotiate subprotocols and sets a `Sec-Websocket-Protocol` header if it has a suitable subprotocol. For more about negotiates process, check the comment for `Subprotocols` in [fasthttp.Upgrader](https://pkg.go.dev/github.com/fasthttp/websocket#Upgrader) .
+The config `Subprotocols` only helps you negotiate subprotocols and sets a `Sec-Websocket-Protocol` header if it has a suitable subprotocol. For more about negotiates process, check the comment for `Subprotocols` in [`AcceptOptions`](https://pkg.go.dev/github.com/valyala/fasthttp/websocket#AcceptOptions).
 
 All connections will be sent to the handler function no matter whether the subprotocol negotiation is successful or not. You can get the selected subprotocol from `conn.Subprotocol()`. 
 

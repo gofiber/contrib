@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	vws "github.com/valyala/fasthttp/websocket"
 )
 
 func TestWebSocketMiddlewareDefaultConfig(t *testing.T) {
@@ -523,16 +525,12 @@ func setupTestApp(cfg Config, h func(c *Conn)) *fiber.App {
 }
 
 func TestWebSocketIsCloseError(t *testing.T) {
-	closeError := IsCloseError(&websocket.CloseError{
-		Code: websocket.CloseNormalClosure,
-	}, websocket.CloseNormalClosure)
+	closeError := IsCloseError(vws.CloseError{Code: vws.StatusNormalClosure}, CloseNormalClosure)
 	assert.Equal(t, true, closeError)
 }
 
 func TestWebSocketIsUnexpectedCloseError(t *testing.T) {
-	closeError := IsUnexpectedCloseError(&websocket.CloseError{
-		Code: websocket.CloseNormalClosure,
-	}, websocket.CloseAbnormalClosure)
+	closeError := IsUnexpectedCloseError(vws.CloseError{Code: vws.StatusNormalClosure}, CloseAbnormalClosure)
 	assert.Equal(t, true, closeError)
 }
 
@@ -843,20 +841,19 @@ func TestWebSocketRejectedHandshakeExposesReason(t *testing.T) {
 			name:    "unsupported version",
 			headers: handshake([2]string{fiber.HeaderSecWebSocketVersion, "12"}),
 			status:  fiber.StatusBadRequest,
-			keyword: "version",
+			keyword: "Version",
 		},
 		{
 			name:    "upgrade without connection",
 			headers: [][2]string{{fiber.HeaderUpgrade, "websocket"}},
 			status:  fiber.StatusBadRequest,
-			keyword: "'Connection' header",
+			keyword: "upgrade request",
 		},
 		{
-			// The upgrader answers 426; the middleware turns it into 400.
 			name:    "connection without upgrade",
 			headers: [][2]string{{fiber.HeaderConnection, "Upgrade"}},
 			status:  fiber.StatusBadRequest,
-			keyword: "'Upgrade' header",
+			keyword: "upgrade request",
 		},
 		{
 			name:    "method not GET",
@@ -928,10 +925,7 @@ func TestWebSocketRejectedHandshakeExposesReason(t *testing.T) {
 				assert.ErrorIs(t, got, tc.reason)
 				return
 			}
-			var he websocket.HandshakeError
-			require.ErrorAs(t, got, &he)
-			assert.Equal(t, he, ue.Err)
-			assert.Contains(t, he.Error(), tc.keyword)
+			assert.Contains(t, ue.Err.Error(), tc.keyword)
 		})
 	}
 }
@@ -1306,14 +1300,8 @@ func TestReadLimitBoundsDecompressedMessage(t *testing.T) {
 			})
 			defer app.Shutdown()
 
-			dialer := websocket.Dialer{EnableCompression: true}
-			conn, resp, err := dialer.Dial("ws://localhost:3000/ws/message", nil)
-			require.NoError(t, err)
-			defer conn.Close()
-			require.Contains(t, resp.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate")
-
-			conn.EnableWriteCompression(true)
-			require.NoError(t, conn.WriteMessage(websocket.TextMessage, payload))
+			conn := dialCompressed(t, "ws://localhost:3000/ws/message", nil)
+			require.NoError(t, conn.Write(context.Background(), vws.MessageText, payload))
 
 			select {
 			case err := <-readErr:
@@ -1322,11 +1310,28 @@ func TestReadLimitBoundsDecompressedMessage(t *testing.T) {
 				t.Fatal("timed out waiting for the handler's read")
 			}
 
-			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
-			_, _, err = conn.ReadMessage()
-			require.True(t, IsCloseError(err, CloseMessageTooBig), "expected a 1009 close, got %v", err)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _, err := conn.Read(ctx)
+			require.Equal(t, vws.StatusMessageTooBig, vws.CloseStatus(err), "expected a 1009 close, got %v", err)
 		})
 	}
+}
+
+// dialCompressed dials with permessage-deflate through
+// github.com/valyala/fasthttp/websocket, whose compressed writes, unlike
+// github.com/fasthttp/websocket's, klauspost/compress v1.21 accepts.
+func dialCompressed(t *testing.T, url string, dial fasthttp.DialFunc) *vws.Conn {
+	t.Helper()
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(resp)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := vws.Dial(ctx, url, &vws.DialOptions{Dial: dial, Response: resp, CompressionMode: vws.CompressionNoContextTakeover})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	require.Contains(t, string(resp.Header.Peek(fiber.HeaderSecWebSocketExtensions)), "permessage-deflate")
+	return conn
 }
 
 func TestReadLimitErrorStopsNextReader(t *testing.T) {
@@ -1342,29 +1347,14 @@ func TestReadLimitErrorStopsNextReader(t *testing.T) {
 	})
 	defer app.Shutdown()
 
-	dialer := websocket.Dialer{EnableCompression: true}
-	conn, _, err := dialer.Dial("ws://localhost:3000/ws/message", nil)
-	require.NoError(t, err)
-	defer conn.Close()
-
-	conn.EnableWriteCompression(true)
-	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(strings.Repeat("a", 1<<20))))
-	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("next")))
+	conn := dialCompressed(t, "ws://localhost:3000/ws/message", nil)
+	require.NoError(t, conn.Write(context.Background(), vws.MessageText, []byte(strings.Repeat("a", 1<<20))))
+	require.NoError(t, conn.Write(context.Background(), vws.MessageText, []byte("next")))
 
 	select {
 	case err := <-next:
 		require.ErrorIs(t, err, ErrReadLimit, "NextReader returned the message pipelined behind the oversized one")
 	case <-time.After(5 * time.Second):
 		t.Fatal("NextReader blocked after ErrReadLimit")
-	}
-}
-
-func TestSentinelErrorsMatchTheLibrary(t *testing.T) {
-	for _, pair := range [][2]error{
-		{websocket.ErrBadHandshake, ErrBadHandshake},
-		{websocket.ErrCloseSent, ErrCloseSent},
-		{websocket.ErrReadLimit, ErrReadLimit},
-	} {
-		require.ErrorIs(t, pair[0], pair[1])
 	}
 }

@@ -24,7 +24,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
+	vws "github.com/valyala/fasthttp/websocket"
 	"go.uber.org/goleak"
 )
 
@@ -689,12 +691,13 @@ func TestPingIsSentAtInterval(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 
 	pings := make(chan struct{}, 4)
-	conn.SetPingHandler(func(_ string) error {
+	// Answered as gorilla's default handler does: the server keeps one ping in flight.
+	conn.SetPingHandler(func(data string) error {
 		select {
 		case pings <- struct{}{}:
 		default:
 		}
-		return nil
+		return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
 	})
 
 	go func() {
@@ -846,22 +849,24 @@ func TestReadLimitRejectsOversizedCompressedMessage(t *testing.T) {
 		_ = app.Listener(ln)
 	}()
 
-	dialer := &websocket.Dialer{
-		NetDial: func(_, _ string) (net.Conn, error) {
-			return ln.Dial()
-		},
-		HandshakeTimeout:  5 * time.Second,
-		EnableCompression: true,
-	}
-	conn, resp, err := dialWithRetry(dialer, "ws://"+ln.Addr().String())
+	// github.com/valyala/fasthttp/websocket's client: klauspost/compress v1.21
+	// refuses github.com/fasthttp/websocket's compressed writes.
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(resp)
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDial()
+	conn, err := vws.Dial(dialCtx, "ws://"+ln.Addr().String(), &vws.DialOptions{
+		Dial:            func(string) (net.Conn, error) { return ln.Dial() },
+		Response:        resp,
+		CompressionMode: vws.CompressionNoContextTakeover,
+	})
 	require.NoError(t, err)
-	defer func() { _ = conn.Close() }()
-	require.Contains(t, resp.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate")
+	defer func() { _ = conn.CloseNow() }()
+	require.Contains(t, string(resp.Header.Peek("Sec-WebSocket-Extensions")), "permessage-deflate")
 
 	// 1 MiB of zeros is a few KiB on the wire: under the limit as the library
 	// counts it, far over it once inflated.
-	conn.EnableWriteCompression(true)
-	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, make([]byte, 1<<20)))
+	require.NoError(t, conn.Write(context.Background(), vws.MessageBinary, make([]byte, 1<<20)))
 
 	select {
 	case discErr := <-disconnected:
@@ -871,9 +876,10 @@ func TestReadLimitRejectsOversizedCompressedMessage(t *testing.T) {
 	}
 	require.Zero(t, delivered.Load(), "the message over the limit reached a listener")
 
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
-	_, _, err = conn.ReadMessage()
-	require.True(t, websocket.IsCloseError(err, websocket.CloseMessageTooBig), "expected a 1009 close, got %v", err)
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelRead()
+	_, _, err = conn.Read(readCtx)
+	require.Equal(t, vws.StatusMessageTooBig, vws.CloseStatus(err), "expected a 1009 close, got %v", err)
 }
 
 func dialWithRetry(dialer *websocket.Dialer, url string) (*websocket.Conn, *http.Response, error) {

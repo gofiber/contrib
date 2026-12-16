@@ -29,3 +29,7 @@ require (
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 )
+
+replace github.com/gofiber/contrib/v3/websocket => ../websocket
+
+replace github.com/valyala/fasthttp => github.com/ReneWerner87/fasthttp v1.62.1-0.20261215224322-b6aad97483c3
