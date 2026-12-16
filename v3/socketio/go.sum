@@ -1,5 +1,5 @@
-github.com/ReneWerner87/fasthttp v1.62.1-0.20261215224322-b6aad97483c3 h1:7+wZeuFW7Sc9L0ol5iSGz9wr/hqwdFnN1ryYKEemRiM=
-github.com/ReneWerner87/fasthttp v1.62.1-0.20261215224322-b6aad97483c3/go.mod h1:8mvODk/OpzPtp5bXME1zi7rFyJFlJYJQduFiPymGvSc=
+github.com/ReneWerner87/fasthttp v1.62.1-0.20261216132256-e7ae79f85cf2 h1:eRB6t1XMxm36Y+xEhK29Na1zPsubV3y7Q8hxy5acRFQ=
+github.com/ReneWerner87/fasthttp v1.62.1-0.20261216132256-e7ae79f85cf2/go.mod h1:8mvODk/OpzPtp5bXME1zi7rFyJFlJYJQduFiPymGvSc=
 github.com/fxamacker/cbor/v2 v2.10.0 h1:HVF3T5vYwLqO81ebPirWEPNv2SMrUMD3HLnKgEr6uWE=
 github.com/fxamacker/cbor/v2 v2.10.0/go.mod h1:uSwlToFuT9BZAKRxxVm3qQC8DR4tlWl7D6pf20iRYH4=
 github.com/gofiber/fiber/v3 v3.8.0 h1:yzYnmhu7/aOzVTjFuVwd5F7zx8Wgbp5oI7iPEIRMq+M=

@@ -31,4 +31,4 @@ require (
 
 replace github.com/gofiber/contrib/v3/websocket => ../websocket
 
-replace github.com/valyala/fasthttp => github.com/ReneWerner87/fasthttp v1.62.1-0.20261215224322-b6aad97483c3
+replace github.com/valyala/fasthttp => github.com/ReneWerner87/fasthttp v1.62.1-0.20261216132256-e7ae79f85cf2
