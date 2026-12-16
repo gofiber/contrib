@@ -1,7 +1,6 @@
 package websocket
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fasthttp/websocket"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -166,7 +165,6 @@ func TestWebSocketMiddlewareConfigOrigin(t *testing.T) {
 		conn, resp, err := websocket.DefaultDialer.Dial("ws://localhost:3000/ws/message", http.Header{
 			"Origin": []string{"http://localhost:5000"},
 		})
-		defer conn.Close()
 		assert.Equal(t, err.Error(), "websocket: bad handshake")
 		assert.Equal(t, fiber.StatusForbidden, resp.StatusCode)
 		assert.Equal(t, "13", resp.Header.Get(fiber.HeaderSecWebSocketVersion))
@@ -1300,8 +1298,14 @@ func TestReadLimitBoundsDecompressedMessage(t *testing.T) {
 			})
 			defer app.Shutdown()
 
-			conn := dialCompressed(t, "ws://localhost:3000/ws/message", nil)
-			require.NoError(t, conn.Write(context.Background(), vws.MessageText, payload))
+			dialer := websocket.Dialer{EnableCompression: true}
+			conn, resp, err := dialer.Dial("ws://localhost:3000/ws/message", nil)
+			require.NoError(t, err)
+			defer conn.Close()
+			require.Contains(t, resp.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate")
+
+			conn.EnableWriteCompression(true)
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, payload))
 
 			select {
 			case err := <-readErr:
@@ -1310,28 +1314,11 @@ func TestReadLimitBoundsDecompressedMessage(t *testing.T) {
 				t.Fatal("timed out waiting for the handler's read")
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_, _, err := conn.Read(ctx)
-			require.Equal(t, vws.StatusMessageTooBig, vws.CloseStatus(err), "expected a 1009 close, got %v", err)
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, _, err = conn.ReadMessage()
+			require.True(t, websocket.IsCloseError(err, websocket.CloseMessageTooBig), "expected a 1009 close, got %v", err)
 		})
 	}
-}
-
-// dialCompressed dials with permessage-deflate through
-// github.com/valyala/fasthttp/websocket, whose compressed writes, unlike
-// github.com/fasthttp/websocket's, klauspost/compress v1.21 accepts.
-func dialCompressed(t *testing.T, url string, dial fasthttp.DialFunc) *vws.Conn {
-	t.Helper()
-	resp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseResponse(resp)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, err := vws.Dial(ctx, url, &vws.DialOptions{Dial: dial, Response: resp, CompressionMode: vws.CompressionNoContextTakeover})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.CloseNow() })
-	require.Contains(t, string(resp.Header.Peek(fiber.HeaderSecWebSocketExtensions)), "permessage-deflate")
-	return conn
 }
 
 func TestReadLimitErrorStopsNextReader(t *testing.T) {
@@ -1347,9 +1334,14 @@ func TestReadLimitErrorStopsNextReader(t *testing.T) {
 	})
 	defer app.Shutdown()
 
-	conn := dialCompressed(t, "ws://localhost:3000/ws/message", nil)
-	require.NoError(t, conn.Write(context.Background(), vws.MessageText, []byte(strings.Repeat("a", 1<<20))))
-	require.NoError(t, conn.Write(context.Background(), vws.MessageText, []byte("next")))
+	dialer := websocket.Dialer{EnableCompression: true}
+	conn, _, err := dialer.Dial("ws://localhost:3000/ws/message", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	conn.EnableWriteCompression(true)
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(strings.Repeat("a", 1<<20))))
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("next")))
 
 	select {
 	case err := <-next:
