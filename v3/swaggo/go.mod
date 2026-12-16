@@ -23,7 +23,7 @@ require (
 	github.com/go-openapi/swag/stringutils v0.30.1 // indirect
 	github.com/go-openapi/swag/typeutils v0.30.1 // indirect
 	github.com/go-openapi/swag/yamlutils v0.30.1 // indirect
-	github.com/gofiber/schema v1.11.2 // indirect
+	github.com/gofiber/schema v1.11.3 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
