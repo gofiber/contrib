@@ -40,6 +40,9 @@ func (conn *Conn) SetReadLimit(limit int64) {
 // ReadMessage grows its own. Bound message size with SetReadLimit. On error p
 // is nil.
 func (conn *Conn) ReadMessage() (messageType int, p []byte, err error) {
+	if conn.readLimit <= 0 && conn.readErr == nil {
+		return conn.Conn.ReadMessage() // reads it whole, already an exact-size copy
+	}
 	messageType, r, err := conn.NextReader()
 	if err != nil {
 		return messageType, nil, err

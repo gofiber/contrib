@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fasthttp/websocket"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
 

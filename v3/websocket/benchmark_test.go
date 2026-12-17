@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fasthttp/websocket"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -350,28 +350,3 @@ func (*fillConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
 func (*fillConn) SetDeadline(time.Time) error      { return nil }
 func (*fillConn) SetReadDeadline(time.Time) error  { return nil }
 func (*fillConn) SetWriteDeadline(time.Time) error { return nil }
-
-// BenchmarkCoalescingConn is one exchange through the wrapper alone: a fill
-// holding the given number of 5-byte client frames, a reply per frame, and
-// the flush the next read triggers. One frame takes the direct path.
-func BenchmarkCoalescingConn(b *testing.B) {
-	reply := make([]byte, 7) // header plus 5 bytes
-	for _, frames := range []int{1, 16} {
-		b.Run(fmt.Sprintf("%dframes", frames), func(b *testing.B) {
-			c := newCoalescingConn()
-			c.attach(&fillConn{fill: 11 * frames})
-			buf := make([]byte, 1024)
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, err := c.Read(buf); err != nil {
-					b.Fatal(err)
-				}
-				for range frames {
-					if _, err := c.Write(reply); err != nil {
-						b.Fatal(err)
-					}
-				}
-			}
-		})
-	}
-}
