@@ -561,22 +561,29 @@ SecRule FILES "@endsWith .php" "id:1003,phase:2,deny,status:403,msg:'php upload 
 	})
 
 	// fasthttp re-serializes a pre-parsed form with every backslash of a field
-	// name doubled, so the body Coraza sees grows past BodyLimit.
-	for _, fieldName := range []string{"note", strings.Repeat("aa", bodyLimit/3), strings.Repeat(`\a`, bodyLimit/3)} {
-		body := "--A\r\nContent-Disposition: form-data; name=\"" + fieldName + "\"\r\n\r\nx\r\n" +
-			"--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\ndata\r\n--A--\r\n"
-		if len(body) >= bodyLimit {
-			t.Fatalf("request body of %d bytes is not within the body limit", len(body))
+	// name doubled, so the body Coraza sees grows past BodyLimit. The growth is
+	// spread over many fields: Coraza flags MULTIPART_STRICT_ERROR for a part
+	// header line of 4096 bytes or more, even after the doubling.
+	const fields, unitsPerName = 30, 1000
+	for _, unit := range []string{"", "aa", `\a`} {
+		var body strings.Builder
+		for i := range fields {
+			fieldName := "note" + strings.Repeat(unit, unitsPerName) + strconv.Itoa(i)
+			body.WriteString("--A\r\nContent-Disposition: form-data; name=\"" + fieldName + "\"\r\n\r\nx\r\n")
+		}
+		body.WriteString("--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\ndata\r\n--A--\r\n")
+		if body.Len() >= bodyLimit {
+			t.Fatalf("request body of %d bytes is not within the body limit", body.Len())
 		}
 
-		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body.String()))
 		req.Header.Set("Content-Type", "multipart/form-data; boundary=A")
 
 		resp := performRequest(t, app, req)
 		resp.Body.Close()
 
 		if resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("expected status 403 with a field name of %d bytes starting with %q, got %d", len(fieldName), fieldName[:2], resp.StatusCode)
+			t.Fatalf("expected status 403 with field names repeating %q, got %d", unit, resp.StatusCode)
 		}
 	}
 }
