@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -437,5 +438,19 @@ func Test_Config_StartupPanics(t *testing.T) {
 				Version:   Version4,
 			})
 		})
+	})
+
+	t.Run("Small-order Ed25519 key under Version4 panics", func(t *testing.T) {
+		order8, err := hex.DecodeString("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a")
+		require.NoError(t, err)
+		zeroEd := ed25519.PublicKey(make([]byte, ed25519.PublicKeySize))
+		zeroV4, err := paseto.NewV4AsymmetricPublicKeyFromBytes(zeroEd)
+		require.NoError(t, err)
+		want := "Fiber: PASETO middleware: invalid v4 public key: small-order Ed25519 public key"
+		for _, key := range []any{zeroEd, &zeroEd, ed25519.PublicKey(order8), zeroV4, &zeroV4} {
+			require.PanicsWithValue(t, want, func() {
+				configDefault(Config{PublicKey: key, Version: Version4})
+			})
+		}
 	})
 }

@@ -236,24 +236,30 @@ func toV3PublicKey(key any) (paseto.V3AsymmetricPublicKey, error) {
 }
 
 func toV4PublicKey(key any) (paseto.V4AsymmetricPublicKey, error) {
+	var raw []byte
 	switch k := key.(type) {
 	case paseto.V4AsymmetricPublicKey:
-		return paseto.NewV4AsymmetricPublicKeyFromBytes(k.ExportBytes())
+		raw = k.ExportBytes()
 	case *paseto.V4AsymmetricPublicKey:
 		if k == nil {
 			return paseto.V4AsymmetricPublicKey{}, ErrUnsupportedPublicKey
 		}
-		return paseto.NewV4AsymmetricPublicKeyFromBytes(k.ExportBytes())
+		raw = k.ExportBytes()
 	case ed25519.PublicKey:
-		return paseto.NewV4AsymmetricPublicKeyFromEd25519(k)
+		raw = k
 	case *ed25519.PublicKey:
 		if k == nil {
 			return paseto.V4AsymmetricPublicKey{}, ErrUnsupportedPublicKey
 		}
-		return paseto.NewV4AsymmetricPublicKeyFromEd25519(*k)
+		raw = *k
 	default:
 		return paseto.V4AsymmetricPublicKey{}, ErrUnsupportedPublicKey
 	}
+	// go-paseto only checks the length
+	if err := checkEd25519PublicKey(raw); err != nil {
+		return paseto.V4AsymmetricPublicKey{}, err
+	}
+	return paseto.NewV4AsymmetricPublicKeyFromBytes(raw)
 }
 
 func validatePublicKey(key crypto.PublicKey) error {
