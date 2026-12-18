@@ -561,22 +561,29 @@ SecRule FILES "@endsWith .php" "id:1003,phase:2,deny,status:403,msg:'php upload 
 	})
 
 	// fasthttp re-serializes a pre-parsed form with every backslash of a field
-	// name doubled, so the body Coraza sees grows past BodyLimit.
-	for _, fieldName := range []string{"note", strings.Repeat("aa", bodyLimit/3), strings.Repeat(`\a`, bodyLimit/3)} {
-		body := "--A\r\nContent-Disposition: form-data; name=\"" + fieldName + "\"\r\n\r\nx\r\n" +
-			"--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\ndata\r\n--A--\r\n"
-		if len(body) >= bodyLimit {
-			t.Fatalf("request body of %d bytes is not within the body limit", len(body))
+	// name doubled, so the body Coraza sees grows past BodyLimit. The growth is
+	// spread over many fields: Coraza flags MULTIPART_STRICT_ERROR for a part
+	// header line of 4096 bytes or more, even after the doubling.
+	const fields, unitsPerName = 30, 1000
+	for _, unit := range []string{"", "aa", `\a`} {
+		var body strings.Builder
+		for i := range fields {
+			fieldName := "note" + strings.Repeat(unit, unitsPerName) + strconv.Itoa(i)
+			body.WriteString("--A\r\nContent-Disposition: form-data; name=\"" + fieldName + "\"\r\n\r\nx\r\n")
+		}
+		body.WriteString("--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\ndata\r\n--A--\r\n")
+		if body.Len() >= bodyLimit {
+			t.Fatalf("request body of %d bytes is not within the body limit", body.Len())
 		}
 
-		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body.String()))
 		req.Header.Set("Content-Type", "multipart/form-data; boundary=A")
 
 		resp := performRequest(t, app, req)
 		resp.Body.Close()
 
 		if resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("expected status 403 with a field name of %d bytes starting with %q, got %d", len(fieldName), fieldName[:2], resp.StatusCode)
+			t.Fatalf("expected status 403 with field names repeating %q, got %d", unit, resp.StatusCode)
 		}
 	}
 }
@@ -785,13 +792,10 @@ SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"`
 		{"form-data without name", "multipart/form-data; boundary=A", withPart("Content-Disposition: form-data"), false, http.StatusBadRequest},
 		{"attachment", "multipart/form-data; boundary=A", withPart(`Content-Disposition: attachment; name="folder"; filename="x.txt"`), false, http.StatusBadRequest},
 		{"control character in a field name", "multipart/form-data; boundary=A", controlName, false, http.StatusBadRequest},
-		{"pre-parsed control character in a field name", "multipart/form-data; boundary=A", controlName, true, http.StatusBadRequest},
 		{"CR and LF in a field name", "multipart/form-data; boundary=A", crlfName, false, http.StatusBadRequest},
-		{"pre-parsed CR and LF in a field name", "multipart/form-data; boundary=A", crlfName, true, http.StatusBadRequest},
 		{"Unicode space after the media type", "multipart/form-data\u00a0; boundary=A", splitPart, false, http.StatusBadRequest},
 		{"Unicode space before the media type", "\u0085multipart/form-data; boundary=A", splitPart, false, http.StatusBadRequest},
 		{"CR and LF in a file field name", "multipart/form-data; boundary=A", crlfFileName, false, http.StatusBadRequest},
-		{"pre-parsed CR and LF in a file field name", "multipart/form-data; boundary=A", crlfFileName, true, http.StatusBadRequest},
 		{"field name the writer grows past the header limit", "multipart/form-data; boundary=A", grownName, false, http.StatusBadRequest},
 		{"filename handlers read shortened", "multipart/form-data; boundary=A", shortenedFilename, false, http.StatusBadRequest},
 		{"pre-parsed filename handlers read shortened", "multipart/form-data; boundary=A", shortenedFilename, true, http.StatusBadRequest},
@@ -809,6 +813,28 @@ SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"`
 			}
 			if tc.want == http.StatusOK && got != "note=hello folder=pictures" {
 				t.Fatalf("expected the handler to read every part, got %q", got)
+			}
+		})
+	}
+
+	// Since Go 1.27.5 ReadForm drops a part named by name*, so Coraza and the handler both miss it.
+	probe, err := multipart.NewReader(strings.NewReader(controlName), "A").ReadForm(1 << 20)
+	if err != nil {
+		t.Fatalf("failed to read the probe form: %v", err)
+	}
+	_, decodesNameExt := probe.Value["x\x01y"]
+	for _, tc := range []struct{ name, body string }{
+		{"pre-parsed control character in a field name", controlName},
+		{"pre-parsed CR and LF in a field name", crlfName},
+		{"pre-parsed CR and LF in a file field name", crlfFileName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, got := send("multipart/form-data; boundary=A", tc.body, true)
+			if decodesNameExt && status != http.StatusBadRequest {
+				t.Fatalf("expected status 400, got %d with body %q", status, got)
+			}
+			if !decodesNameExt && (status != http.StatusOK || got != "note=hello") {
+				t.Fatalf("expected the handler to miss the dropped part, got %d with body %q", status, got)
 			}
 		})
 	}
