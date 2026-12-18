@@ -1,10 +1,13 @@
 package pasetoware
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"time"
 
+	"filippo.io/edwards25519"
 	"github.com/o1egl/paseto"
 )
 
@@ -46,4 +49,27 @@ func CreateToken(key []byte, dataInfo string, duration time.Duration, purpose To
 	default:
 		return pasetoObject.Encrypt(key, payload, nil)
 	}
+}
+
+func validatePublicKey(key crypto.PublicKey) error {
+	pub, ok := key.(ed25519.PublicKey)
+	if !ok {
+		return fmt.Errorf("must be ed25519.PublicKey, got %T", key)
+	}
+	return checkEd25519PublicKey(pub)
+}
+
+// crypto/ed25519.Verify accepts small-order keys, and anyone can forge signatures for them.
+func checkEd25519PublicKey(pub []byte) error {
+	if len(pub) != ed25519.PublicKeySize {
+		return fmt.Errorf("Ed25519 public key must be %d bytes, got %d", ed25519.PublicKeySize, len(pub))
+	}
+	p, err := new(edwards25519.Point).SetBytes(pub)
+	if err != nil {
+		return errors.New("not a valid Ed25519 point")
+	}
+	if new(edwards25519.Point).MultByCofactor(p).Equal(edwards25519.NewIdentityPoint()) == 1 {
+		return errors.New("small-order Ed25519 public key")
+	}
+	return nil
 }
