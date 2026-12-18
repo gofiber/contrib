@@ -215,15 +215,12 @@ func toV3PublicKey(key any) (paseto.V3AsymmetricPublicKey, error) {
 		}
 		return validateV3PublicKey(*k)
 	case *ecdsa.PublicKey:
-		if k == nil || k.Curve != elliptic.P384() {
+		if k == nil {
 			return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
 		}
-		if _, err := k.ECDH(); err != nil {
-			return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
-		}
-		return paseto.NewV3AsymmetricPublicKeyFromEcdsa(*k)
+		return toV3PublicKey(*k)
 	case ecdsa.PublicKey:
-		if k.Curve != elliptic.P384() {
+		if k.Curve != elliptic.P384() || k.X == nil || k.Y == nil { //nolint:staticcheck // ECDH panics on nil coordinates
 			return paseto.V3AsymmetricPublicKey{}, ErrUnsupportedPublicKey
 		}
 		if _, err := k.ECDH(); err != nil {

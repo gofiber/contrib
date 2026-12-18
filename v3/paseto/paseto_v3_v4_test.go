@@ -379,6 +379,22 @@ func Test_Config_StartupPanics(t *testing.T) {
 		})
 	})
 
+	t.Run("ECDSA public key with nil coordinates panics with config error", func(t *testing.T) {
+		want := "Fiber: PASETO middleware: invalid v3 public key: " + ErrUnsupportedPublicKey.Error()
+		require.PanicsWithValue(t, want, func() {
+			configDefault(Config{
+				PublicKey: &ecdsa.PublicKey{Curve: elliptic.P384()},
+				Version:   Version3,
+			})
+		})
+		require.PanicsWithValue(t, want, func() {
+			configDefault(Config{
+				PublicKey: ecdsa.PublicKey{Curve: elliptic.P384()},
+				Version:   Version3,
+			})
+		})
+	})
+
 	t.Run("Zero-value paseto.V3AsymmetricPublicKey panics", func(t *testing.T) {
 		require.Panics(t, func() {
 			configDefault(Config{
