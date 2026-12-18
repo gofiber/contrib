@@ -139,6 +139,8 @@ func configDefault(authConfigs ...Config) Config {
 		}
 	} else if config.PublicKey == nil || config.PrivateKey == nil {
 		panic("Fiber: PASETO middleware: need both PublicKey and PrivateKey")
+	} else if err := validatePublicKey(config.PublicKey); err != nil {
+		panic("Fiber: PASETO middleware: invalid PublicKey: " + err.Error())
 	}
 
 	return config

@@ -3,6 +3,7 @@ module github.com/gofiber/contrib/v3/paseto
 go 1.26.0
 
 require (
+	filippo.io/edwards25519 v1.2.0
 	github.com/gofiber/fiber/v3 v3.8.0
 	github.com/google/uuid v1.6.0
 	github.com/o1egl/paseto v1.0.0
