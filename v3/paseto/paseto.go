@@ -39,15 +39,13 @@ func New(authConfigs ...Config) fiber.Handler {
 		}
 
 		var outData []byte
-
 		if config.SymmetricKey != nil {
-			if err := pasetoObject.Decrypt(token, config.SymmetricKey, &outData, nil); err != nil {
-				return config.ErrorHandler(c, err)
-			}
+			outData, err = decryptToken(config, token)
 		} else {
-			if err := pasetoObject.Verify(token, config.PublicKey, &outData, nil); err != nil {
-				return config.ErrorHandler(c, err)
-			}
+			outData, err = verifyToken(config, token)
+		}
+		if err != nil {
+			return config.ErrorHandler(c, err)
 		}
 
 		payload, err := config.Validate(outData)
