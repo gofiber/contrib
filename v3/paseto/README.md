@@ -47,7 +47,7 @@ pasetoware.CreateTokenWithVersion(key []byte, dataInfo string, duration time.Dur
 | Next           | `func(fiber.Ctx) bool`         | Defines a function to skip this middleware when it returns true.                                                                                                                                                                              | `nil`                      |
 | SuccessHandler | `func(fiber.Ctx) error`        | SuccessHandler defines a function which is executed for a valid token.                                                                                                                                                                        | `c.Next()`                 |
 | ErrorHandler   | `func(fiber.Ctx, error) error` | ErrorHandler defines a function which is executed for an invalid token.                                                                                                                                                                       | `401 Invalid or expired PASETO` |
-| Validate       | `PayloadValidator`             | Defines a function to validate if payload is valid. Optional when the token is created with `CreateToken` or `CreateTokenWithVersion`. If created another way, this function must be provided.                                                | `nil`                      |
+| Validate       | `PayloadValidator`             | Defines a function to validate if payload is valid. Optional when the token is created with `CreateToken` or `CreateTokenWithVersion`. If created another way, this function must be provided. The middleware only decrypts or verifies the token before calling it, so a custom function must check the expiry (and `nbf`, audience or subject where used) itself; otherwise an expired token is accepted. The default checks `exp`, `nbf`, `iat`, subject and audience. | `nil`                      |
 | SymmetricKey   | `[]byte`                       | 32-byte secret key to decrypt local tokens (`Version2`, `Version3`, or `Version4`). Cannot be combined with `PublicKey` or `PrivateKey`.                                                                                                      | `nil`                      |
 | PrivateKey     | `ed25519.PrivateKey`           | Required alongside `PublicKey` when validating `Version2` public tokens. Not required for `Version3` or `Version4` middleware verification.                                                                                                   | `nil`                      |
 | PublicKey      | `crypto.PublicKey`             | Public key to verify public tokens. Accepted types: `Version2`: `ed25519.PublicKey` (with `PrivateKey`); `Version3`: `*ecdsa.PublicKey` / `ecdsa.PublicKey` (P-384) or `paseto.V3AsymmetricPublicKey`; `Version4`: `ed25519.PublicKey` / `*ed25519.PublicKey` or `paseto.V4AsymmetricPublicKey`. Other types and invalid Ed25519 keys (wrong length, not a valid point, or small order) make `New` panic. | `nil`                      |
@@ -309,8 +309,15 @@ func main() {
         Extractor:    extractors.FromAuthHeader("Bearer"),
         Validate: func(decrypted []byte) (any, error) {
             var payload customPayloadStruct
-            err := json.Unmarshal(decrypted, &payload)
-            return payload, err
+            if err := json.Unmarshal(decrypted, &payload); err != nil {
+                return nil, pasetoware.ErrDataUnmarshal
+            }
+            // The middleware checks no time claims for a custom Validate:
+            // without this check, an expired token is accepted.
+            if time.Now().After(payload.ExpiresAt) {
+                return nil, pasetoware.ErrExpiredToken
+            }
+            return payload, nil
         },
     }))
 
