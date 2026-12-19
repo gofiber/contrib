@@ -34,6 +34,10 @@ type Config struct {
 	// Validate defines a function to validate if payload is valid
 	// Optional. In case payload used is created using CreateToken function
 	// If token is created using another function, this function must be provided
+	//
+	// The middleware only decrypts or verifies the token before calling
+	// Validate; it checks no time claims. A custom Validate must reject
+	// expired tokens itself, otherwise they are accepted.
 	Validate PayloadValidator
 
 	// SymmetricKey to validate local tokens.
