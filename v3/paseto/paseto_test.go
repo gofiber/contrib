@@ -397,6 +397,73 @@ func Test_PASETO_PublicToken_CustomValidate(t *testing.T) {
 	assert.Equal(t, fiber.StatusOK, resp.StatusCode)
 }
 
+// readmePayload and readmeValidate mirror the "SymmetricKey + Custom Validator
+// callback" example in README.md. The middleware checks no time claims before
+// calling a custom Validate, so the validator has to check the expiry itself.
+type readmePayload struct {
+	ExpiresAt time.Time `json:"expiresAt"`
+	Name      string    `json:"name"`
+}
+
+func readmeValidate(decrypted []byte) (any, error) {
+	var payload readmePayload
+	if err := json.Unmarshal(decrypted, &payload); err != nil {
+		return nil, ErrDataUnmarshal
+	}
+	if time.Now().After(payload.ExpiresAt) {
+		return nil, ErrExpiredToken
+	}
+	return payload, nil
+}
+
+func Test_PASETO_CustomValidate_Expiry(t *testing.T) {
+	key := []byte(symmetricKey)
+	readmeToken := func(expiresIn time.Duration) func() (string, error) {
+		return func() (string, error) {
+			return pasetoObject.Encrypt(key, readmePayload{
+				Name:      testMessage,
+				ExpiresAt: time.Now().Add(expiresIn),
+			}, nil)
+		}
+	}
+
+	tests := []struct {
+		name  string
+		token func() (string, error)
+		want  int
+	}{
+		{name: "valid", token: readmeToken(time.Hour), want: fiber.StatusOK},
+		{name: "expired", token: readmeToken(-time.Hour), want: fiber.StatusUnauthorized},
+		{
+			name: "expired CreateToken payload without expiresAt",
+			token: func() (string, error) {
+				return CreateToken(key, testMessage, -time.Hour, PurposeLocal)
+			},
+			want: fiber.StatusUnauthorized,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := fiber.New()
+			app.Use(New(Config{SymmetricKey: key, Validate: readmeValidate}))
+			app.Get("/", func(ctx fiber.Ctx) error {
+				payload, ok := FromContext(ctx).(readmePayload)
+				assert.True(t, ok)
+				return ctx.SendString(payload.Name)
+			})
+
+			token, err := tt.token()
+			assert.NoError(t, err)
+			request := httptest.NewRequest("GET", "/", nil)
+			request.Header.Set(fiber.HeaderAuthorization, "Bearer "+token)
+			resp, err := app.Test(request)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, resp.StatusCode)
+		})
+	}
+}
+
 func Test_PASETO_CustomErrorHandler(t *testing.T) {
 	app := fiber.New()
 
