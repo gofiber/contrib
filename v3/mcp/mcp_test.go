@@ -984,7 +984,7 @@ func Test_New_AllowedOrigins_Invalid(t *testing.T) {
 	t.Parallel()
 	for _, origin := range []string{
 		"", "app.test", "//app.test", "https://", "https://app.test/path", "https://app.test?q=1", "https://user@app.test", "https://*",
-		"https://app.test:443", // the port of its scheme, which a browser leaves out: the entry would match no request
+		"https://app.test:443",   // the port of its scheme, which a browser leaves out: the entry would match no request
 		"https://app.test:08443", // a port a browser writes without the leading zero
 	} {
 		t.Run(origin, func(t *testing.T) {
