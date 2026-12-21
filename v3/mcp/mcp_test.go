@@ -1362,3 +1362,49 @@ func Test_Tool_CallCtx_Locals(t *testing.T) {
 	require.False(t, replaced.closed.Load(), "the call closed what the tool stored in place of a Local it was lent")
 	require.False(t, stored.closed.Load(), "the call closed what the tool stored")
 }
+
+// Test_Handler_Panic_NoRequest checks that a panic is answered too when the call came with no request of the app,
+// such as one over another transport connected through Server.MCP. The SDK runs that handler on its own goroutine as
+// well, where the panic would end the process.
+func Test_Handler_Panic_NoRequest(t *testing.T) {
+	t.Parallel()
+	srv := New()
+	mcp.AddTool(srv.MCP(), &mcp.Tool{Name: "sdkboom"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, struct{}, error) {
+		panic("secret detail")
+	})
+	app := fiber.New()
+	app.Use(srv.Handler())
+	expect(t, app, httptest.NewRequest(fiber.MethodPut, "/", http.NoBody), fiber.StatusMethodNotAllowed) // the first request adds the middleware
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.MCP().Connect(context.Background(), serverTransport, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, serverSession.Close()) })
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil).Connect(context.Background(), clientTransport, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, session.Close()) })
+
+	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "sdkboom"})
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	require.Equal(t, errToolPanicked.Error(), resultText(t, result))
+}
+
+// Test_Handler_BodyLimit_Streamed checks that a request whose declared body is over Transport.MaxRequestBodyBytes is
+// refused before its body is read, in an app that streams request bodies. The adaptor would otherwise read the body
+// up to the app's BodyLimit before the SDK applied its own, smaller limit.
+func Test_Handler_BodyLimit_Streamed(t *testing.T) {
+	t.Parallel()
+	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: 16}})
+	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: 64 << 20})
+	app.Use(srv.Handler())
+	conn := dial(t, listen(t, app))
+	// Only the start of the declared body is sent, which fasthttp reads before it calls the handler: a handler that
+	// read the rest would wait for it.
+	_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: mcp.test\r\nContent-Type: application/json\r\n"+
+		"Accept: application/json, text/event-stream\r\nContent-Length: 33554432\r\n\r\n"+strings.Repeat(" ", 8<<10))
+	require.NoError(t, err)
+	status, err := bufio.NewReader(conn).ReadString('\n')
+	require.NoError(t, err, "the handler waited for a body over the transport's limit")
+	require.Equal(t, "HTTP/1.1 413 Request Entity Too Large\r\n", status)
+}

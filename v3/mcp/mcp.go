@@ -343,6 +343,14 @@ func (k *call) release() {
 func (s *Server) receive(next gomcp.MethodHandler) gomcp.MethodHandler {
 	//nolint:nonamedreturns // the recover sets them
 	return func(ctx context.Context, method string, req gomcp.Request) (result gomcp.Result, err error) {
+		// Deferred first so that it covers every path below, including a message that came with no request of the
+		// app, and runs last, so that a panic in the release is answered too.
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Errorw("panic recovered in MCP handler", "method", method, "panic", rec, "stack", string(debug.Stack()))
+				result, err = panicked(method, req)
+			}
+		}()
 		if _, given := ctx.Value(callKey{}).(*call); given {
 			return next(ctx, method, req) // another server serving the same SDK server already set the call
 		}
@@ -352,13 +360,6 @@ func (s *Server) receive(next gomcp.MethodHandler) gomcp.MethodHandler {
 		}
 		defer e.calls.Done()
 		k := &call{entry: e}
-		defer func() {
-			if rec := recover(); rec != nil {
-				log.Errorw("panic recovered in MCP handler", "method", method, "panic", rec, "stack", string(debug.Stack()))
-				result, err = panicked(method, req)
-			}
-		}()
-		// Deferred after the recover so that it runs first and a panic in it is answered too.
 		defer k.release()
 		return next(context.WithValue(ctx, callKey{}, k), method, req)
 	}
@@ -517,9 +518,19 @@ func New(config ...Config) *Server {
 		}
 		transport.ServeHTTP(w, r.WithContext(ctx)) //nolint:contextcheck // the request's own context, made stable
 	}))
+	// The SDK refuses a body over this limit, but only once it reads it. The adaptor reads the body first, and in an
+	// app that streams request bodies it reads up to the app's BodyLimit, which may be larger.
+	bodyLimit := cfg.Transport.MaxRequestBodyBytes
+	if bodyLimit == 0 {
+		bodyLimit = gomcp.DefaultMaxRequestBodyBytes
+	}
 	s.handler = func(c fiber.Ctx) error {
 		if !originAllowed(c, allowed) {
 			return ErrOriginNotAllowed
+		}
+		// A body declared over the transport's limit is refused before anything reads it.
+		if bodyLimit > 0 && int64(c.Request().Header.ContentLength()) > bodyLimit {
+			return fiber.ErrRequestEntityTooLarge
 		}
 		// The middleware is added with the first request, not in New, so that it wraps any middleware the app added
 		// to the SDK's server in the meantime. The SDK runs the middleware added last first, so the app's middleware
