@@ -243,6 +243,9 @@ type requestEntry struct {
 	index *requestIndex   // the index of the server answering the request, which counts the calls
 	calls sync.WaitGroup
 	ended bool // the request has been answered, so no more calls are counted on it
+	// lasting is set for the entry of a connection that Run serves. It is there for as long as the connection's
+	// messages are handled, so a notification has a call too.
+	lasting bool
 }
 
 // begin adds e to the index and returns the name it is indexed under.
@@ -290,16 +293,27 @@ func (i *requestIndex) end(name string, e *requestEntry) {
 // entryOf returns the entry of the request that carried req, a message the SDK is handling on ctx, and counts a call
 // on it. A request served in a session is found by the name the middleware gave it. A request served without a
 // session is found in ctx, which is then the request's own context.
+//
+// A notification that a request carried has no entry. The SDK handles it once it has answered the request, usually
+// after the request has ended. A call counted on the entry of a request that happened not to have ended yet would
+// hold the request's answer back until the notification's handler returned.
 func (s *Server) entryOf(ctx context.Context, req gomcp.Request) (*requestEntry, bool) {
+	notification := !req.GetID().IsValid()
 	// A message that came over another transport connected through MCP has no request. One over a transport that Run
 	// serves has none either, and finds the entry Run made in ctx.
 	if extra := req.GetExtra(); extra != nil {
 		if name := extra.Header.Get(requestHeader); name != "" {
+			if notification {
+				return nil, false
+			}
 			return s.requests.take(name)
 		}
 	}
 	e, ok := ctx.Value(entryKey{}).(*requestEntry)
-	return e, ok && e.index.hold(e)
+	if !ok || (notification && !e.lasting) {
+		return nil, false
+	}
+	return e, e.index.hold(e)
 }
 
 // call holds the Fiber context of a message the SDK is handling for a request. The context is built from the
@@ -353,8 +367,7 @@ func (s *Server) receive(next gomcp.MethodHandler) gomcp.MethodHandler {
 		// app, and runs last, so that a panic in the release is answered too.
 		defer func() {
 			if rec := recover(); rec != nil {
-				log.Errorw("panic recovered in MCP handler", "method", method, "panic", rec, "stack", string(debug.Stack()))
-				result, err = panicked(method, req)
+				result, err = recovered(method, req, rec)
 			}
 		}()
 		if _, given := ctx.Value(callKey{}).(*call); given {
@@ -369,6 +382,28 @@ func (s *Server) receive(next gomcp.MethodHandler) gomcp.MethodHandler {
 		defer k.release()
 		return next(context.WithValue(ctx, callKey{}, k), method, req)
 	}
+}
+
+// recoverHandler is the SDK middleware New adds to the server. It answers a panic in a handler from the start, also
+// for a call over a transport connected through MCP before the first request has added receive, which comes late so
+// that it wraps the app's own middleware.
+func recoverHandler(next gomcp.MethodHandler) gomcp.MethodHandler {
+	//nolint:nonamedreturns // the recover sets them
+	return func(ctx context.Context, method string, req gomcp.Request) (result gomcp.Result, err error) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				result, err = recovered(method, req, rec)
+			}
+		}()
+		return next(ctx, method, req)
+	}
+}
+
+// recovered logs rec, what a middleware recovered of a panic in what it ran, with the stack trace, and returns the
+// answer the client gets (see panicked).
+func recovered(method string, req gomcp.Request, rec any) (gomcp.Result, error) {
+	log.Errorw("panic recovered in MCP handler", "method", method, "panic", rec, "stack", string(debug.Stack()))
+	return panicked(method, req)
 }
 
 // panicked returns the answer to req, a message of the given method whose handler panicked. A notification gets
@@ -451,6 +486,7 @@ func New(config ...Config) *Server {
 	if server == nil {
 		server = gomcp.NewServer(&gomcp.Implementation{Name: cfg.Name, Version: cfg.Version}, &cfg.Options)
 	}
+	server.AddReceivingMiddleware(recoverHandler)
 	s := &Server{server: server, requests: requestIndex{m: map[string]*requestEntry{}}}
 	allowed := newOrigins(cfg.AllowedOrigins)
 	if cfg.SessionOwner != nil && !cfg.Transport.Stateless {
@@ -495,12 +531,16 @@ func New(config ...Config) *Server {
 		}
 		switch {
 		case r.Method == http.MethodPost: // only POST requests carry tool calls
+			// The context ends when the handler returns, as a net/http server's does. The SDK counts on that: the
+			// goroutine that keeps a POST's stream alive runs until the request's context ends, and would otherwise
+			// stay, with the request's context, for a StreamKeepAlive after every request answered in a session.
+			requestCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			ctx = requestCtx
 			if !inSession {
 				// A client served without a session abandons a call by closing the request. The write that then
 				// fails cancels the context, and the SDK cancels the request's calls.
-				streamCtx, cancel := context.WithCancel(ctx)
-				defer cancel()
-				w, ctx = &cancelWriter{ResponseWriter: w, cancel: cancel}, streamCtx
+				w = &cancelWriter{ResponseWriter: w, cancel: cancel}
 			}
 			if copied {
 				e := &requestEntry{from: requestCopy, index: &s.requests}
@@ -536,7 +576,13 @@ func New(config ...Config) *Server {
 			return ErrOriginNotAllowed
 		}
 		if bodyLimit > 0 {
-			if err := limitBody(c.Request(), bodyLimit); err != nil {
+			// The app's BodyLimit holds as well when it is the smaller one. fasthttp does not apply it to a streamed
+			// body that declares no length, and the adaptor, which does, finds a body that limitBody has read already.
+			limit := bodyLimit
+			if appLimit := int64(c.App().Server().MaxRequestBodySize); appLimit > 0 {
+				limit = min(limit, appLimit)
+			}
+			if err := limitBody(c.Request(), limit); err != nil {
 				return err
 			}
 		}
@@ -851,7 +897,7 @@ func (s *Server) Run(ctx context.Context, app *fiber.App, t gomcp.Transport) err
 	blank := fiber.CopyCtx(c)
 	app.ReleaseCtx(c)
 	defer blank.Release()
-	e := &requestEntry{ctx: ctx, from: blank, index: &s.requests}
+	e := &requestEntry{ctx: ctx, from: blank, index: &s.requests, lasting: true}
 	// The SDK's Run returns once the calls it served have. The entry is ended all the same before the copy those
 	// calls read is released, which waits for any call that was left running.
 	defer s.requests.end("", e)
@@ -876,10 +922,10 @@ type failedBody struct {
 
 func (f failedBody) Read([]byte) (int, error) { return 0, f.err }
 
-// limitBody applies limit, the transport's limit, to the body of req before the adaptor reads it. A body declared
-// over the limit is refused with 413 before anything reads it. A streamed body that declares no length, as a chunked
-// one, is read here up to the limit and refused with 413 past it, or with 400 if it cannot be read. A body the
-// server has read already is within the app's BodyLimit and is left to the SDK.
+// limitBody applies limit, the smaller of the transport's limit and the app's BodyLimit, to the body of req before
+// the adaptor reads it. A body declared over the limit is refused with 413 before anything reads it. A streamed body
+// that declares no length, as a chunked one, is read here up to the limit and refused with 413 past it, or with 400
+// if it cannot be read. A body the server has read already is within the app's BodyLimit and is left to the SDK.
 func limitBody(req *fasthttp.Request, limit int64) error {
 	if int64(req.Header.ContentLength()) > limit {
 		return fiber.ErrRequestEntityTooLarge

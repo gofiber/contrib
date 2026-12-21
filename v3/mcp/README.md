@@ -297,7 +297,7 @@ srv := mcp.New(mcp.Config{
 })
 ```
 
-The handler applies `MaxRequestBodyBytes` itself, before the SDK does, and answers a larger body with 413. In an app that sets `StreamRequestBody`, no more of the body than that limit is read into memory, whatever the app's `BodyLimit`.
+The handler applies `MaxRequestBodyBytes` itself, before the SDK does, and answers a larger body with 413. In an app that sets `StreamRequestBody`, no more of the body than that limit is read into memory, however large the app's `BodyLimit` is. A smaller `BodyLimit` still applies.
 
 A handler in `Options` is the SDK's, so it gets no `fiber.Ctx` as a parameter. It gets its call's `fiber.Ctx` by passing the context it was given to `FromContext`, as the completion handler above does. The same goes for anything you register on the SDK's server, which `MCP` returns: a handler for another kind of request, or an SDK middleware. An SDK middleware gets a context for each request it runs for, as long as you add it before the app starts, and may read that context until it returns.
 

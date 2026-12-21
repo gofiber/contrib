@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/utils/v2"
 	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -332,6 +333,44 @@ func Test_RequestIndex_WaitsForCalls(t *testing.T) {
 	require.False(t, index.hold(entry), "hold counted a call on a request that ended")
 }
 
+// Test_Server_EntryOf_Notification checks that a notification a request carried gets no call, even while the request
+// has not ended. The SDK handles it once it has answered the request, and a call would hold that answer back until
+// the notification's handler returned. A notification over Run has a call, because Run's connection is there for as
+// long as its messages are handled.
+func Test_Server_EntryOf_Notification(t *testing.T) {
+	t.Parallel()
+	srv := New()
+	id, err := jsonrpc.MakeID("1")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name    string
+		named   bool
+		lasting bool
+	}{
+		{name: "in a session", named: true},
+		{name: "without a session"},
+		{name: "over Run", lasting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			entry := &requestEntry{index: &srv.requests, lasting: tc.lasting}
+			ctx, extra := context.WithValue(context.Background(), entryKey{}, entry), &mcp.RequestExtra{}
+			if tc.named {
+				ctx, extra.Header = context.Background(), http.Header{requestHeader: {srv.requests.begin(entry)}}
+			}
+			_, ok := srv.entryOf(ctx, &mcp.InitializedRequest{Extra: extra})
+			require.Equal(t, tc.lasting, ok, "a notification")
+			if ok {
+				entry.calls.Done()
+			}
+			found, ok := srv.entryOf(ctx, &mcp.CallToolRequest{Extra: extra, ID: id})
+			require.True(t, ok, "a call")
+			require.Same(t, entry, found)
+			found.calls.Done()
+		})
+	}
+}
+
 func Test_IsStateless(t *testing.T) {
 	t.Parallel()
 	for version, want := range map[string]bool{
@@ -609,6 +648,27 @@ func Test_Tool_CallCtx(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, fiber.StatusOK, resp.StatusCode)
 	require.Contains(t, bodyOf(t, resp), "alice 1 trace-1 POST")
+}
+
+// Test_Handler_RequestContext_Ends checks that the context of a request in a session ends once the request has been
+// answered, as a net/http server's does. The SDK's goroutine that keeps the response's stream alive runs until that
+// context ends, so it would otherwise stay for a StreamKeepAlive after every call.
+func Test_Handler_RequestContext_Ends(t *testing.T) {
+	t.Parallel()
+	kept := make(chan context.Context, 1)
+	srv := New()
+	Tool(srv, "ping", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
+		kept <- c.Context() // the request's context, which may be kept when the call's Fiber context may not
+		return struct{}{}, c.Context().Err()
+	})
+	app := fiber.New()
+	app.Use(srv.Handler())
+	_, client := serve(t, app)
+	result, err := connect(t, client, false).CallTool(context.Background(), &mcp.CallToolParams{Name: "ping"})
+	require.NoError(t, err)
+	require.False(t, result.IsError, "the request's context ended while its call was running")
+	ctx := recv(t, kept, time.Second, "the tool did not run")
+	recv(t, ctx.Done(), time.Second, "the request's context did not end once the request was answered")
 }
 
 // Test_Tool_Panic checks that a call to a tool that panics gets a failed tool result that says only that the tool
@@ -1372,18 +1432,38 @@ func Test_Tool_CallCtx_Locals(t *testing.T) {
 	require.False(t, stored.closed.Load(), "the call closed what the tool stored")
 }
 
+// Test_Handler_Panic_Middleware checks that a panic in an SDK middleware the app added is answered as one in a
+// handler is. The middleware runs around the handlers, outside the recover that New adds for them.
+func Test_Handler_Panic_Middleware(t *testing.T) {
+	t.Parallel()
+	srv := New()
+	Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+	srv.MCP().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "tools/call" {
+				panic("secret detail")
+			}
+			return next(ctx, method, req)
+		}
+	})
+	app := fiber.New()
+	app.Use(srv.Handler())
+	_, client := serve(t, app)
+	result, err := connect(t, client, false).CallTool(context.Background(), &mcp.CallToolParams{Name: "ping"})
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	require.Equal(t, errToolPanicked.Error(), resultText(t, result))
+}
+
 // Test_Handler_Panic_NoRequest checks that a panic is answered too when the call came with no request of the app,
 // such as one over another transport connected through Server.MCP. The SDK runs that handler on its own goroutine as
-// well, where the panic would end the process.
+// well, where the panic would end the process. That holds before any request has reached the handler too.
 func Test_Handler_Panic_NoRequest(t *testing.T) {
 	t.Parallel()
 	srv := New()
 	mcp.AddTool(srv.MCP(), &mcp.Tool{Name: "sdkboom"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, struct{}, error) {
 		panic("secret detail")
 	})
-	app := fiber.New()
-	app.Use(srv.Handler())
-	expect(t, app, httptest.NewRequest(fiber.MethodPut, "/", http.NoBody), fiber.StatusMethodNotAllowed) // the first request adds the middleware
 
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
 	serverSession, err := srv.MCP().Connect(context.Background(), serverTransport, nil)
@@ -1431,6 +1511,23 @@ func Test_Handler_BodyLimit_Chunked(t *testing.T) {
 	require.NoError(t, err)
 	status, err := bufio.NewReader(conn).ReadString('\n')
 	require.NoError(t, err, "the handler read a body with no declared length past the transport's limit")
+	require.Equal(t, "HTTP/1.1 413 Request Entity Too Large\r\n", status)
+}
+
+// Test_Handler_BodyLimit_App checks that the app's BodyLimit holds for a body that declares no length when it is
+// smaller than the transport's limit. fasthttp does not apply it to such a body in an app that streams request
+// bodies, and the handler reads the body before the adaptor, which does, gets to it.
+func Test_Handler_BodyLimit_App(t *testing.T) {
+	t.Parallel()
+	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: 1 << 20}})
+	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: 16})
+	app.Use(srv.Handler())
+	conn := dial(t, listen(t, app))
+	_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: mcp.test\r\nContent-Type: application/json\r\n"+
+		"Accept: application/json, text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n"+strings.Repeat(" ", 1<<10)+"\r\n0\r\n\r\n")
+	require.NoError(t, err)
+	status, err := bufio.NewReader(conn).ReadString('\n')
+	require.NoError(t, err)
 	require.Equal(t, "HTTP/1.1 413 Request Entity Too Large\r\n", status)
 }
 
