@@ -398,6 +398,21 @@ err := skills.AddHandlers(srv.MCP(), &skills.Handlers{
 }, nil)
 ```
 
+These handlers decide what `skills/list` and `skills/get` answer, not who reads a skill's files. A resource registered with `Resource` is listed to every client, and any client that names its URI reads it. Serve the files of skills that are not everyone's with `ResourceTemplate`, which lists no file, and have its handler refuse the file of a skill the request's user does not have:
+
+```go
+mcp.ResourceTemplate(srv, &gomcp.ResourceTemplate{URITemplate: "skill://{name}/SKILL.md", Name: "skills"},
+    func(_ context.Context, c fiber.Ctx, req *gomcp.ReadResourceRequest) (*gomcp.ReadResourceResult, error) {
+        for _, skill := range skillsOf(c.Locals("user")) {
+            if skill.URI == req.Params.URI {
+                file := &gomcp.ResourceContents{URI: req.Params.URI, MIMEType: "text/markdown", Text: contentOf(skill)} // contentOf is yours
+                return &gomcp.ReadResourceResult{Contents: []*gomcp.ResourceContents{file}}, nil
+            }
+        }
+        return nil, gomcp.ResourceNotFoundError(req.Params.URI)
+    })
+```
+
 See the SDK's documentation of the package for directories, pagination and limits.
 
 ### Stdio and other transports

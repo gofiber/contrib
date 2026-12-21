@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -489,6 +490,61 @@ func Test_Tool_RequestName(t *testing.T) {
 			require.Contains(t, bodyOf(t, resp), `{"greeting":"name="}`)
 		})
 	}
+}
+
+// Test_Tool_RequestName_OtherHandler checks that a client of another Streamable HTTP handler of the same SDK server
+// cannot name a request of the middleware. Nothing drops the header from a request to that handler, so a name a
+// client could guess, such as a count of the requests served, would give its call the Fiber context of someone else's
+// request, with that request's Locals. Its call has no request of the app and is answered with ErrNoContext.
+func Test_Tool_RequestName_OtherHandler(t *testing.T) {
+	t.Parallel()
+	srv := New()
+	started, running := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(running) })
+	Tool(srv, "slow", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) {
+		close(started)
+		<-running
+		return struct{}{}, nil
+	})
+	Tool(srv, "whoami", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (greetOut, error) {
+		return greetOut{Greeting: "user=" + fiber.Locals[string](c, "user")}, nil
+	})
+	other := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv.MCP() }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	app := fiber.New()
+	app.All("/other", adaptor.HTTPHandler(other))
+	app.Use(func(c fiber.Ctx) error {
+		c.Locals("user", "alice")
+		return c.Next()
+	})
+	app.All("/", srv.Handler())
+	_, client := serve(t, app)
+	alice := connect(t, client, false)
+	t.Cleanup(release) // before the session is closed, which waits for the call, also when an assertion failed
+	called := make(chan error, 1)
+	go func() {
+		_, err := alice.CallTool(context.Background(), &mcp.CallToolParams{Name: "slow"})
+		called <- err
+	}()
+	recv(t, started, 5*time.Second, "the tool did not start")
+
+	srv.requests.mu.Lock()
+	names := slices.Collect(maps.Keys(srv.requests.m))
+	srv.requests.mu.Unlock()
+	require.NotEmpty(t, names, "the request of the running call is not indexed")
+	for _, name := range names {
+		require.GreaterOrEqual(t, len(name), 26, "the name %q holds less than 128 random bits", name)
+	}
+	for guess := range uint64(64) { // the names a count of the requests would give
+		req := callRequest("http://mcp.test/other", "whoami")
+		req.RequestURI = "" // a client's request has none
+		req.Header.Set(requestHeader, strconv.FormatUint(guess, 36))
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		require.Equal(t, fiber.StatusOK, resp.StatusCode)
+		require.Contains(t, bodyOf(t, resp), ErrNoContext.Error(), "the name %d reached a request of the middleware", guess)
+	}
+	release()
+	require.NoError(t, recv(t, called, 5*time.Second, "the call did not return"))
 }
 
 // Test_Tool_ClientGone checks that a tool's ctx is canceled when its client, on the newest protocol, abandons the call

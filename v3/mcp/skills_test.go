@@ -98,7 +98,9 @@ func Test_Skills(t *testing.T) {
 }
 
 // Test_Skills_Handlers checks that the handlers of a catalog that depends on the request get the request's Fiber
-// context from FromContext, for every kind of client: each lists and finds the skills of the request's user.
+// context from FromContext, for every kind of client: each lists and finds the skills of the request's user. The
+// skills' files are resources, which those handlers do not guard: a template serves them, which lists none of them,
+// and its handler gives a user only the file of that user's skill.
 func Test_Skills_Handlers(t *testing.T) {
 	t.Parallel()
 	for _, k := range clientKinds {
@@ -115,12 +117,13 @@ func Test_Skills_Handlers(t *testing.T) {
 				return catalog[c.Locals("user")], nil
 			}
 			session := serveSkills(t, k, func(srv *Server) {
-				for _, entry := range catalog {
-					Resource(srv, &mcp.Resource{URI: entry.URI, Name: entry.Frontmatter.Name()},
-						func(_ context.Context, _ fiber.Ctx, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-							return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: "content"}}}, nil
-						})
-				}
+				ResourceTemplate(srv, &mcp.ResourceTemplate{URITemplate: "skill://{name}/SKILL.md", Name: "skills"},
+					func(_ context.Context, c fiber.Ctx, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+						if skill := catalog[c.Locals("user")]; skill == nil || skill.URI != req.Params.URI {
+							return nil, mcp.ResourceNotFoundError(req.Params.URI)
+						}
+						return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: "content"}}}, nil
+					})
 				require.NoError(t, skills.AddHandlers(srv.MCP(), &skills.Handlers{
 					List: func(ctx context.Context, _ *skills.ListSkillsRequest) (*skills.ListSkillsResult, error) {
 						skill, err := skillFor(ctx)
@@ -145,6 +148,15 @@ func Test_Skills_Handlers(t *testing.T) {
 			require.Equal(t, "for-alice", found.Skill.Frontmatter.Name())
 			_, err = skills.Get(ctx, session, &skills.GetSkillParams{URI: "skill://for-bob/SKILL.md"})
 			require.Error(t, err)
+
+			read, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: "skill://for-alice/SKILL.md"})
+			require.NoError(t, err)
+			require.Len(t, read.Contents, 1)
+			_, err = session.ReadResource(ctx, &mcp.ReadResourceParams{URI: "skill://for-bob/SKILL.md"})
+			require.Error(t, err, "the file of another user's skill was read")
+			listed, err := session.ListResources(ctx, nil)
+			require.NoError(t, err)
+			require.Empty(t, listed.Resources, "the files of the users' skills are listed to every client")
 		})
 	}
 }

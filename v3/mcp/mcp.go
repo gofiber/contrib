@@ -21,14 +21,13 @@ package mcp
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"io"
 	"math"
 	"net/http"
 	"runtime/debug"
-	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/utils/v2"
@@ -68,7 +67,7 @@ const (
 	sessionHeader     = "Mcp-Session-Id"
 	// requestHeader is the header in which the middleware names a request served in a session, so that the calls it
 	// carries can find it (see requestIndex). Only the middleware sets it: a value sent by a client is dropped, and
-	// tools never see the header.
+	// the Fiber context of a call never has the header. The SDK's request has it, among the headers in its Extra.
 	requestHeader = "X-Fiber-Mcp-Request"
 )
 
@@ -231,10 +230,6 @@ type requestIndex struct {
 	mu sync.Mutex
 }
 
-// lastRequest is the number the most recent request name was made from. Names are unique across all servers,
-// because two servers may serve the same SDK server. Each then looks a name up and finds only its own requests.
-var lastRequest atomic.Uint64
-
 // requestEntry holds what a request's tool calls need from it, taken when the SDK's handler started on the request,
 // and counts the calls the SDK is running for it. A requestEntry must not be copied after its first use.
 type requestEntry struct {
@@ -248,9 +243,14 @@ type requestEntry struct {
 	lasting bool
 }
 
-// begin adds e to the index and returns the name it is indexed under.
+// begin adds e to the index and returns the name it is indexed under. The name is random and cannot be guessed. The
+// middleware drops a name a client sent to its own handler, but an app may serve the same SDK server with another
+// Streamable HTTP handler, whose clients' headers reach entryOf as they were sent: a client that could guess the name
+// of a request, as it could a count, would get that request's Fiber context for its own call. A random name is also
+// unique across all servers, two of which may serve the same SDK server. Each then looks a name up and finds only its
+// own requests.
 func (i *requestIndex) begin(e *requestEntry) string {
-	name := strconv.FormatUint(lastRequest.Add(1), 36)
+	name := rand.Text()
 	i.mu.Lock()
 	i.m[name] = e
 	i.mu.Unlock()
