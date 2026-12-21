@@ -955,7 +955,6 @@ func Test_Handler_Origin(t *testing.T) {
 		{name: "allowed under the scheme of an app", origin: "tauri://localhost", allowed: []string{"tauri://localhost"}, status: fiber.StatusOK},
 		{name: "allowed as a subdomain", origin: "https://api.app.test", allowed: []string{"https://*.app.test"}, status: fiber.StatusOK},
 		{name: "not a subdomain of the allowed", origin: "https://app.test.evil.test", allowed: []string{"https://*.app.test"}, status: fiber.StatusForbidden},
-		{name: "listed with the port of its scheme, which a browser leaves out", origin: "https://app.test", allowed: []string{"https://app.test:443"}, status: fiber.StatusForbidden},
 		{name: "allowed in another case", origin: "HTTPS://APP.test", allowed: []string{"https://app.test/"}, status: fiber.StatusOK},
 		{name: "allowed under another scheme", origin: "http://app.test", allowed: []string{"https://app.test"}, status: fiber.StatusForbidden},
 		{name: "not the allowed one", origin: "https://evil.test", allowed: []string{"https://app.test"}, status: fiber.StatusForbidden},
@@ -981,7 +980,10 @@ func Test_Handler_Origin(t *testing.T) {
 
 func Test_New_AllowedOrigins_Invalid(t *testing.T) {
 	t.Parallel()
-	for _, origin := range []string{"", "app.test", "https://", "https://app.test/path", "https://app.test?q=1", "https://user@app.test", "https://*"} {
+	for _, origin := range []string{
+		"", "app.test", "//app.test", "https://", "https://app.test/path", "https://app.test?q=1", "https://user@app.test", "https://*",
+		"https://app.test:443", // the port of its scheme, which a browser leaves out: the entry would match no request
+	} {
 		t.Run(origin, func(t *testing.T) {
 			t.Parallel()
 			require.Panics(t, func() { New(Config{AllowedOrigins: []string{origin}}) })

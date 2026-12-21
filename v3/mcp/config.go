@@ -88,7 +88,8 @@ type Config struct {
 	// Entries are read the way the CORS middleware reads AllowOrigins. An entry
 	// can cover the subdomains of a host, as in "https://*.example.com", or be
 	// the origin of an app's own pages, such as "tauri://localhost". "*" allows
-	// every origin. New panics on an entry that is not an origin.
+	// every origin. New panics on an entry that is not an origin, or that has
+	// the default port of its scheme, which no request would match.
 	//
 	// Optional. Default: none, which allows only the origin the request was sent to
 	AllowedOrigins []string

@@ -314,7 +314,7 @@ srv := mcp.New(mcp.Config{AllowedOrigins: []string{"https://app.example.com"}})
 
 Entries are read the way the [cors](https://docs.gofiber.io/next/middleware/cors) middleware reads its `AllowOrigins`:
 
-- Write an origin as a browser sends it, without the default port of its scheme.
+- Write an origin as a browser sends it, without the default port of its scheme. `New` panics on an entry that has that port, such as `"https://app.example.com:443"`, because no request would match it.
 - An entry can cover the subdomains of a host, as in `"https://*.example.com"`.
 - An entry can be the origin of an app's own pages, such as `"tauri://localhost"`.
 - `"*"` allows every origin.
