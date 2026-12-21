@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/casbin/casbin/v3 v3.12.0
 	github.com/gofiber/fiber/v3 v3.8.0
-	github.com/gofiber/utils/v2 v2.6.6
+	github.com/gofiber/utils/v2 v2.6.7
 	github.com/valyala/fasthttp v1.83.0
 )
 
