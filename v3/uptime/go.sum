@@ -54,8 +54,8 @@ github.com/gofiber/storage/redis/v3 v3.6.6 h1:x3uLFXj/oNGz27oYs9KydFxXElqFz7fJJO
 github.com/gofiber/storage/redis/v3 v3.6.6/go.mod h1:nI6s5cUbRH01pEbmuY3jtTZro59tJEKVzP+KJWriqHo=
 github.com/gofiber/storage/testhelpers/redis v0.1.0 h1:lDUwtanDf3f5YwlDwhbqnqCtj9Y/xc8ctxRE6HpQcws=
 github.com/gofiber/storage/testhelpers/redis v0.1.0/go.mod h1:Y1UccxbGVL04+TF5RuyCsksX+76hu6nJIWjPukBBgJ4=
-github.com/gofiber/utils/v2 v2.6.6 h1:sQh7xRZSzcq6WG/l311J4GTbeJy0AcSf+9MEo8t6350=
-github.com/gofiber/utils/v2 v2.6.6/go.mod h1:AcFb3ONJbN3XKoJbDGJ3+lpZ4TFku9GGehB7cWMeic4=
+github.com/gofiber/utils/v2 v2.6.7 h1:xyc2BijMsPyxFJhNgHuoK7jOXrY1fX6P39I7kgvgi9s=
+github.com/gofiber/utils/v2 v2.6.7/go.mod h1:kdvahNnxsRI6+HkSl6tD1WLfUrGRSAhyvDoGuSb6VKA=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
