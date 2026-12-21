@@ -263,6 +263,8 @@ When a stream has carried nothing for `Transport.StreamKeepAlive` (30 seconds by
 
 A response sent in one piece, as with `Transport.JSONResponse`, has no such write, so a disconnected client goes unnoticed until the tool returns. Bound a long tool's work yourself, for example with `context.WithTimeout`.
 
+A call holds the request that carried it until its tool returns, because the tool's `fiber.Ctx` reads the request's Locals, which are closed when the request ends. This matters to a server with a `Transport.EventStore`, where a tool can have the SDK close its response's stream with `CloseSSEStream` so that the client comes back for the result later: the stream's events stop, but the response and its connection stay until the tool returns.
+
 Sessions live in the memory of one instance. If your load balancer does not send a client's requests to the instance that holds its session, turn sessions off:
 
 ```go

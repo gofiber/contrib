@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -323,4 +326,58 @@ func Test_Server_ListChanged(t *testing.T) {
 			require.Eventually(t, changed, 2*time.Second, 50*time.Millisecond, "the client was not told of the new tool")
 		})
 	}
+}
+
+// Test_Handler_CloseSSEStream_HoldsResponse checks that the response to a call in a session stays open until the
+// tool returns, also once the tool has had the SDK close the response's stream so that the client may come back for
+// the result. The call's Fiber context reads the Locals of the request, which are closed when the request ends, so
+// the handler does not let the request end under a running call.
+func Test_Handler_CloseSSEStream_HoldsResponse(t *testing.T) {
+	t.Parallel()
+	srv := New(Config{Transport: mcp.StreamableHTTPOptions{EventStore: mcp.NewMemoryEventStore(nil)}})
+	closed, release := make(chan bool, 1), make(chan struct{})
+	AddTool(srv, &mcp.Tool{Name: "slow"}, func(_ context.Context, _ fiber.Ctx, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, struct{}, error) {
+		if req.Extra.CloseSSEStream != nil {
+			req.Extra.CloseSSEStream(mcp.CloseSSEStreamArgs{RetryAfter: time.Millisecond})
+		}
+		closed <- req.Extra.CloseSSEStream != nil
+		<-release
+		return nil, struct{}{}, nil
+	})
+	app := fiber.New()
+	app.All("/", srv.Handler())
+	_, client := serve(t, app)
+	post := func(session, body string) *http.Response {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, endpoint, strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+		req.Header.Set(fiber.HeaderAccept, fiber.MIMEApplicationJSON+", "+fiber.MIMETextEventStream)
+		if session != "" {
+			req.Header.Set(sessionHeader, session)
+			req.Header.Set(protocolHeader, oldProtocol)
+		}
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		return resp
+	}
+	opened := post("", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"`+oldProtocol+
+		`","capabilities":{},"clientInfo":{"name":"test","version":"1.0.0"}}}`)
+	require.Equal(t, fiber.StatusOK, opened.StatusCode, bodyOf(t, opened))
+	session := opened.Header.Get(sessionHeader)
+	require.NotEmpty(t, session)
+	bodyOf(t, opened)
+	require.Equal(t, fiber.StatusAccepted, post(session, `{"jsonrpc":"2.0","method":"notifications/initialized"}`).StatusCode)
+
+	resp := post(session, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow","arguments":{}}}`)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	ended := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, resp.Body)
+		ended <- err
+	}()
+	require.True(t, recv(t, closed, 5*time.Second, "the tool did not run"), "the SDK gave the tool no way to close its stream")
+	require.Never(t, func() bool { return len(ended) > 0 }, 200*time.Millisecond, 10*time.Millisecond, "the response ended while its call was running")
+	close(release)
+	require.NoError(t, recv(t, ended, 5*time.Second, "the response did not end once the tool had returned"))
+	require.NoError(t, resp.Body.Close())
 }
