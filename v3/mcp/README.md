@@ -141,7 +141,7 @@ Because `c` is a copy:
 
 - Anything a tool writes to `c` reaches no response.
 - The route's params are not set.
-- A Local holds the request's own value. The middleware that stored it may change or release it once the response starts streaming.
+- A Local holds the request's own value, except for a string, which is copied. The middleware that stored a value may change or release it once the response starts streaming.
 - A value a tool stores in a Local is not closed when the tool returns. A request's Locals are closed when the request ends, so close what you store on `c` yourself.
 - `c` is valid only until the tool returns. Don't keep it.
 
