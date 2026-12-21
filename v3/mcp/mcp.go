@@ -1,5 +1,6 @@
 // Package mcp serves a Fiber app's tools to Model Context Protocol clients over
-// MCP's Streamable HTTP transport.
+// MCP's Streamable HTTP transport, and with Server.Run over transports that
+// carry no requests, such as stdio.
 //
 // The protocol and the transport come from the official Go SDK
 // (github.com/modelcontextprotocol/go-sdk). This package mounts the SDK's HTTP
@@ -42,7 +43,7 @@ import (
 // ErrNoContext is returned by a tool, resource or prompt when its call did not
 // arrive through a request to a Fiber app: it came over another transport
 // connected through Server.MCP, or the request that carried it has already been
-// answered.
+// answered. Server.Run serves another transport with a context for each call.
 var ErrNoContext = errors.New("mcp: the handler was not called for a request of a Fiber app")
 
 // ErrOriginNotAllowed is returned for a request whose Origin is neither the
@@ -133,7 +134,8 @@ type ctxKey struct{}
 type ToolHandler[In, Out any] func(ctx context.Context, c fiber.Ctx, in In) (Out, error)
 
 // Server is an MCP server. Register its tools with Tool or AddTool and mount
-// Handler to serve it. Register the tools before the app starts.
+// Handler to serve it over HTTP, or call Run to serve it over another
+// transport. Register the tools before the app starts.
 type Server struct {
 	server   *gomcp.Server
 	handler  fiber.Handler
@@ -289,7 +291,8 @@ func (i *requestIndex) end(name string, e *requestEntry) {
 // on it. A request served in a session is found by the name the middleware gave it. A request served without a
 // session is found in ctx, which is then the request's own context.
 func (s *Server) entryOf(ctx context.Context, req gomcp.Request) (*requestEntry, bool) {
-	// A message that came over another transport connected through MCP has no request.
+	// A message that came over another transport connected through MCP has no request. One over a transport that Run
+	// serves has none either, and finds the entry Run made in ctx.
 	if extra := req.GetExtra(); extra != nil {
 		if name := extra.Header.Get(requestHeader); name != "" {
 			return s.requests.take(name)
@@ -391,7 +394,8 @@ func panicked(method string, req gomcp.Request) (gomcp.Result, error) {
 //
 // FromContext reports false for a context that is not a handler's, for a message that did not arrive through a
 // request to a Fiber app, such as one over another transport connected through Server.MCP, and for a notification,
-// which the SDK handles after it has answered the request that carried it.
+// which the SDK handles after it has answered the request that carried it. A message over a transport that
+// Server.Run serves has the context Run describes.
 func FromContext(ctx context.Context) (fiber.Ctx, bool) {
 	_, c, ok := callOf(ctx)
 	return c, ok
@@ -823,6 +827,37 @@ func Prompt(s *Server, p *gomcp.Prompt, h PromptHandler) {
 // endpoint's routes, or with Use to serve every path.
 func (s *Server) Handler() fiber.Handler {
 	return s.handler
+}
+
+// Run serves s over t, a transport that carries no HTTP requests, such as the
+// SDK's StdioTransport, in place of the SDK's Server.Run. It returns when the
+// client closes the connection or ctx is canceled, as that does. Canceling ctx
+// does not cancel a call that is running: Run returns once that call has.
+//
+// The handlers that Tool and the other helpers registered answer a call over t
+// as they answer one over HTTP. No request carried the call, so the Fiber
+// context each gets is one of app that holds none: it has no headers and no
+// Locals, since no middleware of the app ran, and its address is not a
+// client's. c.App() is app, and c.Context() has the values of ctx. FromContext
+// returns that context for any other handler of the SDK's server.
+//
+// A handler that reads what a middleware set, such as the user that the
+// authentication stored in a Local, finds nothing there. Over stdio the client
+// is the process that started the app, so decide in the handler what such a
+// caller may do.
+func (s *Server) Run(ctx context.Context, app *fiber.App, t gomcp.Transport) error {
+	s.hook.Do(func() { s.server.AddReceivingMiddleware(s.receive) })
+	c := app.AcquireCtx(new(fasthttp.RequestCtx))
+	blank := fiber.CopyCtx(c)
+	app.ReleaseCtx(c)
+	defer blank.Release()
+	e := &requestEntry{ctx: ctx, from: blank, index: &s.requests}
+	// The SDK's Run returns once the calls it served have. The entry is ended all the same before the copy those
+	// calls read is released, which waits for any call that was left running.
+	defer s.requests.end("", e)
+	// The SDK handles every message of the connection on a context made of this one, where entryOf finds the entry.
+	//nolint:wrapcheck // the SDK's own error, as its Run returns it
+	return s.server.Run(context.WithValue(ctx, entryKey{}, e), t)
 }
 
 // MCP returns the SDK's server that the handler serves. Use it to register

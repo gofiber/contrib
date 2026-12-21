@@ -8,7 +8,7 @@ id: mcp
 [![Discord](https://img.shields.io/discord/704680098577514527?style=flat&label=%F0%9F%92%AC%20discord&color=00ACD7)](https://gofiber.io/discord)
 ![Test](https://github.com/gofiber/contrib/workflows/Test%20mcp/badge.svg)
 
-The MCP middleware lets [Model Context Protocol](https://modelcontextprotocol.io) clients, such as AI assistants, list and call the tools of a [Fiber](https://github.com/gofiber/fiber) app. It serves them over MCP's Streamable HTTP transport.
+The MCP middleware lets [Model Context Protocol](https://modelcontextprotocol.io) clients, such as AI assistants, list and call the tools of a [Fiber](https://github.com/gofiber/fiber) app. It serves them over MCP's Streamable HTTP transport, and the same tools over stdio for a client that starts the app itself.
 
 The protocol and the transport come from the [official Go SDK](https://github.com/modelcontextprotocol/go-sdk). This package mounts the SDK's HTTP handler in your app and lets you write tools, resources and prompts as Fiber-style handlers. A tool receives a `fiber.Ctx` for the request that carried the call and the client's arguments decoded into a struct, and it returns its result as a struct.
 
@@ -57,6 +57,8 @@ func FromContext(ctx context.Context) (fiber.Ctx, bool)
 
 func (s *Server) Handler() fiber.Handler
 
+func (s *Server) Run(ctx context.Context, app *fiber.App, t gomcp.Transport) error
+
 func (s *Server) MCP() *gomcp.Server
 ```
 
@@ -70,6 +72,8 @@ Import the packages the examples use:
 import (
     "context"
     "errors"
+    "log"
+    "os"
     "time"
 
     "github.com/gofiber/fiber/v3"
@@ -299,7 +303,7 @@ A handler in `Options` is the SDK's, so it gets no `fiber.Ctx` as a parameter. I
 
 `FromContext` has no context in two cases:
 
-- The call did not arrive through a request to a Fiber app, for example when it came over another transport connected through `MCP`. The helpers answer such a call with `ErrNoContext`.
+- The call came over another transport that you connected yourself through `MCP`. The helpers answer such a call with `ErrNoContext`. Serve the transport with `Run` to give its calls a context; see [Stdio and other transports](#stdio-and-other-transports).
 - The message is a notification. The SDK handles a notification after it has answered the request that carried it.
 
 A panic in a handler registered on the SDK's server is handled like a panic in one registered with `Tool`.
@@ -328,6 +332,40 @@ An older client of a stateless server holds no stream open, so the server has no
 To publish a change to a resource, set `Options.SubscribeHandler` and `Options.UnsubscribeHandler`, which make the server offer subscriptions, and call `srv.MCP().ResourceUpdated`. Adding or removing a tool, resource or prompt while the app runs tells the clients by itself. Both reach only the clients of this instance of the app.
 
 See the SDK's documentation for everything else.
+
+### Stdio and other transports
+
+`Handler` serves the Streamable HTTP transport. `Run` serves the same server over a transport that carries no HTTP requests, such as the SDK's `StdioTransport`, which a client speaks with a server it starts as a subprocess:
+
+```go
+func main() {
+    app := fiber.New()
+    srv := mcp.New(mcp.Config{Name: "hello-server", Version: "1.0.0"})
+    mcp.Tool(srv, "hello", "Greets someone", func(_ context.Context, c fiber.Ctx, in helloIn) (helloOut, error) {
+        return helloOut{Greeting: "Hello, " + in.Name + "!"}, nil
+    })
+
+    if len(os.Args) > 1 && os.Args[1] == "stdio" {
+        log.Fatal(srv.Run(context.Background(), app, &gomcp.StdioTransport{}))
+    }
+    app.All("/mcp", srv.Handler())
+    log.Fatal(app.Listen(":3000"))
+}
+```
+
+`Run` takes the place of the SDK's own `Server.Run`. It returns when the client closes the connection or the context is canceled. Canceling the context does not cancel a call that is running: `Run` returns once that call has.
+
+The tools, resources and prompts you registered answer a call over `Run` as they answer one over HTTP. No request carried the call, so the `fiber.Ctx` a handler gets holds none:
+
+- It has no headers and no Locals, because no middleware of the app ran. A tool that reads the user that the authentication stored in a Local finds nothing there.
+- `c.App()` is the app you passed to `Run`, and `c.Context()` has the values of the context you passed.
+- Each call has a `fiber.Ctx` of its own, as over HTTP.
+
+Nothing authenticates a call over stdio: the client is the process that started your app. Decide in each tool what a caller without a user may do.
+
+Stdio carries the protocol on the standard output, so nothing else may write there. Fiber's logger writes to the standard error. Its startup message goes to the standard output, so an app that listens for HTTP and serves stdio in one process must turn it off with `ListenConfig.DisableStartupMessage`.
+
+A client over `Run` holds its connection open, so the server can reach it at any time, as it can an older client in a session: the progress of a call, a tool's input requests and changes to the lists all arrive.
 
 ### Authentication
 
