@@ -112,7 +112,7 @@ type ctxKey struct{}
 // and not at all on a response sent in one piece (see Config.Transport).
 //
 // c belongs to the call. It is built from a copy of the request that carried the
-// call (see fiber.CopyContext), taken when the request reached the handler, and
+// call (see fiber.CopyCtx), taken when the request reached the handler, and
 // has the request's method, path, headers, IP and Locals. c.Context() returns
 // the values of the request's context. A tool can read the Locals and headers
 // that earlier middleware set, but c is not the request's context:
@@ -235,9 +235,9 @@ var lastRequest atomic.Uint64
 // requestEntry holds what a request's tool calls need from it, taken when the SDK's handler started on the request,
 // and counts the calls the SDK is running for it. A requestEntry must not be copied after its first use.
 type requestEntry struct {
-	ctx   context.Context    //nolint:containedctx // the context the SDK's handler was given, for c.Context() of a call
-	from  *fiber.ContextCopy // the request's copy, taken when it reached the handler, which call contexts are built from
-	index *requestIndex      // the index of the server answering the request, which counts the calls
+	ctx   context.Context //nolint:containedctx // the context the SDK's handler was given, for c.Context() of a call
+	from  *fiber.CtxCopy  // the request's copy, taken when it reached the handler, which call contexts are built from
+	index *requestIndex   // the index of the server answering the request, which counts the calls
 	calls sync.WaitGroup
 	ended bool // the request has been answered, so no more calls are counted on it
 }
@@ -473,7 +473,7 @@ func New(config ...Config) *Server {
 		// which is where a call reads the name, whatever the app made of the header.
 		r.Header.Del(requestHeader)
 		// The Fiber handler below stores the copy of a request that carries calls. It is released once they return.
-		requestCopy, copied := r.Context().Value(ctxKey{}).(*fiber.ContextCopy)
+		requestCopy, copied := r.Context().Value(ctxKey{}).(*fiber.CtxCopy)
 		if copied {
 			defer requestCopy.Release()
 		}
@@ -550,7 +550,7 @@ func New(config ...Config) *Server {
 		}
 		// The copy is made last so that it has every Local of the request, including any that SessionOwner stored.
 		if c.Method() == fiber.MethodPost { // only POST requests carry calls
-			c.Locals(ctxKey{}, fiber.CopyContext(c))
+			c.Locals(ctxKey{}, fiber.CopyCtx(c))
 		}
 		if sr == nil {
 			return adapted(c)

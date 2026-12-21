@@ -28,7 +28,7 @@ go get -u github.com/gofiber/contrib/v3/mcp
 go get -u github.com/modelcontextprotocol/go-sdk
 ```
 
-The module needs a Fiber release that has `fiber.CopyContext`, `fiber.IsSameOrigin` and `fiber.NewOriginList`. That is the release after v3.8.0.
+The module needs a Fiber release that has `fiber.CopyCtx`, `fiber.IsSameOrigin` and `fiber.NewOriginList`. That is the release after v3.8.0.
 
 ## Signatures
 
@@ -121,7 +121,7 @@ mcp.Tool(srv, "whoami", "Names the caller", func(_ context.Context, c fiber.Ctx,
 app.All("/mcp", srv.Handler()) // after the middleware, which runs first
 ```
 
-The `fiber.Ctx` a tool receives belongs to the call. The middleware builds it from a copy of the request, made with [`fiber.CopyContext`](https://docs.gofiber.io/next/api/fiber#copycontext) when the request reaches the MCP handler. It has the request's method, path, headers, IP and Locals, and `c.Context()` returns the values of the request's context.
+The `fiber.Ctx` a tool receives belongs to the call. The middleware builds it from a copy of the request, made with [`fiber.CopyCtx`](https://docs.gofiber.io/next/api/fiber#copyctx) when the request reaches the MCP handler. It has the request's method, path, headers, IP and Locals, and `c.Context()` returns the values of the request's context.
 
 The copy is needed because the SDK can stream its response while a call is still running, for example when a long call's stream gets keep-alive comments. When that happens, the MCP handler returns and the middleware in front of it carry on with the request's own context while the tool reads its copy.
 
