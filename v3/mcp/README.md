@@ -28,7 +28,7 @@ go get -u github.com/gofiber/contrib/v3/mcp
 go get -u github.com/modelcontextprotocol/go-sdk
 ```
 
-The module needs a Fiber release that has `fiber.CopyCtx`, `fiber.IsSameOrigin` and `fiber.NewOriginList`. That is the release after v3.8.0.
+The module needs a Fiber release that has `fiber.CopyCtx`, `fiber.IsSameOrigin` and `fiber.NewOriginList`. That is the release after v3.8.0. It also needs a release of the SDK that has the `extensions/skills` package, which is the one after v1.9.1.
 
 ## Signatures
 
@@ -71,7 +71,9 @@ Import the packages the examples use:
 ```go
 import (
     "context"
+    "crypto/sha256"
     "errors"
+    "fmt"
     "log"
     "os"
     "time"
@@ -80,6 +82,7 @@ import (
     "github.com/gofiber/fiber/v3/middleware/basicauth"
     "github.com/gofiber/contrib/v3/mcp"
     "github.com/google/jsonschema-go/jsonschema"
+    "github.com/modelcontextprotocol/go-sdk/extensions/skills"
     gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 ```
@@ -334,6 +337,68 @@ An older client of a stateless server holds no stream open, so the server has no
 To publish a change to a resource, set `Options.SubscribeHandler` and `Options.UnsubscribeHandler`, which make the server offer subscriptions, and call `srv.MCP().ResourceUpdated`. Adding or removing a tool, resource or prompt while the app runs tells the clients by itself. Both reach only the clients of this instance of the app.
 
 See the SDK's documentation for everything else.
+
+### Skills
+
+The SDK's `skills` package serves skills, which are instructions and files a client can discover and load, under the [Skills extension](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/beta/skills.mdx) of MCP. That extension is a beta specification. The package registers on the SDK's server, so its skills are served through this handler to every kind of client.
+
+Declare the extension in the server's capabilities, serve each file of a skill as a resource, and register the catalog:
+
+```go
+capabilities := &gomcp.ServerCapabilities{}
+capabilities.AddExtension(skills.ExtensionID, nil)
+srv := mcp.New(mcp.Config{Options: gomcp.ServerOptions{Capabilities: capabilities}})
+
+const uri = "skill://greeting/SKILL.md"
+const content = "---\nname: greeting\ndescription: Greet the user.\n---\n# Greeting\nSay hello to the user.\n"
+
+mcp.Resource(srv, &gomcp.Resource{URI: uri, Name: "greeting", MIMEType: "text/markdown"},
+    func(_ context.Context, _ fiber.Ctx, req *gomcp.ReadResourceRequest) (*gomcp.ReadResourceResult, error) {
+        file := &gomcp.ResourceContents{URI: req.Params.URI, MIMEType: "text/markdown", Text: content}
+        return &gomcp.ReadResourceResult{Contents: []*gomcp.ResourceContents{file}}, nil
+    })
+
+entry := &skills.Skill{
+    URI:         uri,
+    Frontmatter: skills.Frontmatter{"name": "greeting", "description": "Greet the user."},
+    Resources: skills.StaticResources(&skills.Resource{
+        URI: uri, Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(content))), Size: int64(len(content)),
+    }),
+}
+if err := skills.Add(srv.MCP(), []*skills.Skill{entry}, nil); err != nil {
+    log.Fatal(err)
+}
+```
+
+A client lists the catalog, reads a skill's files as resources and checks them against the digests the catalog gives.
+
+For a catalog that depends on the request, such as each user's own skills, register handlers with `skills.AddHandlers`. They are the SDK's handlers, so they get the request's `fiber.Ctx` from `FromContext`:
+
+```go
+err := skills.AddHandlers(srv.MCP(), &skills.Handlers{
+    List: func(ctx context.Context, _ *skills.ListSkillsRequest) (*skills.ListSkillsResult, error) {
+        c, ok := mcp.FromContext(ctx)
+        if !ok {
+            return nil, mcp.ErrNoContext
+        }
+        return &skills.ListSkillsResult{Skills: skillsOf(c.Locals("user"))}, nil // skillsOf is yours
+    },
+    Get: func(ctx context.Context, req *skills.GetSkillRequest) (*skills.GetSkillResult, error) {
+        c, ok := mcp.FromContext(ctx)
+        if !ok {
+            return nil, mcp.ErrNoContext
+        }
+        for _, skill := range skillsOf(c.Locals("user")) {
+            if skill.URI == req.Params.URI {
+                return &skills.GetSkillResult{Skill: skill}, nil
+            }
+        }
+        return nil, nil // a skill the user does not have is unknown to them
+    },
+}, nil)
+```
+
+See the SDK's documentation of the package for directories, pagination and limits.
 
 ### Stdio and other transports
 

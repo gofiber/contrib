@@ -5,14 +5,14 @@ go 1.26.0
 require (
 	github.com/gofiber/fiber/v3 v3.8.1-0.20261221084717-4ead653b3a45
 	github.com/gofiber/utils/v2 v2.6.6
-	github.com/modelcontextprotocol/go-sdk v1.9.1
+	github.com/modelcontextprotocol/go-sdk v1.9.1-0.20261218133218-508fb6849e4c
 	github.com/stretchr/testify v1.12.1
 	github.com/valyala/fasthttp v1.83.0
 )
 
 require (
 	github.com/gofiber/schema v1.11.3 // indirect
-	github.com/google/jsonschema-go v0.4.3 // indirect
+	github.com/google/jsonschema-go v0.4.4 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect

@@ -602,9 +602,9 @@ func Test_Tool_Cancel(t *testing.T) {
 }
 
 // Test_Tool_CallCtx checks a call that runs after the handlers in front of the MCP handler have returned from the
-// request that carried it. The request is a batch, which is allowed for a request without Mcp-Protocol-Version (the
-// 2025-03-26 protocol). Its other call is answered first, which starts the response stream and lets the handler return
-// while the SDK continues with the first call. The call has its own Fiber context, so it still has what the request
+// request that carried it. The request is a batch, which only the 2025-03-26 protocol allows, so the session and the
+// request are on that revision. Its other call is answered first, which starts the response stream and lets the
+// handler return while the SDK continues with the first call. The call has its own Fiber context, so it still has what the request
 // had when it reached the handler, whatever the handlers in front then do with the request's context. If the call read
 // the request's context instead, -race would report it.
 func Test_Tool_CallCtx(t *testing.T) {
@@ -634,7 +634,8 @@ func Test_Tool_CallCtx(t *testing.T) {
 	})
 	app.Use(srv.Handler())
 	_, client := serve(t, app)
-	session := connect(t, client, false)
+	const batchProtocol = "2025-03-26"
+	session := connectAs(t, client, batchProtocol, false)
 
 	body := `[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"later","arguments":{}}},` +
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"first","arguments":{}}}]`
@@ -643,6 +644,7 @@ func Test_Tool_CallCtx(t *testing.T) {
 	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 	req.Header.Set(fiber.HeaderAccept, fiber.MIMEApplicationJSON+", "+fiber.MIMETextEventStream)
 	req.Header.Set("Mcp-Session-Id", session.ID())
+	req.Header.Set(protocolHeader, batchProtocol)
 	req.Header.Set("X-Batch", "1")
 	resp, err := client.Do(req)
 	require.NoError(t, err)
