@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"runtime/debug"
 	"strconv"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/gofiber/utils/v2"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/log"
@@ -519,7 +521,7 @@ func New(config ...Config) *Server {
 		transport.ServeHTTP(w, r.WithContext(ctx)) //nolint:contextcheck // the request's own context, made stable
 	}))
 	// The SDK refuses a body over this limit, but only once it reads it. The adaptor reads the body first, and in an
-	// app that streams request bodies it reads up to the app's BodyLimit, which may be larger.
+	// app that streams request bodies it reads up to the app's BodyLimit, which may be larger (see limitBody).
 	bodyLimit := cfg.Transport.MaxRequestBodyBytes
 	if bodyLimit == 0 {
 		bodyLimit = gomcp.DefaultMaxRequestBodyBytes
@@ -528,9 +530,10 @@ func New(config ...Config) *Server {
 		if !originAllowed(c, allowed) {
 			return ErrOriginNotAllowed
 		}
-		// A body declared over the transport's limit is refused before anything reads it.
-		if bodyLimit > 0 && int64(c.Request().Header.ContentLength()) > bodyLimit {
-			return fiber.ErrRequestEntityTooLarge
+		if bodyLimit > 0 {
+			if err := limitBody(c.Request(), bodyLimit); err != nil {
+				return err
+			}
 		}
 		// The middleware is added with the first request, not in New, so that it wraps any middleware the app added
 		// to the SDK's server in the meantime. The SDK runs the middleware added last first, so the app's middleware
@@ -805,4 +808,39 @@ func (s *Server) Handler() fiber.Handler {
 // handler registered on it gets its call's Fiber context from FromContext.
 func (s *Server) MCP() *gomcp.Server {
 	return s.server
+}
+
+// failedBody is the body stream of a request whose body limitBody gave up on. Part of that body is read, so a later
+// read must not take the rest for the body.
+type failedBody struct {
+	err error
+}
+
+func (f failedBody) Read([]byte) (int, error) { return 0, f.err }
+
+// limitBody applies limit, the transport's limit, to the body of req before the adaptor reads it. A body declared
+// over the limit is refused with 413 before anything reads it. A streamed body that declares no length, as a chunked
+// one, is read here up to the limit and refused with 413 past it, or with 400 if it cannot be read. A body the
+// server has read already is within the app's BodyLimit and is left to the SDK.
+func limitBody(req *fasthttp.Request, limit int64) error {
+	if int64(req.Header.ContentLength()) > limit {
+		return fiber.ErrRequestEntityTooLarge
+	}
+	if !req.IsBodyStream() || req.Header.ContentLength() >= 0 {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(req.BodyStream(), min(limit, math.MaxInt64-1)+1))
+	switch {
+	case int64(len(body)) > limit:
+		err = fiber.ErrRequestEntityTooLarge
+	case err != nil:
+		if _, ok := errors.AsType[*fiber.Error](err); !ok { // a stream that fails with a status keeps it
+			err = fiber.ErrBadRequest
+		}
+	default:
+		req.SetBodyRaw(body) // closes the stream, which is read to its end
+		return nil
+	}
+	req.SetBodyStream(failedBody{err: err}, req.Header.ContentLength())
+	return err
 }

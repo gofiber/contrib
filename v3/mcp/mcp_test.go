@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -27,6 +28,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
 )
 
@@ -1407,4 +1409,94 @@ func Test_Handler_BodyLimit_Streamed(t *testing.T) {
 	status, err := bufio.NewReader(conn).ReadString('\n')
 	require.NoError(t, err, "the handler waited for a body over the transport's limit")
 	require.Equal(t, "HTTP/1.1 413 Request Entity Too Large\r\n", status)
+}
+
+// Test_Handler_BodyLimit_Chunked checks the same for a body that declares no length: it is read up to the transport's
+// limit and no further. The last chunk is never sent, so a handler that read on to the app's BodyLimit would wait.
+func Test_Handler_BodyLimit_Chunked(t *testing.T) {
+	t.Parallel()
+	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: 16}})
+	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: 64 << 20})
+	app.Use(srv.Handler())
+	conn := dial(t, listen(t, app))
+	_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: mcp.test\r\nContent-Type: application/json\r\n"+
+		"Accept: application/json, text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n"+strings.Repeat(" ", 1<<10)+"\r\n")
+	require.NoError(t, err)
+	status, err := bufio.NewReader(conn).ReadString('\n')
+	require.NoError(t, err, "the handler read a body with no declared length past the transport's limit")
+	require.Equal(t, "HTTP/1.1 413 Request Entity Too Large\r\n", status)
+}
+
+// Test_limitBody checks what becomes of a body under the transport's limit: one the server read already and a
+// stream that declares a length within the limit are left alone, a stream that declares none is read into the
+// request or refused, and a stream that was refused cannot be read again.
+func Test_limitBody(t *testing.T) {
+	t.Parallel()
+	const limit = 16
+	teapot := fiber.NewError(fiber.StatusTeapot, "no body here")
+	for _, tc := range []struct {
+		stream   io.Reader
+		want     error
+		name     string
+		buffered string
+		declared int
+		streamed bool
+	}{
+		{name: "read by the server", buffered: strings.Repeat("a", limit), declared: limit},
+		{name: "no length, read by the server", buffered: strings.Repeat("a", 2*limit), declared: -1},
+		{name: "declared over the limit", stream: strings.NewReader(""), declared: limit + 1, want: fiber.ErrRequestEntityTooLarge, streamed: true},
+		{name: "declared within the limit", stream: strings.NewReader(strings.Repeat("a", limit)), declared: limit, streamed: true},
+		{name: "no length, empty", stream: strings.NewReader(""), declared: -1},
+		{name: "no length, at the limit", stream: strings.NewReader(strings.Repeat("a", limit)), declared: -1, buffered: strings.Repeat("a", limit)},
+		{name: "no length, over the limit", stream: strings.NewReader(strings.Repeat("a", limit+1)), declared: -1, want: fiber.ErrRequestEntityTooLarge, streamed: true},
+		{name: "no length, fails", stream: iotest.ErrReader(io.ErrUnexpectedEOF), declared: -1, want: fiber.ErrBadRequest, streamed: true},
+		{name: "no length, fails with a status", stream: iotest.ErrReader(fmt.Errorf("decode: %w", teapot)), declared: -1, want: teapot, streamed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var req fasthttp.Request
+			if tc.stream == nil {
+				req.SetBodyString(tc.buffered)
+				req.Header.SetContentLength(tc.declared)
+			} else {
+				req.SetBodyStream(tc.stream, tc.declared)
+			}
+			err := limitBody(&req, limit)
+			if tc.want == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.want)
+			}
+			require.Equal(t, tc.streamed, req.IsBodyStream())
+			switch {
+			case !tc.streamed:
+				require.Equal(t, tc.buffered, string(req.Body()))
+			case tc.want != nil && tc.declared < 0:
+				_, err = req.BodyStream().Read(make([]byte, 1))
+				require.ErrorIs(t, err, tc.want, "what is left of a refused body was readable")
+			default:
+			}
+			require.Equal(t, tc.declared, req.Header.ContentLength())
+		})
+	}
+}
+
+// Test_Handler_Chunked checks that a call whose body declares no length is served in an app that streams request
+// bodies, where the handler reads the body itself to apply the transport's limit.
+func Test_Handler_Chunked(t *testing.T) {
+	t.Parallel()
+	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
+	Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (string, error) { return "pong", nil })
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Use(srv.Handler())
+	conn := dial(t, listen(t, app))
+	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{}}}`
+	_, err := fmt.Fprintf(conn, "POST / HTTP/1.1\r\nHost: mcp.test\r\nContent-Type: application/json\r\n"+
+		"Accept: application/json, text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n%x\r\n%s\r\n0\r\n\r\n",
+		10, call[:10], len(call)-10, call[10:])
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Contains(t, bodyOf(t, resp), "pong")
 }

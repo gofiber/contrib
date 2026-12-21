@@ -215,6 +215,8 @@ srv := mcp.New(mcp.Config{
 })
 ```
 
+The handler applies `MaxRequestBodyBytes` itself, before the SDK does, and answers a larger body with 413. In an app that sets `StreamRequestBody`, no more of the body than that limit is read into memory, whatever the app's `BodyLimit`.
+
 `MCP` returns the SDK's server. Use it to register anything this package does not wrap: a tool with the SDK's own definition and result types, a handler for another kind of request, or an SDK middleware. A handler registered this way gets its call's `fiber.Ctx` by passing the context it was given to `FromContext`:
 
 ```go
