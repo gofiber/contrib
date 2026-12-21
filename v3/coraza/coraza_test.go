@@ -535,11 +535,12 @@ func TestEngineMiddlewareKeepsTheDecodedBodyBufferWithTheRequest(t *testing.T) {
 }
 
 func TestEngineMiddlewareInspectsMultipartFormThatGrowsBeyondBodyLimit(t *testing.T) {
+	// 1003 runs before the strict rule: Coraza flags the backslashes of the \a names as a strict error.
 	uploadRules := `SecRuleEngine On
 SecRequestBodyAccess On
 SecRule REQBODY_ERROR "!@eq 0" "id:200002,phase:2,t:none,deny,status:400"
-SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:200003,phase:2,t:none,deny,status:400"
-SecRule FILES "@endsWith .php" "id:1003,phase:2,deny,status:403,msg:'php upload detected'"`
+SecRule FILES "@endsWith .php" "id:1003,phase:2,deny,status:403,msg:'php upload detected'"
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:200003,phase:2,t:none,deny,status:400"`
 
 	engine, err := newTestEngineWithRules(t, uploadRules)
 	if err != nil {
