@@ -39,6 +39,10 @@ func Tool[In, Out any](s *Server, name, description string, h ToolHandler[In, Ou
 
 type ToolHandler[In, Out any] func(ctx context.Context, c fiber.Ctx, in In) (Out, error)
 
+func AddTool[In, Out any](s *Server, t *gomcp.Tool, h ToolCallHandler[In, Out])
+
+type ToolCallHandler[In, Out any] func(ctx context.Context, c fiber.Ctx, req *gomcp.CallToolRequest, in In) (*gomcp.CallToolResult, Out, error)
+
 func Resource(s *Server, r *gomcp.Resource, h ResourceHandler)
 
 func ResourceTemplate(s *Server, t *gomcp.ResourceTemplate, h ResourceHandler)
@@ -71,6 +75,7 @@ import (
     "github.com/gofiber/fiber/v3"
     "github.com/gofiber/fiber/v3/middleware/basicauth"
     "github.com/gofiber/contrib/v3/mcp"
+    "github.com/google/jsonschema-go/jsonschema"
     gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 ```
@@ -148,6 +153,67 @@ mcp.Tool(srv, "slow", "Does slow work", func(ctx context.Context, c fiber.Ctx, _
 
 How a client abandons a call depends on its protocol revision; see [Clients with and without sessions](#clients-with-and-without-sessions).
 
+### A tool with the SDK's definition, request and result
+
+`Tool` takes a name and a description, and its handler returns a struct. `AddTool` takes the SDK's tool definition, and its handler also receives the SDK's request and may return the SDK's result. Use it when a tool needs any of these:
+
+- A definition that says more: a title, annotations, or a schema you wrote yourself.
+- The request: the client's answers to input requests, the token to report progress under, or the call's session.
+- A result that carries content such as text or images, or a failure the tool reports itself.
+
+```go
+mcp.AddTool(srv, &gomcp.Tool{Name: "whoami", Title: "Who am I", Annotations: &gomcp.ToolAnnotations{ReadOnlyHint: true}},
+    func(_ context.Context, c fiber.Ctx, _ *gomcp.CallToolRequest, _ struct{}) (*gomcp.CallToolResult, helloOut, error) {
+        return nil, helloOut{Greeting: c.IP()}, nil
+    })
+```
+
+A nil result leaves the result to `Out`, as with `Tool`. Everything said above about a tool's `fiber.Ctx`, its context, its errors and its panics holds for these tools too.
+
+A long-running tool can tell the client how far it is:
+
+```go
+mcp.AddTool(srv, &gomcp.Tool{Name: "import"},
+    func(ctx context.Context, _ fiber.Ctx, req *gomcp.CallToolRequest, _ struct{}) (*gomcp.CallToolResult, helloOut, error) {
+        for step := 1; step <= 3; step++ {
+            // ... one step of the work ...
+            progress := &gomcp.ProgressNotificationParams{ProgressToken: req.Params.GetProgressToken(), Progress: float64(step), Total: 3}
+            if err := req.Session.NotifyProgress(ctx, progress); err != nil {
+                break // the client takes no progress; carry on without
+            }
+        }
+        return nil, helloOut{Greeting: "imported"}, nil
+    })
+```
+
+The notification travels on the stream of the call's own response. A response sent in one piece, as with `Transport.JSONResponse`, has no stream, and `NotifyProgress` then returns an error unless the client is in a session.
+
+A tool can also ask the client for input, such as a question for the user, by returning input requests instead of a result. The client answers and calls the tool again, so the handler runs once to ask and once more with the answers:
+
+```go
+mcp.AddTool(srv, &gomcp.Tool{Name: "greet"},
+    func(_ context.Context, _ fiber.Ctx, req *gomcp.CallToolRequest, _ struct{}) (*gomcp.CallToolResult, helloOut, error) {
+        answer, answered := req.Params.InputResponses["name"].(*gomcp.ElicitResult)
+        if !answered {
+            ask := &gomcp.ElicitParams{
+                Message: "What is your name?",
+                RequestedSchema: &jsonschema.Schema{
+                    Type:       "object",
+                    Properties: map[string]*jsonschema.Schema{"name": {Type: "string"}},
+                },
+            }
+            return &gomcp.CallToolResult{InputRequests: gomcp.InputRequestMap{"name": ask}}, helloOut{}, nil
+        }
+        name, ok := answer.Content["name"].(string)
+        if !ok {
+            return nil, helloOut{}, errors.New("no name")
+        }
+        return nil, helloOut{Greeting: "Hello, " + name + "!"}, nil
+    })
+```
+
+The SDK describes schemas with the `jsonschema` package. Return input requests rather than calling `req.Session.Elicit`: the SDK refuses that call, and the session's other requests to the client, while it serves a client on revision `2026-07-28` or later. Input requests work for older clients too, as long as they have a session; see [What each kind of client gets](#what-each-kind-of-client-gets).
+
 ### Resources and prompts
 
 `Resource`, `ResourceTemplate` and `Prompt` register a resource, the resources that match a URI template, and a prompt. Each takes the SDK's own definition type. Their handlers receive the same kind of `fiber.Ctx` as a tool, along with the SDK's request, and return the SDK's result:
@@ -203,41 +269,65 @@ A stateless server also answers clients on older revisions without a session. It
 
 ### The SDK's server and options
 
-Set `Config.Server` to a server you built with the SDK when you need options only the SDK has, such as instructions, a logger or a completion handler. `Tool` and the other helpers register on that server. `Config.Transport` holds the SDK's transport options. They are passed to the SDK unchanged, except for the ones described above:
+`Config.Options` holds the SDK's options for the server that `New` builds: its instructions, the size of a page of a list, a logger, and the handlers of completions and of resource subscriptions. `Config.Transport` holds the SDK's transport options. Both are passed to the SDK unchanged, except for the transport options described above:
 
 ```go
-own := gomcp.NewServer(&gomcp.Implementation{Name: "hello-server", Version: "1.0.0"},
-    &gomcp.ServerOptions{Instructions: "Greets people."})
-
 srv := mcp.New(mcp.Config{
-    Server:    own,
+    Name: "hello-server",
+    Options: gomcp.ServerOptions{
+        Instructions: "Greets people.",
+        PageSize:     50,
+        CompletionHandler: func(ctx context.Context, _ *gomcp.CompleteRequest) (*gomcp.CompleteResult, error) {
+            c, ok := mcp.FromContext(ctx)
+            if !ok {
+                return nil, mcp.ErrNoContext
+            }
+            user, ok := c.Locals("user").(string)
+            if !ok {
+                return nil, errors.New("no user")
+            }
+            return &gomcp.CompleteResult{Completion: gomcp.CompletionResultDetails{Values: []string{user}}}, nil
+        },
+    },
     Transport: gomcp.StreamableHTTPOptions{MaxRequestBodyBytes: 1 << 20},
 })
 ```
 
 The handler applies `MaxRequestBodyBytes` itself, before the SDK does, and answers a larger body with 413. In an app that sets `StreamRequestBody`, no more of the body than that limit is read into memory, whatever the app's `BodyLimit`.
 
-`MCP` returns the SDK's server. Use it to register anything this package does not wrap: a tool with the SDK's own definition and result types, a handler for another kind of request, or an SDK middleware. A handler registered this way gets its call's `fiber.Ctx` by passing the context it was given to `FromContext`:
-
-```go
-gomcp.AddTool(srv.MCP(), &gomcp.Tool{Name: "whoami", Title: "Who am I", Annotations: &gomcp.ToolAnnotations{ReadOnlyHint: true}},
-    func(ctx context.Context, _ *gomcp.CallToolRequest, _ struct{}) (*gomcp.CallToolResult, helloOut, error) {
-        c, ok := mcp.FromContext(ctx)
-        if !ok {
-            return nil, helloOut{}, mcp.ErrNoContext
-        }
-        return nil, helloOut{Greeting: c.IP()}, nil
-    })
-```
-
-An SDK middleware can call `FromContext` too, as long as you add it before the app starts. It gets a context for each request it runs for and may read that context until it returns.
+A handler in `Options` is the SDK's, so it gets no `fiber.Ctx` as a parameter. It gets its call's `fiber.Ctx` by passing the context it was given to `FromContext`, as the completion handler above does. The same goes for anything you register on the SDK's server, which `MCP` returns: a handler for another kind of request, or an SDK middleware. An SDK middleware gets a context for each request it runs for, as long as you add it before the app starts, and may read that context until it returns.
 
 `FromContext` has no context in two cases:
 
 - The call did not arrive through a request to a Fiber app, for example when it came over another transport connected through `MCP`. The helpers answer such a call with `ErrNoContext`.
 - The message is a notification. The SDK handles a notification after it has answered the request that carried it.
 
-A panic in a tool registered on the SDK's server is handled like a panic in one registered with `Tool`. See the SDK's documentation for everything else.
+A panic in a handler registered on the SDK's server is handled like a panic in one registered with `Tool`.
+
+To serve a server you built yourself, for example one that another transport serves too, set `Config.Server`. `Tool` and the other helpers register on it, and `Name`, `Version` and `Options` are not used:
+
+```go
+own := gomcp.NewServer(&gomcp.Implementation{Name: "hello-server", Version: "1.0.0"}, nil)
+srv := mcp.New(mcp.Config{Server: own})
+```
+
+### What each kind of client gets
+
+The server can send a client more than the answer to a call. What arrives depends on how the client is served; see [Clients with and without sessions](#clients-with-and-without-sessions) for the three kinds.
+
+| | Older client in a session | Older client, `Stateless` server | Client on `2026-07-28` or later |
+| :-- | :-- | :-- | :-- |
+| Progress of a call | Yes | Yes | Yes |
+| Completions and lists in pages | Yes | Yes | Yes |
+| Input requests a tool returns | Yes | No, the call fails | Yes |
+| Updates of a resource it subscribed to | Yes | No | Yes |
+| Changes to the lists of tools, resources and prompts | Yes | No | Yes |
+
+An older client of a stateless server holds no stream open, so the server has no way to reach it outside a call. The other two do: an older client in a session on its session's stream, and a newer client on a request it sends to listen.
+
+To publish a change to a resource, set `Options.SubscribeHandler` and `Options.UnsubscribeHandler`, which make the server offer subscriptions, and call `srv.MCP().ResourceUpdated`. Adding or removing a tool, resource or prompt while the app runs tells the clients by itself. Both reach only the clients of this instance of the app.
+
+See the SDK's documentation for everything else.
 
 ### Authentication
 
@@ -329,9 +419,10 @@ The SDK also refuses a request that arrived at a loopback address with a `Host` 
 
 | Property | Type | Description | Default |
 | :------- | :--- | :---------- | :------ |
-| Server | `*gomcp.Server` | An SDK server for the handler to serve. Set it when you need options only the SDK takes. | A server named `Name` at version `Version` |
+| Server | `*gomcp.Server` | An SDK server for the handler to serve. Set it when the app builds the server itself. | A server named `Name` at version `Version`, with `Options` |
 | Name | `string` | The server's name, as MCP clients show it. Ignored when `Server` is set. | `"fiber-mcp"` |
 | Version | `string` | The server's version. Ignored when `Server` is set. | `fiber.Version` |
+| Options | `gomcp.ServerOptions` | The SDK's options for the server `New` builds, such as instructions, the page size of lists, and the handlers of completions and resource subscriptions. Ignored when `Server` is set. | The SDK's defaults |
 | Transport | `gomcp.StreamableHTTPOptions` | The SDK's transport options. `Stateless` turns sessions off. A zero `SessionTimeout` means five minutes, and a negative one keeps idle sessions. A zero `StreamKeepAlive` means 30 seconds, and a negative one writes no keep-alive comments. `PropagateRequestCancellation` is always on for requests on a revision without sessions. | See below |
 | AllowedOrigins | `[]string` | Origins a request may name in its `Origin` header, in addition to the origin the request was sent to. An entry can cover the subdomains of a host, as in `"https://*.example.com"`, and `"*"` allows every origin. | `nil` |
 | SessionOwner | `func(fiber.Ctx) string` | Returns who a request is from. When set, a session belongs to whoever opened it, and a request in it from anyone else is refused with 403. | `nil` |

@@ -75,9 +75,15 @@ func connectNew(t *testing.T, client *http.Client) *mcp.ClientSession {
 // connectAs is connect for a client that asks for the given protocol version, or for the newest if it is empty.
 func connectAs(t *testing.T, client *http.Client, version string, standalone bool) *mcp.ClientSession {
 	t.Helper()
+	return connectWith(t, client, version, standalone, nil)
+}
+
+// connectWith is connectAs for a client with the given options, such as the handlers of what a server sends it.
+func connectWith(t *testing.T, client *http.Client, version string, standalone bool, opts *mcp.ClientOptions) *mcp.ClientSession {
+	t.Helper()
 	transport := &mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: client, DisableStandaloneSSE: !standalone}
 	options := &mcp.ClientSessionOptions{ProtocolVersion: version}
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil).Connect(context.Background(), transport, options)
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, opts).Connect(context.Background(), transport, options)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, session.Close()) })
 	return session

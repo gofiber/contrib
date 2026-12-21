@@ -4,9 +4,10 @@
 // The protocol and the transport come from the official Go SDK
 // (github.com/modelcontextprotocol/go-sdk). This package mounts the SDK's HTTP
 // handler in the app and lets tools, resources and prompts be written as
-// Fiber-style handlers. Server.MCP returns the SDK's server for anything this
-// package does not wrap, and a handler registered there gets its call's Fiber
-// context from FromContext.
+// Fiber-style handlers. Config.Options takes the SDK's server options, and
+// Server.MCP returns the SDK's server for anything this package does not wrap.
+// A handler set or registered there gets its call's Fiber context from
+// FromContext.
 //
 // The handler does not authenticate requests. Register it behind a middleware
 // that does, such as keyauth or basicauth. Authentication alone does not tie a
@@ -131,8 +132,8 @@ type ctxKey struct{}
 // 200.
 type ToolHandler[In, Out any] func(ctx context.Context, c fiber.Ctx, in In) (Out, error)
 
-// Server is an MCP server. Register its tools with Tool and mount Handler to
-// serve it. Register the tools before the app starts.
+// Server is an MCP server. Register its tools with Tool or AddTool and mount
+// Handler to serve it. Register the tools before the app starts.
 type Server struct {
 	server   *gomcp.Server
 	handler  fiber.Handler
@@ -444,7 +445,7 @@ func New(config ...Config) *Server {
 	cfg := configDefault(config...)
 	server := cfg.Server
 	if server == nil {
-		server = gomcp.NewServer(&gomcp.Implementation{Name: cfg.Name, Version: cfg.Version}, nil)
+		server = gomcp.NewServer(&gomcp.Implementation{Name: cfg.Name, Version: cfg.Version}, &cfg.Options)
 	}
 	s := &Server{server: server, requests: requestIndex{m: map[string]*requestEntry{}}}
 	allowed := newOrigins(cfg.AllowedOrigins)
@@ -729,24 +730,46 @@ func (w *keepAliveWriter) finish() {
 // tags of In define its input schema, and those of Out its output schema. If a
 // client sends arguments that In does not accept, it gets a failed tool result
 // and the handler does not run. Tool panics on an invalid name or on a type the
-// SDK cannot describe with a schema, as the SDK's AddTool does.
+// SDK cannot describe with a schema, as the SDK's AddTool does. For a tool that
+// needs more than a name and a description, or the SDK's request or result, see
+// AddTool.
 func Tool[In, Out any](s *Server, name, description string, h ToolHandler[In, Out]) {
-	gomcp.AddTool(s.server, &gomcp.Tool{
-		Name:        name,
-		Description: description,
-	}, func(ctx context.Context, _ *gomcp.CallToolRequest, in In) (*gomcp.CallToolResult, Out, error) {
+	AddTool(s, &gomcp.Tool{Name: name, Description: description},
+		func(ctx context.Context, c fiber.Ctx, _ *gomcp.CallToolRequest, in In) (*gomcp.CallToolResult, Out, error) {
+			out, err := h(ctx, c, in)
+			if err != nil {
+				var zero Out
+				return nil, zero, err
+			}
+			return nil, out, nil
+		})
+}
+
+// ToolCallHandler is the handler of a tool registered with AddTool. It is the
+// handler the SDK's AddTool takes, with the Fiber context a ToolHandler gets:
+// it also receives the SDK's request and may return the SDK's result.
+//
+// The request has what the client sent besides the arguments, such as the
+// token a tool reports its progress under and the client's answers to input
+// requests, and the session the call belongs to. The result, when it is not
+// nil, carries what Out cannot: content such as text and images, a failure the
+// tool reports itself, or requests for input from the client. The SDK adds out
+// to it as the structured content.
+type ToolCallHandler[In, Out any] func(ctx context.Context, c fiber.Ctx, req *gomcp.CallToolRequest, in In) (*gomcp.CallToolResult, Out, error)
+
+// AddTool registers on s a tool with the SDK's definition, which says more
+// than Tool takes: a title, annotations, schemas of your own. Its handler is a
+// ToolCallHandler. In and Out define the schemas the definition leaves out, as
+// they do for Tool, and AddTool panics where the SDK's AddTool does.
+func AddTool[In, Out any](s *Server, t *gomcp.Tool, h ToolCallHandler[In, Out]) {
+	gomcp.AddTool(s.server, t, func(ctx context.Context, req *gomcp.CallToolRequest, in In) (*gomcp.CallToolResult, Out, error) {
 		// The server's middleware answers a panic in h and releases the context (see receive).
 		c, ok := FromContext(ctx)
 		if !ok {
 			var zero Out
 			return nil, zero, ErrNoContext
 		}
-		out, err := h(ctx, c, in)
-		if err != nil {
-			var zero Out
-			return nil, zero, err
-		}
-		return nil, out, nil
+		return h(ctx, c, req, in)
 	})
 }
 

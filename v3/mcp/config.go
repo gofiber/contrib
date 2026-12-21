@@ -10,12 +10,11 @@ import (
 
 // Config defines the config for the MCP server.
 type Config struct {
-	// Server is an SDK server for the handler to serve. Set it when you need
-	// options only the SDK takes, such as instructions, a logger or a completion
-	// handler. Tool and the other helpers register on it, and Server.MCP returns
-	// it.
+	// Server is an SDK server for the handler to serve. Set it when the app
+	// builds the server itself, for example to serve it over another transport
+	// too. Tool and the other helpers register on it, and Server.MCP returns it.
 	//
-	// Optional. Default: a server named Name at version Version, with no options
+	// Optional. Default: a server named Name at version Version, with Options
 	Server *gomcp.Server
 
 	// SessionOwner returns who a request is from, for example the user that an
@@ -75,6 +74,16 @@ type Config struct {
 	//
 	// Optional. Default: fiber.Version
 	Version string
+
+	// Options holds the SDK's options for the server that New builds, such as
+	// its instructions, the size of a page of a list, and the handlers of
+	// completions and of resource subscriptions. A handler set here gets the
+	// Fiber context of its call from FromContext. New panics where the SDK's
+	// NewServer does, as on a SubscribeHandler without an UnsubscribeHandler.
+	// It is ignored when Server is set, because that server has its own.
+	//
+	// Optional. Default: the SDK's defaults
+	Options gomcp.ServerOptions
 
 	// AllowedOrigins lists the origins, such as "https://app.example.com", whose
 	// pages may send requests to the server from a browser. A browser names the

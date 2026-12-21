@@ -1,0 +1,326 @@
+package mcp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// clientKind is one of the three ways the handler serves a client. It decides what the server can send the client
+// besides the answer to a call.
+type clientKind struct {
+	name      string
+	version   string // the protocol revision the client asks for, or empty for the newest
+	stateless bool   // whether the server has sessions turned off
+}
+
+var clientKinds = []clientKind{
+	{name: "old client in a session", version: oldProtocol},
+	{name: "old client on a stateless server", version: oldProtocol, stateless: true},
+	{name: "new client"},
+}
+
+// listens reports whether the server can reach a client of this kind outside a call: an old client holds a stream
+// open only in a session, and a new client asks for what it wants to hear of in a request of its own.
+func (k clientKind) listens() bool { return k.version == "" || !k.stateless }
+
+// serveKind serves a server with the given config to a client of kind k with the given options, and returns both.
+// register adds the server's tools and resources before the client connects.
+func serveKind(t *testing.T, k clientKind, config *Config, register func(srv *Server), opts *mcp.ClientOptions) (*Server, *mcp.ClientSession) {
+	t.Helper()
+	cfg := *config
+	cfg.Transport.Stateless = k.stateless
+	srv := New(cfg)
+	if register != nil {
+		register(srv)
+	}
+	app := fiber.New()
+	app.All("/", srv.Handler())
+	_, client := serve(t, app)
+	return srv, connectWith(t, client, k.version, k.version != "" && !k.stateless, opts)
+}
+
+// Test_AddTool checks that a tool registered with the SDK's definition lists what the definition says, and that its
+// handler gets the call's Fiber context and the SDK's request and returns the SDK's result.
+func Test_AddTool(t *testing.T) {
+	t.Parallel()
+	for _, k := range clientKinds {
+		t.Run(k.name, func(t *testing.T) {
+			t.Parallel()
+			_, session := serveKind(t, k, &Config{}, func(srv *Server) {
+				AddTool(srv, &mcp.Tool{Name: "whoami", Title: "Who am I", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+					func(_ context.Context, c fiber.Ctx, req *mcp.CallToolRequest, in greetIn) (*mcp.CallToolResult, greetOut, error) {
+						text := &mcp.TextContent{Text: req.Params.Name + " over " + c.Method()}
+						return &mcp.CallToolResult{Content: []mcp.Content{text}}, greetOut{Greeting: "hi " + in.Name}, nil
+					})
+			}, nil)
+			ctx := context.Background()
+			tools, err := session.ListTools(ctx, nil)
+			require.NoError(t, err)
+			require.Len(t, tools.Tools, 1)
+			require.Equal(t, "Who am I", tools.Tools[0].Title)
+			require.True(t, tools.Tools[0].Annotations.ReadOnlyHint)
+
+			result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "whoami", Arguments: map[string]any{"name": "fiber"}})
+			require.NoError(t, err)
+			require.False(t, result.IsError)
+			require.Equal(t, "whoami over POST", resultText(t, result))
+			require.Equal(t, map[string]any{"greeting": "hi fiber"}, result.StructuredContent)
+		})
+	}
+}
+
+// Test_AddTool_Progress checks that a tool can report its progress to every kind of client: the notification goes
+// out on the stream of the call's own response.
+func Test_AddTool_Progress(t *testing.T) {
+	t.Parallel()
+	for _, k := range clientKinds {
+		t.Run(k.name, func(t *testing.T) {
+			t.Parallel()
+			var reported atomic.Value
+			_, session := serveKind(t, k, &Config{}, func(srv *Server) {
+				AddTool(srv, &mcp.Tool{Name: "work"}, func(ctx context.Context, _ fiber.Ctx, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, struct{}, error) {
+					err := req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{ProgressToken: req.Params.GetProgressToken(), Progress: 1, Total: 2})
+					if err != nil {
+						return nil, struct{}{}, fmt.Errorf("progress: %w", err)
+					}
+					return nil, struct{}{}, nil
+				})
+			}, &mcp.ClientOptions{ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+				reported.Store(req.Params.Progress / req.Params.Total)
+			}})
+			params := &mcp.CallToolParams{Name: "work"}
+			params.SetProgressToken("work-1")
+			result, err := session.CallTool(context.Background(), params)
+			require.NoError(t, err)
+			require.False(t, result.IsError)
+			require.Eventually(t, func() bool { return reported.Load() == 0.5 }, time.Second, time.Millisecond, "the client was not told of the progress")
+		})
+	}
+}
+
+// Test_AddTool_Progress_JSONResponse checks that a tool is told when its progress cannot be sent: a response sent in
+// one piece has no stream for it, and outside a session there is no other.
+func Test_AddTool_Progress_JSONResponse(t *testing.T) {
+	t.Parallel()
+	for _, k := range clientKinds {
+		t.Run(k.name, func(t *testing.T) {
+			t.Parallel()
+			inSession := k.version != "" && !k.stateless
+			_, session := serveKind(t, k, &Config{Transport: mcp.StreamableHTTPOptions{JSONResponse: true}}, func(srv *Server) {
+				AddTool(srv, &mcp.Tool{Name: "work"}, func(ctx context.Context, _ fiber.Ctx, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, struct{}, error) {
+					err := req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{ProgressToken: req.Params.GetProgressToken(), Progress: 1})
+					switch {
+					case inSession && err != nil:
+						return nil, struct{}{}, fmt.Errorf("progress: %w", err)
+					case !inSession && err == nil:
+						return nil, struct{}{}, errors.New("the progress was taken")
+					default:
+						return nil, struct{}{}, nil
+					}
+				})
+			}, nil)
+			result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "work"})
+			require.NoError(t, err)
+			require.False(t, result.IsError, "%v", result.Content)
+		})
+	}
+}
+
+// Test_AddTool_Elicit_NewClient checks that the SDK refuses a request from the server to a client that has no
+// session to answer in, which is why a tool returns input requests instead.
+func Test_AddTool_Elicit_NewClient(t *testing.T) {
+	t.Parallel()
+	_, session := serveKind(t, clientKind{name: "new client"}, &Config{}, func(srv *Server) {
+		AddTool(srv, &mcp.Tool{Name: "ask"}, func(ctx context.Context, _ fiber.Ctx, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, struct{}, error) {
+			if _, err := req.Session.Elicit(ctx, &mcp.ElicitParams{Message: "Who are you?"}); err != nil {
+				return nil, struct{}{}, fmt.Errorf("elicit: %w", err)
+			}
+			return nil, struct{}{}, nil
+		})
+	}, &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		return &mcp.ElicitResult{Action: "accept"}, nil
+	}})
+	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "ask"})
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	require.Contains(t, resultText(t, result), "InputRequests")
+}
+
+// Test_AddTool_InputRequests checks that a tool can ask the client for input by returning input requests. The SDK
+// sends them to a new client in the result and asks an old client itself, which takes a session.
+func Test_AddTool_InputRequests(t *testing.T) {
+	t.Parallel()
+	for _, k := range clientKinds {
+		t.Run(k.name, func(t *testing.T) {
+			t.Parallel()
+			var rounds atomic.Int32
+			_, session := serveKind(t, k, &Config{}, func(srv *Server) {
+				AddTool(srv, &mcp.Tool{Name: "greet"}, func(_ context.Context, c fiber.Ctx, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+					rounds.Add(1)
+					answer, answered := req.Params.InputResponses["name"].(*mcp.ElicitResult)
+					if !answered {
+						return &mcp.CallToolResult{InputRequests: mcp.InputRequestMap{"name": &mcp.ElicitParams{Message: "Who are you?"}}}, nil, nil
+					}
+					text := &mcp.TextContent{Text: "hi " + answer.Action + " over " + c.Method()}
+					return &mcp.CallToolResult{Content: []mcp.Content{text}}, nil, nil
+				})
+			}, &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+				return &mcp.ElicitResult{Action: "accept"}, nil
+			}})
+			result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "greet"})
+			if !k.listens() {
+				require.Error(t, err, "a stateless server has no way to ask an old client")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "hi accept over POST", resultText(t, result))
+			require.Equal(t, int32(2), rounds.Load(), "the tool runs once to ask and once with the answer")
+		})
+	}
+}
+
+// Test_New_Options checks that the server New builds takes the SDK's server options: its instructions reach the
+// client, its lists come in pages of PageSize, and its completion handler runs with the call's Fiber context.
+func Test_New_Options(t *testing.T) {
+	t.Parallel()
+	for _, k := range clientKinds {
+		t.Run(k.name, func(t *testing.T) {
+			t.Parallel()
+			options := mcp.ServerOptions{
+				Instructions: "be kind",
+				PageSize:     1,
+				CompletionHandler: func(ctx context.Context, _ *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
+					c, ok := FromContext(ctx)
+					if !ok {
+						return nil, ErrNoContext
+					}
+					return &mcp.CompleteResult{Completion: mcp.CompletionResultDetails{Values: []string{c.Method()}}}, nil
+				},
+			}
+			_, session := serveKind(t, k, &Config{Name: "optioned", Options: options}, func(srv *Server) {
+				Tool(srv, "one", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+				Tool(srv, "two", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+			}, nil)
+			ctx := context.Background()
+			require.Equal(t, "optioned", session.InitializeResult().ServerInfo.Name)
+			require.Equal(t, "be kind", session.InitializeResult().Instructions)
+
+			page, err := session.ListTools(ctx, nil)
+			require.NoError(t, err)
+			require.Len(t, page.Tools, 1)
+			require.NotEmpty(t, page.NextCursor)
+			listed := 0
+			for _, err := range session.Tools(ctx, nil) {
+				require.NoError(t, err)
+				listed++
+			}
+			require.Equal(t, 2, listed)
+
+			completion, err := session.Complete(ctx, &mcp.CompleteParams{
+				Ref:      &mcp.CompleteReference{Type: "ref/prompt", Name: "greeting"},
+				Argument: mcp.CompleteParamsArgument{Name: "name", Value: "f"},
+			})
+			require.NoError(t, err)
+			require.Equal(t, []string{"POST"}, completion.Completion.Values)
+		})
+	}
+}
+
+// Test_New_Options_Server checks that the options are not used for a server the app built, which has its own.
+func Test_New_Options_Server(t *testing.T) {
+	t.Parallel()
+	own := mcp.NewServer(&mcp.Implementation{Name: "own", Version: "9.9.9"}, &mcp.ServerOptions{Instructions: "its own"})
+	_, session := serveKind(t, clientKinds[0], &Config{Server: own, Options: mcp.ServerOptions{Instructions: "not used"}}, func(srv *Server) {
+		Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+	}, nil)
+	require.Equal(t, "its own", session.InitializeResult().Instructions)
+}
+
+// Test_New_Options_Invalid checks that New refuses the options the SDK refuses.
+func Test_New_Options_Invalid(t *testing.T) {
+	t.Parallel()
+	subscribe := func(context.Context, *mcp.SubscribeRequest) error { return nil }
+	require.Panics(t, func() { New(Config{Options: mcp.ServerOptions{SubscribeHandler: subscribe}}) })
+}
+
+// Test_Server_Subscriptions checks that a client that subscribed to a resource hears of its updates, and that the
+// handler of the subscription runs with the Fiber context of the request that carried it. An old client of a
+// stateless server holds no stream open, so nothing can reach it.
+func Test_Server_Subscriptions(t *testing.T) {
+	t.Parallel()
+	for _, k := range clientKinds {
+		t.Run(k.name, func(t *testing.T) {
+			t.Parallel()
+			var subscribedOver atomic.Value
+			var updates atomic.Int32
+			options := mcp.ServerOptions{
+				SubscribeHandler: func(ctx context.Context, _ *mcp.SubscribeRequest) error {
+					if c, ok := FromContext(ctx); ok {
+						subscribedOver.Store(c.Method())
+					}
+					return nil
+				},
+				UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
+			}
+			srv, session := serveKind(t, k, &Config{Options: options}, func(srv *Server) {
+				Resource(srv, &mcp.Resource{URI: "config://app", Name: "config"}, func(_ context.Context, _ fiber.Ctx, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+					return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: "on"}}}, nil
+				})
+			}, &mcp.ClientOptions{ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
+				if req.Params.URI == "config://app" {
+					updates.Add(1)
+				}
+			}})
+			ctx := context.Background()
+			require.NoError(t, session.Subscribe(ctx, &mcp.SubscribeParams{URI: "config://app"}))
+			// A new client subscribes in a request it does not wait for, so the handler may run after Subscribe returns.
+			require.Eventually(t, func() bool { return subscribedOver.Load() == fiber.MethodPost }, time.Second, time.Millisecond,
+				"the subscription's handler had no Fiber context")
+			updated := func() bool {
+				err := srv.MCP().ResourceUpdated(ctx, &mcp.ResourceUpdatedNotificationParams{URI: "config://app"})
+				return assert.NoError(t, err) && updates.Load() > 0
+			}
+			if !k.listens() {
+				require.Never(t, updated, 100*time.Millisecond, 10*time.Millisecond)
+				return
+			}
+			require.Eventually(t, updated, time.Second, 5*time.Millisecond, "the client was not told of the update")
+		})
+	}
+}
+
+// Test_Server_ListChanged checks that a client hears of a tool added after it connected, unless it is an old client
+// of a stateless server, which holds no stream open.
+func Test_Server_ListChanged(t *testing.T) {
+	t.Parallel()
+	for _, k := range clientKinds {
+		t.Run(k.name, func(t *testing.T) {
+			t.Parallel()
+			var changes atomic.Int32
+			srv, _ := serveKind(t, k, &Config{}, func(srv *Server) {
+				Tool(srv, "first", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+			}, &mcp.ClientOptions{ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) { changes.Add(1) }})
+			// The client starts to listen without waiting for the server, so the list is changed until it has heard.
+			// The SDK sends the notification once the list has been still for 10 ms, so the changes are further apart.
+			changed := func() bool {
+				srv.MCP().RemoveTools("late")
+				Tool(srv, "late", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+				return changes.Load() > 0
+			}
+			if !k.listens() {
+				require.Never(t, changed, 200*time.Millisecond, 50*time.Millisecond)
+				return
+			}
+			require.Eventually(t, changed, 2*time.Second, 50*time.Millisecond, "the client was not told of the new tool")
+		})
+	}
+}
