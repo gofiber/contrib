@@ -90,10 +90,15 @@ type Config struct {
 	// pages may send requests to the server from a browser. A browser names the
 	// page's origin in the Origin header. A request is refused with
 	// ErrOriginNotAllowed unless its Origin is the scheme, host and port the
-	// request was sent to or one of these entries. This stops a page a user
-	// visits from driving a server that the user's browser can reach. A request
+	// request was sent to or one of these entries. This stops a page of another
+	// site from driving a server that the user's browser can reach. A request
 	// without an Origin header, which is how clients other than browsers send
 	// theirs, is served.
+	//
+	// The check does not stop DNS rebinding, where the page's own host name
+	// leads to the server and is in both headers. The SDK refuses that on a
+	// loopback address. On any other, such as one on a local network, register
+	// the hostauthorization middleware before the handler.
 	//
 	// Entries are read the way the CORS middleware reads AllowOrigins. An entry
 	// can cover the subdomains of a host, as in "https://*.example.com", or be

@@ -5,16 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp/fasthttputil"
 )
 
 // clientKind is one of the three ways the handler serves a client. It decides what the server can send the client
@@ -380,4 +385,129 @@ func Test_Handler_CloseSSEStream_HoldsResponse(t *testing.T) {
 	close(release)
 	require.NoError(t, recv(t, ended, 5*time.Second, "the response did not end once the tool had returned"))
 	require.NoError(t, resp.Body.Close())
+}
+
+// Test_Handler_FiberApp checks sessions in an app that net/http serves through adaptor.FiberApp, which builds each
+// request on a pooled RequestCtx. The SDK still reads the context of a session's standalone stream after its handler
+// returned: if that context asked the RequestCtx whether it is done, rather than answer for itself (see steadyContext),
+// -race would report it.
+func Test_Handler_FiberApp(t *testing.T) {
+	t.Parallel()
+	srv := New()
+	Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (greetOut, error) { return greetOut{Greeting: "pong"}, nil })
+	app := fiber.New()
+	app.Use(srv.Handler())
+	server := httptest.NewServer(adaptor.FiberApp(app))
+	t.Cleanup(server.Close)
+	var clients sync.WaitGroup
+	for range 8 {
+		clients.Go(func() {
+			for range 10 { // each session gives back the RequestCtx of its stream, for another client's request to take
+				transport := &mcp.StreamableClientTransport{Endpoint: server.URL}
+				client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
+				session, err := client.Connect(context.Background(), transport, &mcp.ClientSessionOptions{ProtocolVersion: oldProtocol})
+				if !assert.NoError(t, err) { //nolint:testifylint // require must not be used off the test's goroutine
+					return
+				}
+				result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "ping"})
+				if assert.NoError(t, err) {
+					assert.Equal(t, map[string]any{"greeting": "pong"}, result.StructuredContent)
+				}
+				assert.NoError(t, session.Close())
+			}
+		})
+	}
+	clients.Wait()
+}
+
+// shutdownApp serves srv to a client of kind k with the given options, over a listener the test shuts down itself. It
+// returns the client's session and a function that shuts the app down and checks that this finished in time.
+//
+//nolint:nonamedreturns // the names tell the two apart
+func shutdownApp(t *testing.T, srv *Server, k clientKind, opts *mcp.ClientOptions) (session *mcp.ClientSession, shutdown func()) {
+	t.Helper()
+	app := fiber.New()
+	app.Use(srv.Handler())
+	ln := fasthttputil.NewInmemoryListener()
+	served := make(chan error, 1)
+	go func() { served <- app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
+	dial := func(context.Context, string, string) (net.Conn, error) { return ln.Dial() }
+	client := &http.Client{Transport: &http.Transport{DialContext: dial, DisableKeepAlives: true}}
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, opts).
+		Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: client},
+			&mcp.ClientSessionOptions{ProtocolVersion: k.version})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = session.Close() }) //nolint:errcheck // the server is gone by then
+	return session, func() {
+		t.Helper()
+		require.NoError(t, app.ShutdownWithTimeout(5*time.Second))
+		require.NoError(t, recv(t, served, 5*time.Second, "the server did not stop"))
+	}
+}
+
+// Test_Server_Listen_Shutdown checks that a client that listens for changes does not hold up a graceful shutdown: an
+// old client listens on its session's standalone stream, and a new one with a request that has no other end.
+func Test_Server_Listen_Shutdown(t *testing.T) {
+	t.Parallel()
+	for _, k := range clientKinds {
+		if !k.listens() {
+			continue
+		}
+		t.Run(k.name, func(t *testing.T) {
+			t.Parallel()
+			// With no comments on the streams, only the shutdown can end them.
+			srv := New(Config{Transport: mcp.StreamableHTTPOptions{StreamKeepAlive: time.Hour}})
+			add := func(name string) {
+				Tool(srv, name, "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+			}
+			add("first")
+			var changes atomic.Int32
+			_, shutdown := shutdownApp(t, srv, k, &mcp.ClientOptions{
+				ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) { changes.Add(1) },
+			})
+			require.Eventually(t, func() bool {
+				srv.MCP().RemoveTools("late")
+				add("late")
+				return changes.Load() > 0
+			}, 5*time.Second, 50*time.Millisecond, "the client does not listen")
+			shutdown()
+		})
+	}
+}
+
+// Test_Tool_Shutdown checks that a graceful shutdown of the app lets a running call finish and its client get the
+// result. The shutdown does not cancel the tool's context, and a tool that waits learns of it from the app's
+// ShutdownSignal.
+func Test_Tool_Shutdown(t *testing.T) {
+	t.Parallel()
+	for _, k := range clientKinds {
+		t.Run(k.name, func(t *testing.T) {
+			t.Parallel()
+			srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: k.stateless}})
+			started := make(chan struct{})
+			Tool(srv, "wait", "", func(ctx context.Context, c fiber.Ctx, _ struct{}) (greetOut, error) {
+				close(started)
+				<-c.App().ShutdownSignal()
+				select {
+				case <-ctx.Done():
+					return greetOut{}, errors.New("the shutdown canceled the call")
+				case <-time.After(100 * time.Millisecond):
+					return greetOut{Greeting: "finished"}, nil
+				}
+			})
+			session, shutdown := shutdownApp(t, srv, k, nil)
+			called := make(chan error, 1)
+			var result *mcp.CallToolResult
+			go func() {
+				var err error
+				result, err = session.CallTool(context.Background(), &mcp.CallToolParams{Name: "wait"})
+				called <- err
+			}()
+			recv(t, started, 5*time.Second, "the tool did not start")
+			shutdown()
+			require.NoError(t, recv(t, called, 5*time.Second, "the call did not end"), "the client did not get the result")
+			require.False(t, result.IsError, "%v", result.Content)
+			require.Equal(t, map[string]any{"greeting": "finished"}, result.StructuredContent)
+		})
+	}
 }

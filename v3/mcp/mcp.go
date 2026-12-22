@@ -68,6 +68,9 @@ const (
 	protocolHeader    = "Mcp-Protocol-Version"
 	sessionHeader     = "Mcp-Session-Id"
 	lastEventHeader   = "Last-Event-ID" // names the event after which a GET resumes a stream
+	// listenMethod is the method of the request a client served without a session sends to hear of changes. It is
+	// answered once the client leaves or the server shuts down.
+	listenMethod = "subscriptions/listen"
 	// requestHeader is the header in which the middleware names a request served in a session, so that the calls it
 	// carries can find it (see requestIndex). Only the middleware sets it: a value sent by a client is dropped, and
 	// the Fiber context of a call never has the header. The SDK's request has it, among the headers in its Extra.
@@ -244,11 +247,13 @@ type requestIndex struct {
 // requestEntry holds what a request's tool calls need from it, taken when the SDK's handler started on the request,
 // and counts the calls the SDK is running for it. A requestEntry must not be copied after its first use.
 type requestEntry struct {
-	ctx   context.Context //nolint:containedctx // the context the SDK's handler was given, for c.Context() of a call
-	from  *fiber.CtxCopy  // the request's copy, taken when it reached the handler, which call contexts are built from
-	index *requestIndex   // the index of the server answering the request, which counts the calls
-	calls sync.WaitGroup
-	ended bool // the request has been answered, so no more calls are counted on it
+	ctx context.Context //nolint:containedctx // the context the SDK's handler was given, for c.Context() of a call
+	// serving ends when the server shuts down, which ctx does not. It is nil for a connection that Run serves.
+	serving context.Context //nolint:containedctx // only watched while the request is served
+	from    *fiber.CtxCopy  // the request's copy, taken when it reached the handler, which call contexts are built from
+	index   *requestIndex   // the index of the server answering the request, which counts the calls
+	calls   sync.WaitGroup
+	ended   bool // the request has been answered, so no more calls are counted on it
 	// lasting is set for the entry of a connection that Run serves. It is there for as long as the connection's
 	// messages are handled, so a notification has a call too.
 	lasting bool
@@ -391,6 +396,14 @@ func (s *Server) receive(next gomcp.MethodHandler) gomcp.MethodHandler {
 		defer e.calls.Done()
 		k := &call{entry: e}
 		defer k.release()
+		if method == listenMethod && e.serving != nil {
+			// A shutdown waits for a call to finish, but this one would go on for as long as the client listens.
+			listening, cancel := context.WithCancel(ctx)
+			defer cancel()
+			stop := context.AfterFunc(e.serving, cancel) //nolint:contextcheck // the one that ends with the server
+			defer stop()
+			ctx = listening
+		}
 		return next(context.WithValue(ctx, callKey{}, k), method, req)
 	}
 }
@@ -558,7 +571,11 @@ func New(config ...Config) *Server {
 			// The context ends when the handler returns, as a net/http server's does. The SDK counts on that: the
 			// goroutine that keeps a POST's stream alive runs until the request's context ends, and would otherwise
 			// stay, with the request's context, for a StreamKeepAlive after every request answered in a session.
-			requestCtx, cancel := context.WithCancel(ctx)
+			//
+			// It does not end when the app shuts down, where fasthttp marks every request done at once: the SDK would drop
+			// the answer of a call that is running, which the shutdown waits for (see receive for the one it does not).
+			serving := ctx
+			requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 			defer cancel()
 			ctx = requestCtx
 			if !inSession {
@@ -567,7 +584,7 @@ func New(config ...Config) *Server {
 				w = &cancelWriter{ResponseWriter: w, cancel: cancel}
 			}
 			if copied {
-				e := &requestEntry{from: requestCopy, index: &s.requests}
+				e := &requestEntry{from: requestCopy, index: &s.requests, serving: serving}
 				name := ""
 				if inSession {
 					e.ctx = ctx
@@ -660,7 +677,8 @@ func New(config ...Config) *Server {
 // as the session lives. The context the adaptor gives a request answers Done, Deadline and Err from the fasthttp
 // request, and fasthttp reuses that request for the next one once the handler returns. A net/http server's context
 // has no such problem, because it is simply canceled when the handler returns. steadyContext reads Done and Deadline
-// once, while the request is current, and answers from those values afterwards.
+// once, while the request is current, and answers from those values afterwards. fasthttp ends it when the server shuts
+// down, which ends a session's standalone stream. The context of a POST is not ended by that (see New).
 type steadyContext struct {
 	context.Context //nolint:containedctx // it must keep answering Value once its request is recycled
 	done            <-chan struct{}

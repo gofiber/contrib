@@ -268,6 +268,8 @@ When a stream has carried nothing for `Transport.StreamKeepAlive` (30 seconds by
 
 A response sent in one piece, as with `Transport.JSONResponse`, has no such write, so a disconnected client goes unnoticed until the tool returns. Bound a long tool's work yourself, for example with `context.WithTimeout`.
 
+A graceful shutdown of the app, such as `app.ShutdownWithTimeout`, waits for running calls and does not cancel their contexts, like net/http's `Shutdown`. A tool that may wait for long should also wait on `c.App().ShutdownSignal()`, or the shutdown runs into its timeout.
+
 A call holds the request that carried it until its tool returns, because the tool's `fiber.Ctx` reads the request's Locals, which are closed when the request ends. This matters to a server with a `Transport.EventStore`, where a tool can have the SDK close its response's stream with `CloseSSEStream` so that the client comes back for the result later: the stream's events stop, but the response and its connection stay until the tool returns.
 
 Sessions live in the memory of one instance. If your load balancer does not send a client's requests to the instance that holds its session, turn sessions off:
@@ -519,7 +521,7 @@ Each session holds memory until it is deleted or times out. On an endpoint open 
 
 ### Requests from a browser
 
-A browser's `Origin` header names the origin of the page a request comes from. A page a user visits must not be able to drive an MCP server that the user's browser can reach, such as one on their machine or network. The handler therefore refuses, with 403, a request whose `Origin` differs from the scheme, host and port the request was sent to. It compares them the way the [csrf](https://docs.gofiber.io/next/middleware/csrf) middleware does. A request without an `Origin` header, which is how clients other than browsers send theirs, is served.
+A browser's `Origin` header names the origin of the page a request comes from. A page of another site must not be able to drive an MCP server that the user's browser can reach. The handler therefore refuses, with 403, a request whose `Origin` differs from the scheme, host and port the request was sent to. It compares them the way the [csrf](https://docs.gofiber.io/next/middleware/csrf) middleware does. A request without an `Origin` header, which is how clients other than browsers send theirs, is served.
 
 Behind a proxy that terminates TLS, a request from a page loaded over HTTPS reaches the app over HTTP, so the schemes differ. Either enable `TrustProxy` so the app knows the original scheme, or list the origin.
 
@@ -538,7 +540,7 @@ Entries are read the way the [cors](https://docs.gofiber.io/next/middleware/cors
 
 Before it sends the request itself, a browser sends an OPTIONS request to ask whether the page may. This handler does not answer that request. For pages of another origin, register the [cors](https://docs.gofiber.io/next/middleware/cors) middleware before the MCP route with the same origins.
 
-The SDK also refuses a request that arrived at a loopback address with a `Host` header naming another machine. To list the hosts a server answers to, register the [hostauthorization](https://docs.gofiber.io/next/middleware/hostauthorization) middleware before the MCP route.
+This check does not stop DNS rebinding, where a page points its own host name at the server's address: the `Origin` and `Host` headers then both name the page's host, and match. On a loopback address the SDK refuses such a request, because its `Host` header names another machine. For a server on any other address, such as one on a local network, register the [hostauthorization](https://docs.gofiber.io/next/middleware/hostauthorization) middleware before the MCP route and list the hosts the server answers to.
 
 ## Config
 
