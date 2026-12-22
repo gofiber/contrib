@@ -131,7 +131,8 @@ type ctxKey struct{}
 //     copied. The middleware that stored a value may change or release it once
 //     the response starts streaming.
 //   - session.FromContext(c) is nil: the session middleware gives a copy no
-//     session. Store what a tool needs of the session in a Local before.
+//     session, and a *session.Session in a Local is left out too. Store the
+//     values a tool needs of the session in Locals before.
 //   - A value a tool stores in a Local is not closed when the tool returns. A
 //     request's Locals are closed when the request ends, so close what you store
 //     on c yourself.

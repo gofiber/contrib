@@ -142,7 +142,7 @@ Because `c` is a copy:
 - Anything a tool writes to `c` reaches no response.
 - The route's params are not set.
 - A Local holds the request's own value, except for a string, which is copied. The middleware that stored a value may change or release it once the response starts streaming.
-- `session.FromContext(c)` returns `nil`: Fiber's session middleware gives a copy no session. Have a middleware registered after it store what your tools need of the session in a Local.
+- `session.FromContext(c)` returns `nil`: Fiber's session middleware gives a copy no session, and a `*session.Session` stored in a Local is left out too. Have a middleware registered after it store the values your tools need in Locals.
 - A value a tool stores in a Local is not closed when the tool returns. A request's Locals are closed when the request ends, so close what you store on `c` yourself.
 - `c` is valid only until the tool returns. Don't keep it.
 
