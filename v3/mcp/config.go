@@ -57,9 +57,10 @@ type Config struct {
 	// bytes before the server writes a comment to it. Clients ignore the
 	// comment, and it keeps proxies from closing an idle stream. Zero means 30
 	// seconds, and a negative value writes no comments. The middleware applies
-	// it to a session's standalone stream too, which the SDK leaves silent.
-	// fasthttp notices a client that left only when a write fails, so the
-	// comment is also what ends the stream of a client that is gone.
+	// it to the streams a client in a session opens with GET too, the standalone
+	// stream and one it resumes, which the SDK leaves silent. fasthttp notices a
+	// client that left only when a write fails, so the comment is also what ends
+	// the stream of a client that is gone.
 	//
 	// Optional. Default: the SDK's defaults, except for SessionTimeout
 	Transport gomcp.StreamableHTTPOptions

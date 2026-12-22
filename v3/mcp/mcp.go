@@ -24,8 +24,10 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"net/http"
+	"reflect"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -65,6 +67,7 @@ const (
 	statelessProtocol = "2026-07-28"
 	protocolHeader    = "Mcp-Protocol-Version"
 	sessionHeader     = "Mcp-Session-Id"
+	lastEventHeader   = "Last-Event-ID" // names the event after which a GET resumes a stream
 	// requestHeader is the header in which the middleware names a request served in a session, so that the calls it
 	// carries can find it (see requestIndex). Only the middleware sets it: a value sent by a client is dropped, and
 	// the Fiber context of a call never has the header. The SDK's request has it, among the headers in its Extra.
@@ -106,6 +109,10 @@ type ctxKey struct{}
 // context and the client's arguments decoded into In, and returns the result as
 // Out.
 //
+// ctx is the SDK's. Its values are not the call's: in a session, they are those
+// of the request that opened the session. Read what earlier middleware set from
+// c.
+//
 // ctx is canceled when the client abandons the call, so a long-running tool can
 // stop early. A client in a session cancels a call by sending a message. A
 // client on a protocol revision without sessions closes the request instead,
@@ -123,6 +130,8 @@ type ctxKey struct{}
 //   - A Local holds the request's own value, except for a string, which is
 //     copied. The middleware that stored a value may change or release it once
 //     the response starts streaming.
+//   - session.FromContext(c) is nil: the session middleware gives a copy no
+//     session. Store what a tool needs of the session in a Local before.
 //   - A value a tool stores in a Local is not closed when the tool returns. A
 //     request's Locals are closed when the request ends, so close what you store
 //     on c yourself.
@@ -472,6 +481,19 @@ func dropRequestName(c fiber.Ctx) {
 	}
 }
 
+// cloneStringLocals replaces every string among the Locals of ctx with a copy of its own. The SDK keeps the context of
+// the request that opened a session for as long as the session lives and runs the session's handlers on it, and that
+// context answers with the request's Locals. A string read of the request, as c.Get returns one, points into memory
+// that fasthttp reuses, so such a handler would read there what a later request, perhaps of another user, sent. A value
+// under a key that cannot be compared is left as it is: nothing can look it up, and replacing it would panic.
+func cloneStringLocals(ctx *fasthttp.RequestCtx) {
+	ctx.VisitUserValuesAll(func(key, value any) {
+		if s, ok := value.(string); ok && reflect.ValueOf(key).Comparable() {
+			ctx.SetUserValue(key, utils.CopyString(s)) // replaces the value in place
+		}
+	})
+}
+
 // isStateless reports whether a request that names the given protocol version is served without a session. That is
 // so for any revision without sessions, whatever the request's method, because a client on such a revision has no
 // stream to open and no session to end. A version is the date of its revision. Anything that does not look like one
@@ -561,6 +583,9 @@ func New(config ...Config) *Server {
 			defer cancel()
 			kw := newKeepAliveWriter(w, keepAlive, cancel)
 			defer kw.finish()
+			if r.Header.Get(lastEventHeader) != "" {
+				kw.resume()
+			}
 			w, ctx = kw, streamCtx
 		default:
 		}
@@ -602,6 +627,9 @@ func New(config ...Config) *Server {
 		}
 		// The copy is made last so that it has every Local of the request, including any that SessionOwner stored.
 		if c.Method() == fiber.MethodPost { // only POST requests carry calls
+			if sessions != nil && c.Get(sessionHeader) == "" && !isStateless(c.Get(protocolHeader)) {
+				cloneStringLocals(c.RequestCtx()) // the request may open a session, which keeps its context
+			}
 			c.Locals(ctxKey{}, fiber.CopyCtx(c))
 		}
 		if sr == nil {
@@ -684,33 +712,85 @@ func (w *cancelWriter) Flush() {
 	}
 }
 
-// keepAliveWriter writes a session's standalone stream, which the SDK leaves silent until it has a message for the
-// client. Whenever the stream has carried nothing for interval, keepAliveWriter writes a comment, which clients
-// ignore.
+// keepAliveWriter writes a stream that a session's client opened with a GET: the standalone stream, or the stream of a
+// call that the client resumes. The SDK leaves both silent until it has a message for the client. Whenever the stream
+// has carried nothing for interval, keepAliveWriter writes a comment, which clients ignore.
 //
 // net/http's server notices a client that left while reading the connection and cancels the request's context, which
 // ends the SDK's handler for the stream. fasthttp notices only when a write fails, so a failed write cancels the
 // context here. Without that, a client that left without a DELETE would leave its stream behind, holding a goroutine,
 // the request and its connection, and keeping its session from opening another stream. The comments start once the
-// SDK has flushed the stream, which commits its status.
+// SDK has flushed the stream, which commits its status, or with resume.
 type keepAliveWriter struct {
 	http.ResponseWriter
 	last     time.Time // when the stream was last written to
 	cancel   context.CancelFunc
 	stop     chan struct{} // closed once the SDK's handler has returned
 	done     chan struct{} // closed once the comments have stopped
+	header   http.Header   // the map the SDK sets the header of a resumed stream in, nil for another (see resume)
 	interval time.Duration
 	mu       sync.Mutex // keeps a comment from landing inside an event, which the SDK writes in one call
 	started  bool       // the comments have started
+	// committed is set once a resumed stream has its header, which nothing changes from then on.
+	committed bool
 }
 
 func newKeepAliveWriter(w http.ResponseWriter, interval time.Duration, cancel context.CancelFunc) *keepAliveWriter {
 	return &keepAliveWriter{ResponseWriter: w, cancel: cancel, stop: make(chan struct{}), done: make(chan struct{}), interval: interval}
 }
 
+// resume starts the comments of a stream the client resumes, before the SDK's handler runs. The SDK flushes such a
+// stream only with an event, and there may be none to replay until the call returns. Its handler returns at once when
+// it refuses the request, so one still running after an interval is waiting for an event, and the first comment then
+// commits the status and the header the SDK gives a stream. The SDK sets its own header without a lock, so until one is
+// committed it gets a map that the comments do not touch.
+func (w *keepAliveWriter) resume() {
+	w.header = http.Header{}
+	maps.Copy(w.header, w.ResponseWriter.Header())
+	w.start()
+}
+
+// start starts the comments. Once the SDK's handler runs, w.mu must be held.
+func (w *keepAliveWriter) start() {
+	w.started = true
+	w.last = time.Now()
+	go w.keepAlive()
+}
+
+// Header returns the header of the response, which on a resumed stream is the SDK's own map (see resume).
+func (w *keepAliveWriter) Header() http.Header {
+	if w.header != nil {
+		return w.header
+	}
+	return w.ResponseWriter.Header()
+}
+
+// commit gives the response the header the SDK set on a resumed stream, unless one is committed. w.mu must be held.
+func (w *keepAliveWriter) commit() {
+	if w.header == nil || w.committed {
+		return
+	}
+	w.committed = true
+	header := w.ResponseWriter.Header()
+	clear(header)
+	maps.Copy(header, w.header)
+}
+
+// WriteHeader sends the status, unless a comment on a resumed stream has committed it.
+func (w *keepAliveWriter) WriteHeader(status int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.committed {
+		return
+	}
+	w.commit()
+	w.ResponseWriter.WriteHeader(status)
+}
+
 func (w *keepAliveWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.commit()
 	w.last = time.Now()
 	n, err := w.ResponseWriter.Write(p)
 	if err != nil {
@@ -723,13 +803,12 @@ func (w *keepAliveWriter) Write(p []byte) (int, error) {
 func (w *keepAliveWriter) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.commit()
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
 	if !w.started {
-		w.started = true
-		w.last = time.Now()
-		go w.keepAlive()
+		w.start()
 	}
 }
 
@@ -748,6 +827,13 @@ func (w *keepAliveWriter) keepAlive() {
 		w.mu.Lock()
 		wait := w.interval - time.Since(w.last)
 		if wait <= 0 {
+			if w.header != nil && !w.committed {
+				w.committed = true
+				header := w.ResponseWriter.Header()
+				header.Set("Content-Type", "text/event-stream")
+				header.Set("Cache-Control", "no-cache, no-transform")
+				header.Set("Connection", "keep-alive")
+			}
 			if _, err := io.WriteString(w.ResponseWriter, ":\n\n"); err != nil {
 				w.mu.Unlock()
 				w.cancel()

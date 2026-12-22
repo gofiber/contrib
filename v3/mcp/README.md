@@ -142,10 +142,11 @@ Because `c` is a copy:
 - Anything a tool writes to `c` reaches no response.
 - The route's params are not set.
 - A Local holds the request's own value, except for a string, which is copied. The middleware that stored a value may change or release it once the response starts streaming.
+- `session.FromContext(c)` returns `nil`: Fiber's session middleware gives a copy no session. Have a middleware registered after it store what your tools need of the session in a Local.
 - A value a tool stores in a Local is not closed when the tool returns. A request's Locals are closed when the request ends, so close what you store on `c` yourself.
 - `c` is valid only until the tool returns. Don't keep it.
 
-A tool's first parameter is the call's context. It is canceled when the client abandons the call, so a long-running tool can stop early:
+A tool's first parameter is the call's context. Its values are not the call's: in a session, they are those of the request that opened the session, so read what a middleware set from `c`. The context is canceled when the client abandons the call, so a long-running tool can stop early:
 
 ```go
 mcp.Tool(srv, "slow", "Does slow work", func(ctx context.Context, c fiber.Ctx, _ struct{}) (helloOut, error) {
@@ -261,7 +262,8 @@ srv := mcp.New(mcp.Config{Transport: gomcp.StreamableHTTPOptions{SessionTimeout:
 
 When a stream has carried nothing for `Transport.StreamKeepAlive` (30 seconds by default), the server writes a comment on it, which clients ignore. This keeps proxies from closing an idle stream. It is also how the server learns that a client has gone, because fasthttp notices a disconnected client only when a write to it fails. Within a few keep-alive intervals, the failed write:
 
-- ends the stream of a session whose client left without deleting it, and
+- ends the stream of a session whose client left without deleting it,
+- ends a stream that a client resumed, with a `Transport.EventStore`, and left again, so that the client can resume it once more, and
 - cancels the context of the tools that a client on a revision without sessions was waiting for.
 
 A response sent in one piece, as with `Transport.JSONResponse`, has no such write, so a disconnected client goes unnoticed until the tool returns. Bound a long tool's work yourself, for example with `context.WithTimeout`.
@@ -428,7 +430,10 @@ func main() {
     })
 
     if len(os.Args) > 1 && os.Args[1] == "stdio" {
-        log.Fatal(srv.Run(context.Background(), app, &gomcp.StdioTransport{}))
+        if err := srv.Run(context.Background(), app, &gomcp.StdioTransport{}); err != nil {
+            log.Fatal(err)
+        }
+        return // the client closed the connection
     }
     app.All("/mcp", srv.Handler())
     log.Fatal(app.Listen(":3000"))

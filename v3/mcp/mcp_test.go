@@ -1009,6 +1009,170 @@ func Test_Handler_ClientGone(t *testing.T) {
 	require.Eventually(t, opens, 5*time.Second, 20*time.Millisecond, "the stream of a client that left did not end")
 }
 
+// Test_Handler_ResumedStream_ClientGone checks that a stream a client resumes with a GET gets its status and comments
+// while the call it belongs to is running, and ends when the client leaves. The SDK writes nothing to such a stream
+// until the call returns, so without the comments a client that left would keep the stream, and be refused with 409
+// when it came back for the result.
+func Test_Handler_ResumedStream_ClientGone(t *testing.T) {
+	t.Parallel()
+	config := durations(0, 10*time.Millisecond)
+	config.Transport.EventStore = mcp.NewMemoryEventStore(nil)
+	srv := New(config)
+	release := make(chan struct{})
+	AddTool(srv, &mcp.Tool{Name: "slow"}, func(_ context.Context, _ fiber.Ctx, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, struct{}, error) {
+		req.Extra.CloseSSEStream(mcp.CloseSSEStreamArgs{}) // the client is to come back for the result
+		<-release
+		return nil, struct{}{}, nil
+	})
+	app := fiber.New()
+	app.Use(srv.Handler())
+	ln, client := serve(t, app)
+	var released sync.Once
+	finish := func() { released.Do(func() { close(release) }) }
+	t.Cleanup(finish)
+	session := connect(t, client, false)
+
+	call := callRequest(endpoint, "slow")
+	call.RequestURI = ""
+	call.Header.Set(sessionHeader, session.ID())
+	call.Header.Set(protocolHeader, oldProtocol)
+	resp, err := client.Do(call)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, resp.Body.Close()) }()
+	event := ""
+	for lines := bufio.NewScanner(resp.Body); event == "" && lines.Scan(); {
+		if id, named := strings.CutPrefix(lines.Text(), "id: "); named {
+			event = id
+		}
+	}
+	require.NotEmpty(t, event, "the call's stream named no event to resume after")
+
+	resume := func(after string) (*http.Response, error) {
+		conn := dial(t, ln)
+		request := "GET / HTTP/1.1\r\nHost: mcp.test\r\nAccept: text/event-stream\r\nMcp-Session-Id: " + session.ID() + "\r\nLast-Event-ID: " + after + "\r\n\r\n"
+		if _, writeErr := io.WriteString(conn, request); writeErr != nil {
+			return nil, writeErr //nolint:wrapcheck // only checked for nil
+		}
+		stream, readErr := http.ReadResponse(bufio.NewReader(conn), nil)
+		if readErr != nil {
+			return nil, readErr //nolint:wrapcheck // only checked for nil
+		}
+		stream.Body = struct {
+			io.Reader
+			io.Closer
+		}{stream.Body, conn} // closing the body is the client leaving
+		return stream, nil
+	}
+	var stream *http.Response
+	resumed := func() bool {
+		var resumeErr error
+		stream, resumeErr = resume(event)
+		if resumeErr != nil {
+			return false
+		}
+		if stream.StatusCode == fiber.StatusOK {
+			return true
+		}
+		_ = stream.Body.Close() //nolint:errcheck // the stream was refused, and is asked for again
+		return false
+	}
+	for range 2 { // the second time, the client has left the stream it resumed first
+		require.Eventually(t, resumed, 5*time.Second, 20*time.Millisecond, "the client could not resume the stream")
+		require.Equal(t, fiber.MIMETextEventStream, stream.Header.Get(fiber.HeaderContentType))
+		require.NoError(t, stream.Body.Close())
+	}
+	require.Eventually(t, resumed, 5*time.Second, 20*time.Millisecond, "the client could not resume the stream")
+	finish()
+	require.Contains(t, bodyOf(t, stream), `"id":1`, "the resumed stream did not carry the result")
+
+	refused, err := resume("malformed")
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusBadRequest, refused.StatusCode)
+	require.Contains(t, refused.Header.Get(fiber.HeaderContentType), fiber.MIMETextPlain)
+	require.NoError(t, refused.Body.Close())
+}
+
+// Test_KeepAliveWriter_Resume checks what a resumed stream sends as its header: what the SDK set when the SDK writes
+// first, and that of a stream of events, which a later status does not change, when a comment does.
+func Test_KeepAliveWriter_Resume(t *testing.T) {
+	t.Parallel()
+	stream := &streamWriter{header: http.Header{}}
+	w := newKeepAliveWriter(stream, time.Hour, func() {})
+	w.resume()
+	w.Header().Set(fiber.HeaderContentType, fiber.MIMETextPlain)
+	require.Empty(t, stream.header, "the SDK set its header where a comment may read it")
+	w.WriteHeader(fiber.StatusConflict)
+	w.finish()
+	require.Equal(t, fiber.MIMETextPlain, stream.header.Get(fiber.HeaderContentType))
+
+	stream = &streamWriter{header: http.Header{}}
+	w = newKeepAliveWriter(stream, time.Millisecond, func() {})
+	w.resume()
+	require.Eventually(t, func() bool {
+		writes, _ := stream.written()
+		return len(writes) > 0
+	}, 5*time.Second, time.Millisecond, "a resumed stream got no comment")
+	w.Header().Set(fiber.HeaderContentType, fiber.MIMETextPlain)
+	w.WriteHeader(fiber.StatusConflict)
+	_, err := w.Write([]byte("event"))
+	require.NoError(t, err)
+	w.finish()
+	require.Equal(t, fiber.MIMETextEventStream, stream.header.Get(fiber.HeaderContentType))
+}
+
+// Test_Tool_SessionContext_Locals checks that a string Local read of the request that opened a session keeps its value
+// in the context of the session's calls, which is made of that request's. The string points into memory that fasthttp
+// reuses for later requests, so without a copy a call would read there what another user's request sent.
+func Test_Tool_SessionContext_Locals(t *testing.T) {
+	t.Parallel()
+	srv := New()
+	Tool(srv, "whoami", "Names the caller", func(ctx context.Context, c fiber.Ctx, _ struct{}) (greetOut, error) {
+		return greetOut{Greeting: fmt.Sprint(ctx.Value("user"), " ", c.Locals("user"))}, nil
+	})
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Locals("user", c.Get("A-User")) // not copied; the first header, so that a later request's takes its place
+		return c.Next()
+	})
+	app.Use(srv.Handler())
+	_, client := serve(t, app)
+	user := &userHeader{base: client.Transport, user: "alice"}
+	session := connect(t, &http.Client{Transport: user}, false)
+	for _, name := range []string{"bobby", "carol"} {
+		user.user = name
+		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "whoami", Arguments: map[string]any{}})
+		require.NoError(t, err)
+		require.Equal(t, map[string]any{"greeting": "alice " + name}, result.StructuredContent)
+	}
+}
+
+// Test_CloneStringLocals checks that a string Local under a key that cannot be compared is left alone, where replacing
+// it would panic, and that the others get a copy of their own.
+func Test_CloneStringLocals(t *testing.T) {
+	t.Parallel()
+	buf := []byte("alice")
+	ctx := new(fasthttp.RequestCtx)
+	ctx.SetUserValue([]int{1}, "odd")
+	ctx.SetUserValue("user", utils.UnsafeString(buf))
+	ctx.SetUserValue("count", 1)
+	require.NotPanics(t, func() { cloneStringLocals(ctx) })
+	copy(buf, "bobby")
+	require.Equal(t, "alice", ctx.UserValue("user"))
+	require.Equal(t, 1, ctx.UserValue("count"))
+}
+
+// userHeader sends each request with the name of a user.
+type userHeader struct {
+	base http.RoundTripper
+	user string
+}
+
+func (u *userHeader) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("A-User", u.user)
+	return u.base.RoundTrip(r) //nolint:wrapcheck // the base's own
+}
+
 // bearer sends each request with a bearer token.
 type bearer struct {
 	base  http.RoundTripper
