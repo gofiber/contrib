@@ -3,11 +3,11 @@ module github.com/gofiber/contrib/v3/mcp
 go 1.26.0
 
 require (
-	github.com/gofiber/fiber/v3 v3.8.1-0.20261222002113-e2fd13eb864a
-	github.com/gofiber/utils/v2 v2.6.6
+	github.com/gofiber/fiber/v3 v3.8.1-0.20261222085157-1d5cddd66e81
+	github.com/gofiber/utils/v2 v2.6.7
 	github.com/modelcontextprotocol/go-sdk v1.9.1-0.20261218133218-508fb6849e4c
 	github.com/stretchr/testify v1.12.1
-	github.com/valyala/fasthttp v1.83.0
+	github.com/valyala/fasthttp v1.84.0
 )
 
 require (
