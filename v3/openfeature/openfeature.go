@@ -2,6 +2,7 @@
 package openfeature
 
 import (
+	"cmp"
 	"context"
 	"reflect"
 	"strings"
@@ -42,7 +43,8 @@ func New(config Config) fiber.Handler {
 			return c.Next()
 		}
 
-		ctx := openfeature.MergeTransactionContext(c.Context(), detach(config.EvaluationContext(c)))
+		evalCtx := extend(openfeature.TransactionContext(c.Context()), config.EvaluationContext(c))
+		ctx := openfeature.WithTransactionContext(c.Context(), evalCtx)
 		c.SetContext(ctx)
 		// c is a context.Context too, but does not look into c.Context(). Without this, a check
 		// that gets c by mistake would leave out the user, without an error.
@@ -66,7 +68,7 @@ func RequireFlag(flag string, config ...FlagConfig) fiber.Handler {
 
 		var evalCtx openfeature.EvaluationContext
 		if cfg.EvaluationContext != nil {
-			evalCtx = detach(cfg.EvaluationContext(c))
+			evalCtx = extend(evalCtx, cfg.EvaluationContext(c))
 		}
 		on, err := cfg.Client.BooleanValue(c.Context(), flag, cfg.Default, evalCtx, cfg.Options...)
 		if err != nil && cfg.ErrorHandler != nil {
@@ -79,20 +81,21 @@ func RequireFlag(flag string, config ...FlagConfig) fiber.Handler {
 	}
 }
 
-// detach copies evalCtx. Its strings may be views of the request, whose memory Fiber uses again,
-// while providers keep them: to report who saw which variant, or as a cache key.
-func detach(evalCtx openfeature.EvaluationContext) openfeature.EvaluationContext {
-	attributes := evalCtx.Attributes()
-	copied := make(map[string]any, len(attributes))
-	for name, value := range attributes {
+// extend returns base with a copy of evalCtx on top. It has to copy because the strings may be views
+// of the request, whose memory Fiber uses again, while providers keep them: to report who saw which
+// variant, or as a cache key.
+func extend(base, evalCtx openfeature.EvaluationContext) openfeature.EvaluationContext {
+	attributes := base.Attributes()
+	for name, value := range evalCtx.Attributes() {
 		if text, ok := value.(string); ok { // the usual case, without reflection
 			value = strings.Clone(text)
 		} else if value != nil {
 			value = deepCopy(reflect.ValueOf(value)).Interface()
 		}
-		copied[strings.Clone(name)] = value
+		attributes[strings.Clone(name)] = value
 	}
-	return openfeature.NewEvaluationContext(strings.Clone(evalCtx.TargetingKey()), copied)
+	targetingKey := cmp.Or(evalCtx.TargetingKey(), base.TargetingKey())
+	return openfeature.NewEvaluationContext(strings.Clone(targetingKey), attributes)
 }
 
 // deepCopy copies a string, slice or map of any type, such as fiber.Map, and those in it.
