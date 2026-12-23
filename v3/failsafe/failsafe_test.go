@@ -186,11 +186,18 @@ func TestSkippedRequestsUseNothing(t *testing.T) {
 	t.Parallel()
 	limiter := ratelimiter.NewBursty[any](1, time.Hour)
 	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		if c.Path() == "/status-set" {
+			c.Status(fiber.StatusNotFound)
+		}
+		return c.Next()
+	})
 	app.Use(failsafe.New(failsafe.Config{
 		RateLimiter: limiter,
 		Next:        func(c fiber.Ctx) bool { return c.Path() == "/healthz" },
 	}))
 	app.Get("/healthz", ok)
+	app.Get("/status-set", ok)
 
 	status, _ := get(t, app, "/healthz")
 	require.Equal(t, fiber.StatusOK, status)
@@ -202,6 +209,10 @@ func TestSkippedRequestsUseNothing(t *testing.T) {
 	require.Equal(t, fiber.StatusBadGateway, unreadable.Response.StatusCode())
 
 	require.True(t, limiter.TryAcquirePermit(), "the only permit is still there")
+	for _, path := range []string{"/status-set", "/no-route"} {
+		status, _ = get(t, app, path)
+		require.Equal(t, fiber.StatusTooManyRequests, status, "%s is no reason to skip", path)
+	}
 }
 
 func TestWhatCountsAsAFailure(t *testing.T) {
@@ -238,11 +249,16 @@ func TestWhatCountsAsAFailure(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			breaker := newBreaker(100)
-			app := fiber.New()
-			app.Get("/", failsafe.New(failsafe.Config{CircuitBreaker: breaker}), tc.handler)
-			get(t, app, "/")
+			throttler := adaptivethrottler.NewBuilder[any]().WithFailureRateThreshold(0, 1, time.Hour).Build()
+			for _, config := range []failsafe.Config{{CircuitBreaker: breaker}, {AdaptiveThrottler: throttler}} {
+				app := fiber.New()
+				app.Get("/", failsafe.New(config), tc.handler)
+				get(t, app, "/")
+			}
 			require.Equal(t, uint(1), breaker.Metrics().Executions())
 			require.Equal(t, tc.failed, breaker.Metrics().Failures() == 1)
+			throttler.TryAcquirePermit() // updates the rate
+			require.Equal(t, tc.failed, throttler.RejectionRate() > 0)
 		})
 	}
 }
