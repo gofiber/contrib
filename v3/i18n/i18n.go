@@ -146,10 +146,13 @@ func (i *I18n) Localize(ctx fiber.Ctx, params any) (string, error) {
 		return "", fmt.Errorf("i18n.Localize error: %v", "unexpected localizer type")
 	}
 	message, err := loc.Localize(localizeConfig)
-	// go-i18n reports a message that only the default language has as not found, but returns its text.
+	// go-i18n reports a message that only the default language has as not found, so ask for it in that language.
 	var notFound *i18n.MessageNotFoundErr
-	if message != "" && errors.As(err, &notFound) {
-		return message, nil
+	if errors.As(err, &notFound) {
+		fallback, fallbackErr := i18n.NewLocalizer(appCfg.bundle, appCfg.DefaultLanguage.String()).Localize(localizeConfig)
+		if !errors.As(fallbackErr, &notFound) {
+			message, err = fallback, fallbackErr
+		}
 	}
 	if err != nil {
 		log.Errorf("i18n.Localize error: %v", err)

@@ -2,6 +2,7 @@ package i18n
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/nicksnyder/go-i18n/v2/i18n"
+	"github.com/nicksnyder/go-i18n/v2/i18n/template"
 	"golang.org/x/text/language"
 )
 
@@ -459,4 +461,54 @@ func TestLocalizeFallsBackToDefaultLanguage(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	assert.Equal(t, "你好, goodbye", string(body))
+}
+
+var errPartial = errors.New("cannot render")
+
+// partialParser returns some text together with an error, as a custom template parser may.
+type partialParser struct{}
+
+func (partialParser) Cacheable() bool { return false }
+
+func (partialParser) Parse(_, _, _ string) (template.ParsedTemplate, error) {
+	return partialTemplate{}, nil
+}
+
+type partialTemplate struct{}
+
+func (partialTemplate) Execute(any) (string, error) { return "partial", errPartial }
+
+func TestLocalizeDefaultLanguageFallbackResult(t *testing.T) {
+	t.Parallel()
+
+	translator := New(&Config{
+		Loader: LoaderFunc(func(path string) ([]byte, error) {
+			if strings.HasSuffix(path, "zh.yaml") {
+				return []byte("welcome: 你好"), nil
+			}
+			return []byte("empty: '{{if .show}}visible{{end}}'\nbroken: '{{.name}}'"), nil
+		}),
+	})
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		data := map[string]any{"show": false, "name": "text"}
+
+		message, err := translator.Localize(c, &i18n.LocalizeConfig{MessageID: "empty", TemplateData: data})
+		assert.NoError(t, err, "a message may render as empty text")
+		assert.Empty(t, message)
+
+		_, err = translator.Localize(c, &i18n.LocalizeConfig{
+			MessageID: "broken", TemplateData: data, TemplateParser: partialParser{},
+		})
+		assert.ErrorContains(t, err, errPartial.Error())
+
+		_, err = translator.Localize(c, "missing")
+		assert.Error(t, err)
+		return nil
+	})
+
+	resp, err := makeRequest(language.MustParse("zh-CN"), "", app)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
 }
