@@ -2,16 +2,20 @@ package i18n
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/nicksnyder/go-i18n/v2/i18n"
+	"github.com/nicksnyder/go-i18n/v2/i18n/template"
 	"golang.org/x/text/language"
 )
 
@@ -407,4 +411,104 @@ func Test_defaultLangHandlerVary(t *testing.T) {
 			assert.Equal(t, want, resp.Header.Get(fiber.HeaderVary), "%s with Accept-Language %q", target, lang)
 		}
 	}
+}
+
+func TestLocalizeAcceptLanguageHeader(t *testing.T) {
+	t.Parallel()
+
+	for header, want := range map[string]string{
+		"zh-CN,zh;q=0.9,en;q=0.8":             "你好", // Chrome
+		"zh-CN,zh;q=0.8,en-US;q=0.5,en;q=0.3": "你好", // Firefox
+		"zh-CN":                               "你好",
+		"fr-FR,fr;q=0.9,zh;q=0.8":             "你好",
+		"en-US,en;q=0.9,zh;q=0.8":             "hello",
+		"en;q=0.1, zh":                        "你好",
+		"fr-FR,fr;q=0.9":                      "hello",
+		"*":                                   "hello",
+		"not a language":                      "hello",
+	} {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+		require.NoError(t, err)
+		req.Header.Set(fiber.HeaderAcceptLanguage, header)
+		resp, err := i18nApp.Test(req)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		assert.Equal(t, want, string(body), "Accept-Language: %s", header)
+	}
+}
+
+func TestLocalizeFallsBackToDefaultLanguage(t *testing.T) {
+	t.Parallel()
+
+	translator := New(&Config{
+		Loader: LoaderFunc(func(path string) ([]byte, error) {
+			if strings.HasSuffix(path, "zh.yaml") {
+				return []byte("welcome: 你好"), nil
+			}
+			return []byte("welcome: hello\nbye: goodbye"), nil
+		}),
+	})
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		return c.SendString(translator.MustLocalize(c, "welcome") + ", " + translator.MustLocalize(c, "bye"))
+	})
+
+	resp, err := makeRequest(language.MustParse("zh-CN"), "", app)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, "你好, goodbye", string(body))
+}
+
+var errPartial = errors.New("cannot render")
+
+// partialParser returns some text together with an error, as a custom template parser may.
+type partialParser struct{}
+
+func (partialParser) Cacheable() bool { return false }
+
+func (partialParser) Parse(_, _, _ string) (template.ParsedTemplate, error) {
+	return partialTemplate{}, nil
+}
+
+type partialTemplate struct{}
+
+func (partialTemplate) Execute(any) (string, error) { return "partial", errPartial }
+
+func TestLocalizeDefaultLanguageFallbackResult(t *testing.T) {
+	t.Parallel()
+
+	translator := New(&Config{
+		Loader: LoaderFunc(func(path string) ([]byte, error) {
+			if strings.HasSuffix(path, "zh.yaml") {
+				return []byte("welcome: 你好"), nil
+			}
+			return []byte("empty: '{{if .show}}visible{{end}}'\nbroken: '{{.name}}'"), nil
+		}),
+	})
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		data := map[string]any{"show": false, "name": "text"}
+
+		message, err := translator.Localize(c, &i18n.LocalizeConfig{MessageID: "empty", TemplateData: data})
+		assert.NoError(t, err, "a message may render as empty text")
+		assert.Empty(t, message)
+
+		_, err = translator.Localize(c, &i18n.LocalizeConfig{
+			MessageID: "broken", TemplateData: data, TemplateParser: partialParser{},
+		})
+		assert.ErrorContains(t, err, errPartial.Error())
+
+		_, err = translator.Localize(c, "missing")
+		assert.Error(t, err)
+		return nil
+	})
+
+	resp, err := makeRequest(language.MustParse("zh-CN"), "", app)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
 }

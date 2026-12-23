@@ -1,0 +1,147 @@
+// Package failsafe protects Fiber handlers from overload with failsafe-go policies.
+package failsafe
+
+import (
+	"cmp"
+	"context"
+	"errors"
+
+	failsafego "github.com/failsafe-go/failsafe-go"
+	"github.com/failsafe-go/failsafe-go/priority"
+	"github.com/gofiber/fiber/v3"
+)
+
+// refusedKey marks a refused request in c.Locals, for a failsafe around this one.
+type refusedKey struct{}
+
+// errServerStatus stands in for the error of a handler that wrote a failing status and returned nil.
+var errServerStatus = errors.New("failsafe middleware: the handler answered with a failing status")
+
+// New returns a middleware that runs the policies in config before the next handler.
+// It panics if config has no policy, or both an AdaptiveThrottler and a CircuitBreaker.
+func New(config Config) fiber.Handler {
+	cfg := configDefault(config)
+	outer, inner := executors(&cfg)
+
+	return func(c fiber.Ctx) error {
+		if c.Locals(refusedKey{}) != nil {
+			c.Locals(refusedKey{}, nil) // from an earlier run of a request that is retried
+		}
+		if (cfg.Next != nil && cfg.Next(c)) || unreadable(c) {
+			return c.Next()
+		}
+
+		ctx := c.Context()
+		if cfg.Priority != nil {
+			ctx = priority.ContextWithPriority(ctx, cfg.Priority(c))
+			c.SetContext(ctx)
+		}
+
+		var ran, succeeded bool
+		var handlerErr, refusal error
+
+		outerCtx, forget := ctx, func() {}
+		if cfg.AdaptiveLimiter != nil {
+			outerCtx, forget = context.WithCancel(ctx)
+			defer forget()
+		}
+		err := run(outerCtx, outer, func() (any, error) {
+			refusal = run(ctx, inner, func() (any, error) {
+				ran = true
+				handlerErr = c.Next()
+				err, refused := outcome(c, handlerErr)
+				if refused {
+					return nil, nil
+				}
+				succeeded = err == nil && c.Response().StatusCode() < fiber.StatusBadRequest
+				if !cfg.IsFailure(c, err) {
+					return nil, nil
+				}
+				return nil, cmp.Or(err, errServerStatus)
+			})
+			if !succeeded {
+				forget() // the adaptive limiter drops the timing of a cancelled request
+			}
+			return nil, nil
+		})
+		if ran {
+			return handlerErr // Fiber gets the handler's own error, unchanged
+		}
+		err = cfg.OnReject(c, cmp.Or(refusal, err))
+		if !c.IsAbandoned() { // OnReject may have called c.Next
+			c.Locals(refusedKey{}, true)
+		}
+		return err
+	}
+}
+
+func configDefault(cfg Config) Config {
+	if cfg.AdaptiveThrottler != nil && cfg.CircuitBreaker != nil {
+		panic("failsafe middleware: set AdaptiveThrottler or CircuitBreaker, not both")
+	}
+	if cfg.IsFailure == nil {
+		cfg.IsFailure = ConfigDefault.IsFailure
+	}
+	if cfg.OnReject == nil {
+		cfg.OnReject = ConfigDefault.OnReject
+	}
+	return cfg
+}
+
+// executors returns one for the policies that decide when a request may start and
+// one for those that watch how it ended. Either is nil if it has no policy.
+func executors(cfg *Config) (outer, inner failsafego.Executor[any]) {
+	var gates []failsafego.Policy[any]
+	if cfg.RateLimiter != nil {
+		gates = append(gates, cfg.RateLimiter)
+	}
+	if cfg.Bulkhead != nil {
+		gates = append(gates, cfg.Bulkhead)
+	}
+	if cfg.AdaptiveLimiter != nil {
+		gates = append(gates, cfg.AdaptiveLimiter)
+	}
+	if len(gates) > 0 {
+		outer = failsafego.With(gates...)
+	}
+	switch {
+	case cfg.AdaptiveThrottler != nil:
+		inner = failsafego.With[any](cfg.AdaptiveThrottler)
+	case cfg.CircuitBreaker != nil:
+		inner = failsafego.With[any](cfg.CircuitBreaker)
+	}
+	if outer == nil && inner == nil {
+		panic("failsafe middleware: set at least one policy")
+	}
+	return outer, inner
+}
+
+// run calls fn through executor, or directly if there is none.
+func run(ctx context.Context, executor failsafego.Executor[any], fn func() (any, error)) error {
+	if executor == nil {
+		_, err := fn()
+		return err
+	}
+	_, err := executor.WithContext(ctx).Get(fn)
+	return err
+}
+
+// outcome returns the error to judge the request by, and whether a failsafe further in refused it.
+func outcome(c fiber.Ctx, handlerErr error) (err error, refused bool) {
+	if !c.IsAbandoned() {
+		return handlerErr, c.Locals(refusedKey{}) != nil
+	}
+	// timeout.New gave up on the handler, or an event stream is open. Either may still be using c.
+	if c.RequestCtx().LastTimeoutErrorResponse() != nil {
+		return fiber.ErrServiceUnavailable, false // even if OnTimeout answers with a 4xx
+	}
+	return handlerErr, false
+}
+
+// unreadable reports a request that Fiber's server could not read. Fiber still runs Use
+// middleware for it, with the status already set and no route, on a RequestCtx of its own.
+// That one has no number, while the server numbers a connection's requests from one.
+func unreadable(c fiber.Ctx) bool {
+	return c.Response().StatusCode() >= fiber.StatusBadRequest &&
+		c.RequestCtx().ConnRequestNum() == 0 && c.Endpoint() == nil
+}

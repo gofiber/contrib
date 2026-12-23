@@ -1,6 +1,7 @@
 package i18n
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"sync"
@@ -122,8 +123,9 @@ func (i *I18n) Localize(ctx fiber.Ctx, params any) (string, error) {
 	localizer, _ := appCfg.localizerMap.Load(lang)
 
 	if localizer == nil {
-		defaultLang := appCfg.DefaultLanguage.String()
-		localizer, _ = appCfg.localizerMap.Load(defaultLang)
+		// Browsers send a list such as "zh-CN,zh;q=0.9,en;q=0.8". NewLocalizer parses it and picks the best match.
+		// It is not stored in localizerMap: the client chooses the value.
+		localizer = i18n.NewLocalizer(appCfg.bundle, lang, appCfg.DefaultLanguage.String())
 	}
 
 	var localizeConfig *i18n.LocalizeConfig
@@ -139,15 +141,18 @@ func (i *I18n) Localize(ctx fiber.Ctx, params any) (string, error) {
 		return "", fmt.Errorf("i18n.Localize error: %v", "unsupported params type")
 	}
 
-	if localizer == nil {
-		return "", fmt.Errorf("i18n.Localize error: %v", "localizer is nil")
-	}
-
 	loc, ok := localizer.(*i18n.Localizer)
 	if !ok {
 		return "", fmt.Errorf("i18n.Localize error: %v", "unexpected localizer type")
 	}
 	message, err := loc.Localize(localizeConfig)
+	// go-i18n reports a message that only the default language has as not found, so ask for it in that language.
+	if _, missing := errors.AsType[*i18n.MessageNotFoundErr](err); missing {
+		fallback, fallbackErr := i18n.NewLocalizer(appCfg.bundle, appCfg.DefaultLanguage.String()).Localize(localizeConfig)
+		if _, missing = errors.AsType[*i18n.MessageNotFoundErr](fallbackErr); !missing {
+			message, err = fallback, fallbackErr
+		}
+	}
 	if err != nil {
 		log.Errorf("i18n.Localize error: %v", err)
 		return "", fmt.Errorf("i18n.Localize error: %v", err)
