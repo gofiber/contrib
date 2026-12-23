@@ -147,10 +147,9 @@ func (i *I18n) Localize(ctx fiber.Ctx, params any) (string, error) {
 	}
 	message, err := loc.Localize(localizeConfig)
 	// go-i18n reports a message that only the default language has as not found, so ask for it in that language.
-	var notFound *i18n.MessageNotFoundErr
-	if errors.As(err, &notFound) {
+	if _, missing := errors.AsType[*i18n.MessageNotFoundErr](err); missing {
 		fallback, fallbackErr := i18n.NewLocalizer(appCfg.bundle, appCfg.DefaultLanguage.String()).Localize(localizeConfig)
-		if !errors.As(fallbackErr, &notFound) {
+		if _, missing = errors.AsType[*i18n.MessageNotFoundErr](fallbackErr); !missing {
 			message, err = fallback, fallbackErr
 		}
 	}
