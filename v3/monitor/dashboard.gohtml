@@ -10,7 +10,7 @@
   <title>{{.Title}}</title>
   <link rel="icon" href="{{.FaviconURL}}">
   <script>
-    // Runs before the first paint, so that a saved theme never flashes the other one.
+    // Runs before the first paint to avoid a flash of the wrong theme.
     (() => {
       let theme = null;
       try { theme = localStorage.getItem("monitor.theme"); } catch (_) { /* Storage can be blocked. */ }
@@ -18,7 +18,7 @@
         theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
       }
       document.documentElement.dataset.theme = theme;
-      // The bar of the browser follows a saved theme too.
+      // A saved theme can differ from the system's, so set both theme-color tags.
       const bars = [...document.querySelectorAll("meta[name=theme-color]")];
       const { content } = bars[theme === "dark" ? 1 : 0];
       bars.forEach((bar) => { bar.content = content; });
@@ -26,13 +26,13 @@
   </script>
   <style>
     /*
-      The page reads from top to bottom. The roof gives the verdict and takes its
-      color, the lanes below share one time axis, and the details column holds
-      every other reading for the moment in view.
+      The roof is the header. It shows the verdict and takes its color. The lanes
+      below are charts on one shared time axis, and the details column lists all
+      other values of the moment in view.
 
-      Series use one hue at several depths and slate for context. Amber and red
-      are reserved for checks and 5xx responses. TestDashboardContrast holds both
-      themes to WCAG AA.
+      Series use shades of one hue, and slate for context. Amber and red are
+      reserved for checks and 5xx responses. TestDashboardContrast checks both
+      themes against WCAG AA.
     */
     :root {
       color-scheme: light;
@@ -89,7 +89,7 @@
       }
     }
 
-    /* The lanes, the ruler and the overlays all take their columns from here. */
+    /* Column sizes shared by the lanes, the ruler and the overlays. */
     :root {
       --gutter: 19rem;
       --axis: 4rem;
@@ -114,7 +114,7 @@
 
     [hidden] { display: none !important; }
 
-    /* Controls fade when they are used, but a new theme applies to everything at once. */
+    /* No transitions during a theme change: half-faded controls are unreadable. */
     [data-switching] * { transition: none !important; }
 
     html {
@@ -200,7 +200,7 @@
 
     /* ---------- Roof ---------- */
 
-    /* Its colors change at once, because light text that fades to dark cannot be read in between. */
+    /* No color transition here: light text fading to dark is unreadable halfway. */
     .roof {
       display: grid;
       grid-template-columns: calc(var(--gutter) - var(--pad)) minmax(0, 1fr) auto;
@@ -221,13 +221,13 @@
 
     .roof__verdict { display: flex; align-items: center; gap: .75rem; min-width: 0; }
     .roof__verdict > .icon { width: 1.875rem; height: 1.875rem; stroke-width: 1.75; }
-    /* Wide enough for all of its labels but the longest, so that it keeps its size while it tries. */
+    /* Fits all labels but the longest, so the width stays the same during a retry. */
     .roof__verdict .button { min-width: 7rem; margin-left: .75rem; }
     .verdict { font-size: var(--text-verdict); font-weight: 650; line-height: 1.2; letter-spacing: -.012em; overflow-wrap: anywhere; text-wrap: balance; }
     .verdict__detail { display: flex; align-items: center; gap: .5rem; margin-top: .125rem; }
     .verdict__detail span:last-child { opacity: .86; text-wrap: balance; }
 
-    /* The pulse is a second dot, because growing and fading cost no painting. */
+    /* The pulse is a second dot. Animating transform and opacity needs no repaint. */
     .beat { position: relative; flex: none; width: .4375rem; height: .4375rem; }
     .beat, .beat::after { border-radius: 50%; background: currentColor; }
     .beat::after { position: absolute; inset: 0; content: ""; opacity: 0; }
@@ -278,7 +278,7 @@
     .readings dt { display: flex; align-items: center; gap: .3125rem; color: var(--ink-2); font-size: var(--text-label); line-height: 1.25; white-space: nowrap; }
     .readings dd { font-size: var(--text-reading); font-weight: 600; line-height: 1.25; letter-spacing: -.01em; white-space: nowrap; }
 
-    /* Readings that no longer update must not pass for current ones. */
+    /* Dim readings that no longer update. */
     [data-stale="true"] .readings dd,
     [data-stale="true"][data-held="false"] .details :is(dd, b, .icon) { color: var(--ink-3); }
 
@@ -294,7 +294,7 @@
     .s-context { --series: var(--context); }
     .s-critical { --series: var(--critical); }
 
-    /* Red would raise a false alarm on a line that stays at zero. */
+    /* At zero, 5xx gets a neutral color so it does not look like an alarm. */
     [data-quiet="true"] .s-critical { --series: var(--quiet); }
 
     .lane__plot {
@@ -374,14 +374,14 @@
     .ruler__ticks span { position: absolute; top: .5rem; white-space: nowrap; transform: translateX(-50%); }
     .ruler__ticks .is-covered { visibility: hidden; }
 
-    /* The strip is the history of the checks. Trouble is taller as well as colored. */
+    /* History of the checks. Problems differ in height as well as in color. */
     .ruler__strip { position: absolute; right: 0; bottom: .4375rem; left: 0; height: .75rem; overflow: hidden; }
     .ruler__strip svg { display: block; width: 100%; height: 100%; }
     .strip--ok { fill: var(--primary); }
     .strip--warning { fill: var(--amber); }
     .strip--critical { fill: var(--critical); }
 
-    /* Half a thumb of overhang on both sides keeps the thumb centered on the moment. */
+    /* Extends half a thumb past both ends to center the thumb on the moment. */
     .playhead {
       position: absolute;
       bottom: 0;
@@ -396,7 +396,7 @@
       touch-action: pan-y pinch-zoom;
     }
 
-    /* The track stays at the lower edge, however tall the slider is. */
+    /* Keeps the track at the bottom at any slider height. */
     .playhead::-webkit-slider-runnable-track { align-self: flex-end; height: 1rem; margin-bottom: var(--thumb-bottom); background: none; }
     .playhead::-moz-range-track { height: 1rem; background: none; }
 
@@ -425,7 +425,7 @@
 
     [data-held="true"] .playhead::-webkit-slider-thumb { border-color: var(--ink); }
     [data-held="true"] .playhead::-moz-range-thumb { border-color: var(--ink); }
-    /* The held moment is older than the window, so this is not its place. */
+    /* The held moment is older than the window, so the thumb is not at its position. */
     [data-held="outside"] .playhead::-webkit-slider-thumb { border-color: var(--ink-3); }
     [data-held="outside"] .playhead::-moz-range-thumb { border-color: var(--ink-3); }
     .playhead:focus-visible { outline: none; }
@@ -450,7 +450,7 @@
       pointer-events: none;
     }
 
-    /* While the page is live this names the right end of the axis. */
+    /* Labels the right end of the axis, and is a button while a moment is held. */
     .ruler__now {
       align-self: center;
       justify-self: start;
@@ -478,7 +478,7 @@
       pointer-events: none;
     }
 
-    /* On paper browsers misplace an overlay that starts at a row, so only a screen lets the ruler grow. */
+    /* Browsers misplace overlays with a grid row in print, so only screens use one. */
     @media screen {
       .tape, .breaks, .cursors { top: 0; grid-row: 2 / auto; }
     }
@@ -487,17 +487,17 @@
     .tape > div, .breaks > div { position: absolute; inset: 0; }
     .tape i { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--grid); }
 
-    /* An interruption covers the grid, because nothing was measured there. */
+    /* Interruptions cover the grid, since there is no data to read. */
     .breaks { z-index: 1; }
     .break { position: absolute; top: 0; bottom: 0; }
     .break--gap, .name--gap span { background: var(--gap); }
-    /* The last reading before an interruption can be a single point. */
+    /* Leaves room for the last reading before the gap, which can be a single point. */
     .break--gap { clip-path: inset(0 0 0 calc(var(--point, 0px) / 2)); }
     .break--process { border-left: 1px dashed var(--context); }
 
     /*
-      The first lane names the breaks, below the row that the cursor labels use.
-      A name that is longer than a low lane is high runs on into the next one.
+      Breaks are named in the first lane, below the row of cursor labels. In low
+      lanes a long name runs into the next lane.
     */
     .lane__names { position: absolute; inset: 0; z-index: 2; clip-path: inset(0 0 -10rem); color: var(--ink-2); font-size: var(--text-label); line-height: 1.25; pointer-events: none; }
     .lane__names > div { position: absolute; inset: 0; }
@@ -515,7 +515,7 @@
     .name--process { top: .125rem; margin-left: .1875rem; padding: 0 .1875rem; background: var(--surface); }
     .name--process.is-left { transform: translateX(calc(-100% - .375rem)); }
 
-    /* The line of the playhead stands at the newest reading until a moment is held. Both lines pass behind the names. */
+    /* The playhead line marks the newest reading or the held moment. Both lines run behind the names. */
     .cursors { z-index: 1; }
     .cursors i { position: absolute; top: 0; bottom: 0; left: 0; width: 1px; margin-left: -.5px; background: var(--ink-3); }
     .cursors .is-playhead { top: -.5rem; width: 2px; margin-left: -1px; background: var(--primary); opacity: .45; }
@@ -532,8 +532,8 @@
     }
 
     /*
-      One row in the headroom of the lane, so that it covers no data. The space
-      in front of the values ends at the cursor and shrinks near an end of the plot.
+      The values at the cursor sit above the plot. The ::before spacer pushes them
+      to the cursor and shrinks near the ends of the plot.
     */
     .lane__label { position: absolute; right: 0; bottom: calc(100% + 1px); left: 0; display: flex; }
     .lane__label::before { flex: 0 1 calc(var(--x) + .5rem); content: ""; }
@@ -578,9 +578,9 @@
 
     .details__head h2 { font-size: var(--text-title); font-weight: 650; line-height: 1.25; }
     .details__head p { color: var(--ink-2); }
-    /* The head is high enough for this second line. */
+    /* Fits into the min-height of the head as a second line. */
     .details__event { flex-basis: 100%; line-height: 1.25; }
-    /* The hint and the way back share one slot, so that nothing moves between the two. */
+    /* The hint and the "Back to now" button share this slot, which avoids a layout shift. */
     .details__slot { display: flex; flex-wrap: wrap; align-items: flex-start; gap: .5rem .75rem; min-height: 2.125rem; }
     .details__slot p { flex: 1 1 8rem; color: var(--ink-3); text-wrap: pretty; }
     .details__slot #copy { margin-left: auto; }
@@ -602,7 +602,7 @@
     .checks small { min-width: 3.5rem; color: var(--ink-3); font-size: var(--text-label); text-align: right; }
     .checks small:empty { display: none; }
     .checks [data-level="idle"] b { grid-column: 3 / -1; }
-    /* The line stays when the count is unknown, so that the rows below do not jump. */
+    /* Keeps its line when the count is unknown, which avoids a layout shift. */
     .checks__count { grid-column: 2 / -1; min-height: 1lh; margin-top: -.0625rem; color: var(--ink-3); font-size: var(--text-label); }
     .checks [data-level="ok"] .icon { color: var(--middle); }
     .checks [data-level="warning"] :is(.icon, b) { color: var(--warning); }
@@ -643,13 +643,13 @@
     }
 
     /*
-      Enough room: every lane fits one screen and only the details scroll. They
-      take the height of the lanes, and a very tall roof makes the page scroll.
+      Large windows: all lanes fit on one screen and only the details scroll. They
+      are as tall as the lanes. A very tall roof makes the page scroll.
     */
     @media screen and (min-width: 68.75rem) and (min-height: 38.75rem) {
       :root { --lane: minmax(3.625rem, 1fr); }
       body { grid-template-rows: auto minmax(min-content, 1fr) auto; }
-      /* The fade says that the column goes on. At its end only the padding fades. */
+      /* The fade hints at more content. At the end of the column it only covers padding. */
       .details {
         contain: size;
         padding-bottom: 2.5rem;
@@ -671,7 +671,7 @@
       .readings dd { line-height: 1.2; }
     }
 
-    /* The details do not scroll by themselves in a low window, and they must not stretch the lanes. */
+    /* In low windows the details do not scroll on their own and must not stretch the lanes. */
     @media screen and (min-width: 68.75rem) and (max-height: 38.74rem) {
       :root { --lane: minmax(5.25rem, auto); }
       .lanes { align-content: start; }
@@ -681,7 +681,7 @@
       .board { grid-template-columns: minmax(0, 1fr) 38rem; }
     }
 
-    /* Otherwise the page scrolls and the time ruler stays in view. */
+    /* Smaller windows: the page scrolls and the time ruler is sticky. */
     @media (max-width: 68.74rem), (max-height: 38.74rem) {
       .board { align-content: start; }
       .ruler { position: sticky; top: 0; border-bottom: 1px solid var(--line); }
@@ -689,7 +689,7 @@
       .details__head { position: static; }
     }
 
-    /* Beside the name and the controls the verdict has too little room here, so it takes a line of its own. */
+    /* The verdict does not fit beside the name and the controls, so it gets its own row. */
     @media screen and (max-width: 68.74rem) {
       .roof { display: flex; flex-wrap: wrap; align-items: start; gap: .5rem .75rem; reading-flow: flex-visual; }
       .roof__name { flex: 1 1 8rem; padding-right: 0; }
@@ -704,7 +704,7 @@
       .roof__verdict { display: grid; grid-template-columns: auto minmax(0, 1fr); }
       .roof__verdict .button { grid-column: 2; justify-self: start; margin: 0; }
 
-      /* Only the time track stays in view, the row above it scrolls away. */
+      /* Only the time track is sticky. The row above it scrolls away. */
       .lanes { grid-template-rows: auto var(--ruler) repeat(var(--lanes), var(--lane)); }
       .tape, .breaks, .cursors { grid-row: 3 / auto; }
       .ruler { display: contents; }
@@ -746,7 +746,7 @@
       .readings { flex-wrap: wrap; gap: .25rem 1rem; margin: 0; }
       .readings > div { flex: none; }
       .lane__plot { grid-column: 2; }
-      /* A second row of values covers the chart and not the names above it. */
+      /* Lets a second row of values overlap the chart instead of the names above. */
       .lane__label { top: calc(1px - var(--plot-top)); bottom: auto; }
       .lane__values { flex-wrap: wrap; gap: 0 .5rem; max-width: 100%; }
       .lane__values .key { display: none; }
@@ -757,9 +757,9 @@
     }
 
     /*
-      Three percentiles with their names in one line need all the room there is.
-      Units break at the same place for every value, and the header keeps two lines
-      while polls fail now and then, so that nothing below them jumps.
+      Small phones: three percentiles and their names only just fit on one line. To
+      avoid layout shifts, units wrap at the same place for every value, and the
+      header reserves two lines while polls fail on and off.
     */
     @media screen and (max-width: 22rem) {
       .lane__head { justify-content: space-between; }
@@ -768,13 +768,13 @@
       .lane__values { gap: 0 .375rem; max-width: calc(100% + .5rem); padding: 1px .25rem; font-size: var(--text-scale); }
     }
 
-    /* So few letters fit on a line only when the text is enlarged. The values at the cursor take several lines then. */
+    /* Only enlarged text gets here. The values at the cursor then wrap onto several lines. */
     @media screen and (max-width: 18rem) {
       :root { --plot-top: 2.75rem; }
       .lane { grid-template-rows: auto 6.8125rem; }
     }
 
-    /* Values stand below their names, and the verdict below its icon. */
+    /* Values go below their names, and the verdict below its icon. */
     @media screen and (max-width: 16rem) {
       .roof__verdict { grid-template-columns: minmax(0, 1fr); }
       .roof__verdict .button { grid-column: auto; }
@@ -789,7 +789,7 @@
       .checks [data-level="idle"] b { grid-column: 2 / -1; }
     }
 
-    /* A tap would leave a hover style behind, so only pointers that hover get one. */
+    /* On touch screens a hover style would stick after a tap. */
     @media (hover: hover) {
       :is(.button, .ruler__now):enabled:hover:not(:active) { border-color: var(--context); background: var(--sunken); }
       .roof .button:enabled:hover:not(:active) { border-color: currentColor; background: color-mix(in srgb, currentColor 14%, transparent); }
@@ -797,8 +797,8 @@
     }
 
     /*
-      A finger needs 44 pixels. The controls of the ruler look smaller than their
-      targets are, and the slider can also be moved in the row of the time labels.
+      Touch targets are at least 44 pixels. The ruler controls look smaller than
+      that, and the slider also reacts in the row of time labels.
     */
     @media (pointer: coarse) {
       :root { --ruler: 3rem; }
@@ -810,14 +810,14 @@
       .playhead { height: 100%; }
     }
 
-    /* Firefox centers the track in the slider and has no other way to move it. */
+    /* Firefox centers the track in the slider, and only padding can move it. */
     @supports (-moz-appearance: none) {
       @media (pointer: coarse) {
         .playhead { padding-top: calc(var(--ruler) - 1rem - 2 * var(--thumb-bottom)); }
       }
     }
 
-    /* A saved incident is printed in the light colors, with all details. */
+    /* Prints use the light colors and include all details. */
     @media print {
       :root { --ground: #ffffff; --gap: var(--sunken); --lane: 4.5rem; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
       body { display: block; }
@@ -861,7 +861,7 @@
     <style>
       .roof__verdict, .roof__controls, .work, .details { display: none; }
 
-      /* The script chooses the theme, so without it the few colors that remain come from here. */
+      /* The script sets the theme. Without it, these are the only dark colors needed. */
       @media screen and (prefers-color-scheme: dark) {
         :root { color-scheme: dark; --ground: #09161b; --ink: #e4eff2; --ink-3: #87999f; --line: #273840; --roof-idle: #303d42; }
       }
@@ -1073,7 +1073,7 @@
       <section class="setup" id="http-setup" aria-labelledby="http-setup-title">
         <div>
           <h2 id="http-setup-title">HTTP traffic is not recorded</h2>
-          <p>This monitor is mounted on its own route, so the other requests of the app never pass through it. To chart request rate, errors and latency, mount it for the whole app, before the other routes.</p>
+          <p>This monitor is mounted on its own route, so the app's other requests never pass through it. To chart request rate, errors and latency, mount it app-wide, before the other routes.</p>
         </div>
         <div class="setup__code">
           <pre tabindex="0" role="region" aria-label="Code to record HTTP traffic"><code data-setup-code>app.Use(monitor.New(monitor.Config{
@@ -1182,7 +1182,7 @@
             <div><dt>Round trip</dt><dd id="detail-response-time"></dd></div>
             <div><dt>Readings kept</dt><dd id="detail-history-kept"></dd></div>
           </dl>
-          <p class="details__note">Readings start when the page opens, and this tab keeps the last <span id="history-span"></span> of them.{{if .RecordsHTTP}} Latency values are upper bounds, because durations are counted in buckets.{{end}}</p>
+          <p class="details__note">This tab keeps the last <span id="history-span"></span> of readings, starting when the page was opened.{{if .RecordsHTTP}} Latency values are upper bounds because durations are counted in buckets.{{end}}</p>
         </section>
       </div>
     </aside>
@@ -1199,14 +1199,14 @@
     const RECORDS_HTTP = {{.RecordsHTTP}};
     const GC_PAUSES = {{.GCPauses}};
     const PID = {{.PID}};
-    // A slow collection can take as long as a refresh, but a server that hangs must show soon.
+    // Slow collections may take up to one refresh, but a hanging server is reported within 30 s.
     const REQUEST_TIMEOUT_MS = Math.min(Math.max(REFRESH_MS, 10000), 30000);
     const LATE_MS = Math.min(2 * REFRESH_MS, 5000);
     const RETRY_MS = 600;
 
     const MINUTE = 60000;
     const DAY = 1440 * MINUTE;
-    // Plots are drawn 1000 units wide and 100 high, and the browser stretches them.
+    // Plots use a 1000 by 100 viewBox that the browser stretches.
     const PLOT_WIDTH = 1000;
     const LEVELS = ["ok", "warning", "critical"];
     const EASE = "cubic-bezier(.22, 1, .36, 1)";
@@ -1225,22 +1225,22 @@
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
     /*
-      A sample is one snapshot and what the page derives from it once: its time,
-      its checks, and how it relates to the readings before it.
+      A sample is a snapshot plus the values derived from it once: its time, its
+      checks, and its relation to earlier readings.
     */
     const samples = [];
-    let held = null; // The sample that a click or the slider holds in view.
-    let peekX = null; // Where the pointer is on the time axis.
+    let held = null; // The sample selected by a click or the slider.
+    let peekX = null; // The position of the pointer on the time axis.
     let paused = false;
     let failure = null; // The current run of failed polls: { count, title, advice, cause, every, signedOut, repeated }.
     let windowMS = 0;
-    let span = 1; // The milliseconds that the plots show right now.
-    let plotWidth = 1; // The width of the plots in pixels. Reading it again would force a layout.
+    let span = 1; // The milliseconds that the plots currently show.
+    let plotWidth = 1; // The width of the plots in pixels, cached because reading it forces a layout.
     let pollTimer = 0;
-    let pending = null; // The controller of the request that waits for an answer.
-    let late = false; // It has waited for longer than an answer should take.
-    let outdated = false; // The page goes on after a pause, and its readings are from before it.
-    let retry = null; // The last press of the retry button, until its answer has been seen.
+    let pending = null; // The AbortController of the request in flight.
+    let late = false; // The request in flight has taken longer than LATE_MS.
+    let outdated = false; // Resumed after a pause, but no new reading has arrived yet.
+    let retry = null; // The last click on the retry button, until its result has been shown.
     let lastPollStarted = -Infinity;
 
     /* ---------- Text ---------- */
@@ -1281,10 +1281,10 @@
     }
 
     // Percentiles are upper bounds of histogram buckets. The last bucket is
-    // reported as 60 s and holds everything that took longer than 30 s.
+    // reported as 60 s and covers everything above 30 s.
     const formatLatency = (ns) => ns >= 6e10 ? ">30 s" : "\u2264" + formatDuration(ns);
 
-    // The two largest units are enough to read a length of time.
+    // Shows only the two largest units.
     function formatSpan(ms) {
       let rest = Math.max(0, Math.round(ms / 1000));
       const parts = [];
@@ -1319,7 +1319,7 @@
       if (node && node.textContent !== text) node.textContent = text;
     }
 
-    // A reading that is missing is never shown as zero. The dash is read out as words.
+    // Missing readings show a dash instead of zero, with words for screen readers.
     function show(node, text) {
       if (!node) return;
       const missing = text === null;
@@ -1337,12 +1337,12 @@
 
     const maybe = (value, format) => value === null ? null : format(value);
     const upperFirst = (text) => text.charAt(0).toUpperCase() + text.slice(1);
-    // "HTTP 503" stays as it is.
+    // Leaves abbreviations such as "HTTP 503" unchanged.
     const lowerFirst = (text) => /^[A-Z][a-z]/.test(text) ? text.charAt(0).toLowerCase() + text.slice(1) : text;
 
     /* ---------- Readings ---------- */
 
-    // Returns a reader for one number of the snapshot, or null when it is absent.
+    // Returns a function that reads one number from a sample, or null if it is absent.
     function path(name) {
       const keys = name.split(".");
       return (sample) => {
@@ -1362,15 +1362,14 @@
     const collections = path("runtime.gc_count");
     const errorShare = (name) => (sample) => maybe(path("http.rates." + name)(sample), (share) => share * 100);
 
-    // Counts and pause totals cover the time since the reading before. After an
-    // interruption or another process that is another length of time, so they
-    // are left out.
+    // Counts and pause totals cover the time since the previous reading. After an
+    // interruption or a change of process that time is different, so they are left
+    // out.
     const perInterval = (read) => (sample) => sample.previous === null || sample.gap ? null : read(sample);
     const newCollections = perInterval((sample) => collections(sample) - sample.previous.collections);
 
     /*
-      The axis tops are chosen so that the labelled middle line is a round
-      number too.
+      Picks axis tops for which the label of the middle line is a round number too.
     */
     function roundTop(highest, floor, base, steps) {
       const target = Math.max(highest * 1.04, floor);
@@ -1389,7 +1388,7 @@
     const percentAxis = (highest) => linear([20, 50, 100].find((top) => highest * 1.04 <= top) || 100, formatRound);
     const shareAxis = (highest) => linear(Math.min(100, roundTop(highest, 4, 10, [1, 2, 4, 6, 8, 10])), formatRound);
 
-    // Buckets run from 1 ms to 60 s, so only a log scale keeps fast requests readable.
+    // Buckets run from 1 ms to 60 s. A linear scale would flatten fast requests.
     const LATENCY_AXES = [[1e8, [1e8, 1e7, 1e6]], [1e9, [1e9, 1e8, 1e7, 1e6]], [1e10, [1e10, 1e8, 1e6]], [6e10, [1e10, 1e8, 1e6]]];
     function latencyAxis(highest) {
       const [top, lines] = LATENCY_AXES.find((axis) => highest <= axis[0]) || LATENCY_AXES[3];
@@ -1398,8 +1397,8 @@
     }
 
     /*
-      One entry per lane. Series are drawn, the first one on top. Extras are
-      numbers in another unit, so they are listed without a line.
+      One entry per lane. Series are drawn, the first one on top. Extras have a
+      different unit and only appear as numbers.
     */
     const lanes = [
       {
@@ -1467,25 +1466,24 @@
     /* ---------- Processes ---------- */
 
     /*
-      Load balancers and prefork answer from several processes in turn, and a
-      restart puts a new one in place. Nothing in a snapshot names its process,
-      but what it has counted tells them apart.
+      With a load balancer or prefork, polls reach several processes in turn, and a
+      restart replaces the process. Snapshots do not identify their process, so the
+      page tells processes apart by their counters.
     */
     const COUNTERS = [uptime, mallocs, path("runtime.frees"), collections, requests,
       ...STATUS_CLASSES.map((name) => path("http.status." + name))];
     const bootOf = (sample) => sample.time - uptime(sample) * 1000;
 
-    // Rates and CPU usage compare two snapshots, so the first one of a process
-    // has none.
+    // Rates and CPU usage need two snapshots, so the first one of a process has none.
     const isFirst = (sample) => requestRate(sample) === null;
 
-    // The milliseconds between two readings: by the clock of the server, which can
-    // be set, by the one of this page, and by one that stops while the computer
-    // sleeps, as uptime does.
+    // The milliseconds between two readings on three clocks: the server's, which
+    // can be changed, this page's, and one that stops while the computer sleeps, as
+    // uptime does.
     const timesBetween = (sample, other) => sample.clocks.map((time, index) => time - other.clocks[index]);
 
     // The rates of a snapshot cover the time since its process was last read, so
-    // they only match the difference to that reading.
+    // they match only the difference to that reading.
     function continues(sample, other) {
       const rate = requestRate(sample);
       const counted = requests(sample) - requests(other);
@@ -1495,8 +1493,8 @@
           (statusCount(sample, name) - statusCount(other, name))) < .01);
     }
 
-    // Whether one process can have given both readings. It is read at most once
-    // per refresh, so another page can only have asked in between when the
+    // Whether both readings can come from the same process. A process is read at
+    // most once per refresh, so another page can only have read it in between if the
     // readings are two refresh intervals apart.
     function canFollow(sample, other) {
       const times = timesBetween(sample, other);
@@ -1507,8 +1505,8 @@
         (Math.abs(times[0]) >= 2 * REFRESH_MS || continues(sample, other));
     }
 
-    // The reading in which the rates of this one begin, or else the newest one
-    // that can be from the same process.
+    // The reading at which the rates of this one start, or else the newest one that
+    // can be from the same process.
     function originOf(sample) {
       let nearest = null;
       for (let index = samples.length - 1; index >= 0; index -= 1) {
@@ -1520,28 +1518,28 @@
       return nearest;
     }
 
-    // A new process that took over. A rolling update starts it while the old one
-    // still answers, but not before the old one had taken over itself. Replicas
-    // that a deployment has just started were all there by then.
+    // Whether a new process has taken over. A rolling update starts it while the
+    // old one still answers, but not before the old one had taken over itself.
+    // Replicas started by the same deployment already existed by then.
     const isRestart = (sample, before) => bootOf(sample) > Math.max(bootOf(before) + 2000, before.time - MINUTE, before.since) &&
       (isFirst(sample) || COUNTERS.some((read) => read(sample) < read(before)));
 
     const RECENT = 12;
 
-    // The recent readings that came from another process than the one before.
+    // Recent readings from a different process than the reading before them.
     const recentTurns = () => samples.slice(-RECENT).filter((sample) => sample.switched && !sample.restarted);
     const severalProcesses = () => recentTurns().length > 1;
 
-    // A twin can take over after a failed poll, and it can have counted more.
+    // After a failed poll another replica can answer, possibly with higher counters.
     const oneProcess = () => !failure && samples.length >= RECENT && !recentTurns().length;
 
     /* ---------- Checks ---------- */
 
-    // The level of a value: 0 is fine, 1 is over the first limit, 2 over the second.
+    // 0 is fine, 1 has reached the first limit, 2 the second.
     const levelOf = (value, limits) => value === null ? 0 : value >= limits[1] ? 2 : value >= limits[0] ? 1 : 0;
 
-    // How far back a check looks that needs more than the newest reading. A cycle
-    // takes a little longer than the refresh, so a minute needs some play.
+    // How far back checks look when they need more than the newest reading. A poll
+    // cycle takes slightly longer than the refresh, so REACH_MS adds some slack.
     const SPAN_MS = Math.max(MINUTE, 2 * REFRESH_MS);
     const REACH_MS = SPAN_MS + REFRESH_MS / 2;
     const LAST_SPAN = "last " + (SPAN_MS === MINUTE ? "minute" : formatSpan(SPAN_MS));
@@ -1550,27 +1548,26 @@
     const ERROR_LIMITS = [1, 5];
     const shareOfErrors = errorShare("5xx");
 
-    // One failure can be a large share of a quiet minute, but it is no incident.
+    // With little traffic a single failure is a large share, so critical needs five.
     const errorLevel = (share, failed) => Math.min(levelOf(share, ERROR_LIMITS), failed < 5 ? 1 : 2);
 
     /*
-      The responses that the rates of a reading cover, how many of them failed,
-      and a time that they are not older than. It is null when that time is not
-      known: the rates begin where the process was last read, which can be hours
-      ago when no page was open.
+      The responses covered by the rates of a reading, how many of them failed, and
+      the earliest time they can be from. Null if that time is unknown: rates start
+      where the process was last read, which can be hours ago if no page was open.
     */
     function coverageOf(sample, origin) {
       let covers = null;
       if (!origin) {
-        // A process that has just started has counted everything since then.
+        // A process that has just started has counted everything since its start.
         if (uptime(sample) * 1000 > REACH_MS) return null;
         covers = { start: bootOf(sample), exact: true, total: responses(sample), failed: statusCount(sample, "5xx") };
       } else if (continues(sample, origin) || (origin === samples.at(-1) && oneProcess())) {
-        // The counters also tell what another page has read in between.
+        // The counters also include what another page has read in between.
         covers = { start: origin.time, exact: true, total: responses(sample) - responses(origin), failed: statusCount(sample, "5xx") - statusCount(origin, "5xx") };
       } else {
-        // Another page has read this process in between, but which readings are its
-        // own is not certain. One refresh is the least that the rates cover.
+        // Another page has read this process in between, but it is not certain that
+        // both readings are from the same process. The rates cover at least one refresh.
         const share = shareOfErrors(sample);
         const total = share === null ? 0 : requestRate(sample) * REFRESH_MS / 1000;
         covers = { start: origin.time, exact: false, total, failed: total * share / 100 };
@@ -1592,15 +1589,15 @@
     }
 
     /*
-      Judges the last minute. Once a reading is critical by itself, this judges
-      the time since that reading instead, for up to a minute. An incident then
-      shows at once and fades after it ends, and a share that swings around a
-      limit does not flip the header with every reading.
+      Checks the last minute. If a single reading is critical, this checks the time
+      since that reading instead, for up to a minute. Incidents then show at once
+      and fade out after they end, and a share close to a limit does not flip the
+      header with every reading.
     */
     function recentErrors(sample) {
       const known = samples.filter((other) => other.covers && isRecent(other.time, sample.time));
       const inside = known.filter((other) => isRecent(other.covers.start, sample.time));
-      // Each of many processes is read so rarely that its rates reach further back.
+      // With many processes each one is read rarely, so its rates reach further back.
       const counted = inside.length || !severalProcesses() ? inside : known;
       if (!counted.length) return { value: null, level: 0, back: 1, known: false, pending: true };
 
@@ -1625,29 +1622,29 @@
     const recently = (flag, sample) => samples.filter((other) => other[flag] && isRecent(other.time, sample.time));
 
     /*
-      One restart is a deployment, but a process that cannot stay up is a problem.
-      Each process of such a loop has started since the reading before. Most of
-      the replicas that a deployment starts have not, and once two processes take
-      turns, a new one is nothing unusual.
+      Detects crash loops. A single restart is usually a deployment. In a loop every
+      process started after the previous reading, which is not true for most replicas
+      of a deployment. The check is off while processes take turns, because new ones
+      are normal then.
     */
     function recentRestarts(sample) {
       const found = recently("fresh", sample);
       const level = severalProcesses() ? 0 : levelOf(found.length, RESTART_LIMITS);
       const back = (other) => samples.length - samples.indexOf(other);
       return {
-        // The number is what matters, so all readings from the first restart to the last are its cause.
+        // All readings from the first restart to the last are marked as the cause.
         value: found.length, own: 1, level, label: LAST_SPAN,
         ...(level && { back: back(found[0]), rest: back(found.at(-1)) - 1 })
       };
     }
 
-    // The polls that failed lately, as { time, first }. The first of an outage follows an answer.
+    // Recent failed polls as { time, first }. `first` marks the start of an outage.
     let misses = [];
 
     /*
-      One outage is an event, but a service that drops out again and again is a
-      problem. One of several processes can be dead, and the others hide it.
-      Failures around restarts are explained by them.
+      Detects services that drop out repeatedly, for example because one of several
+      processes is dead while the others still answer. If the restart check already
+      warns, it explains the failures.
     */
     function failedReadings(sample) {
       const now = sample.clocks[1];
@@ -1660,7 +1657,7 @@
 
     const failuresOf = ({ value, total }) => value + " of the last " + total + " readings failed";
 
-    // `aside` is what stands beside the value. A quiet check is only listed while it warns.
+    // `aside` is the text next to the value. Quiet checks are only listed while they warn.
     const CHECKS = [
       {
         name: "5xx", limits: ERROR_LIMITS, streak: 1, read: ({ covers }) => covers && covers.share, judge: recentErrors,
@@ -1692,11 +1689,11 @@
     const resultOf = (sample, judge) => sample.checks[CHECKS.findIndex((check) => check.judge === judge)];
 
     /*
-      `own` is the level of the reading alone, `level` is the one the check gives
-      it, `back` is how many readings it looked at for that, `rest` is how many of
-      the newest ones are not the cause, and `peak` is its highest level since it
-      last passed. A check without a verdict is not `known`. It is `pending` when
-      the next reading can give it one.
+      `own` is the level of the reading alone, and `level` is the result of the
+      check. `back` is how many readings it looked at, `rest` is how many of the
+      newest ones are not part of the cause, and `peak` is the highest level since
+      the check last passed. `known` is false without a result, and `pending` is true
+      if the next reading can bring one.
     */
     function runChecks(sample, before) {
       return CHECKS.map((check, index) => {
@@ -1711,7 +1708,7 @@
         if (check.judge) {
           Object.assign(result, { known: true }, check.judge(sample));
         } else if (value === null) {
-          // A check that needs several readings in a row outlasts one without a value.
+          // Checks that need several readings in a row tolerate a missing value.
           if (last && last.known && last.missed + 1 < check.streak && !sample.gap) result = { ...last, own: 0, missed: last.missed + 1 };
           else result.pending = isFirst(sample);
         }
@@ -1720,8 +1717,8 @@
       });
     }
 
-    // The status history marks the readings that caused a problem, not the
-    // later ones that a check still remembers it at.
+    // The status history marks the readings that caused a problem, not the later
+    // ones at which the check still warns.
     function markCauses(sample) {
       sample.level = 0;
       sample.checks.forEach((result, index) => {
@@ -1752,7 +1749,7 @@
     /* ---------- Samples ---------- */
 
     function windowOptions() {
-      // Three windows that hold at least 20 readings, whatever the refresh is.
+      // Three windows that each hold at least 20 readings.
       const options = [1, 5, 15, 60, 180, 720, 1440, 4320, 10080].map((minutes) => minutes * MINUTE)
         .filter((length) => length >= 20 * REFRESH_MS).slice(0, 3);
       return options.length === 3 ? options : [20, 60, 180].map((count) => count * REFRESH_MS);
@@ -1760,18 +1757,18 @@
     const WINDOWS = windowOptions();
     const MAX_SAMPLES = Math.ceil(WINDOWS[2] / REFRESH_MS) + 2;
 
-    // Why no reading has arrived since the newest one, and for how long. A gap
-    // in the charts is named after this when the next reading ends it.
+    // Why no reading has arrived since the newest one, and for how long. The next
+    // reading turns this into the name of the gap.
     const stops = new Map();
-    let stop = null; // The reason right now: { cause, since }.
+    let stop = null; // The current reason: { cause, since }.
 
     function stopFor(cause, since = Date.now()) {
       if (stop) stops.set(stop.cause, (stops.get(stop.cause) || 0) + since - stop.since);
       stop = cause && { cause, since };
     }
 
-    // A failed poll before an hour in the background is not what the hour is
-    // named after, but two long causes are both named.
+    // Names the main causes of a gap. A single failed poll before an hour in the
+    // background is left out, but two long causes are both named.
     function causeOf(elapsed) {
       return upperFirst([...stops].filter(([, length]) => length >= elapsed / 10).sort((a, b) => b[1] - a[1])
         .slice(0, 2).map(([cause]) => cause).join(" and "));
@@ -1779,7 +1776,7 @@
 
     function append(snapshot, time, responseMS) {
       const before = samples.at(-1) || null;
-      // Two clients share one cached snapshot, so the same one can arrive twice.
+      // Clients share cached snapshots, so the same one can arrive twice.
       if (before && before.time === time) return false;
       const sample = {
         snapshot, time, responseMS, clocks: [time, Date.now(), performance.now()], x: PLOT_WIDTH,
@@ -1793,10 +1790,10 @@
         const cause = causeOf(elapsed);
         sample.switched = origin !== before;
         sample.restarted = !origin && isRestart(sample, before);
-        // The old process was gone by the time this one started.
+        // Started after the previous reading, so the old process was already gone.
         sample.fresh = sample.restarted && bootOf(sample) > before.time;
         sample.replaced = before.replaced || sample.switched;
-        // The last reading before the process of this one took over.
+        // The time of the last reading before this process took over.
         sample.since = sample.switched ? before.time : before.since;
         sample.change = sample.restarted ? "Restarted" : sample.switched ? "Another process" : "";
         if (!sample.switched) sample.previous = { collections: collections(before) };
@@ -1806,12 +1803,12 @@
       }
       sample.covers = coverageOf(sample, origin);
       stops.clear();
-      // This answer can belong to a request that was sent before the page stopped polling.
+      // The request may have been sent before the page stopped polling.
       stopFor(stoppedBy());
       samples.push(sample);
-      // Processes that answer in turn are a note in the header instead of a mark
-      // at every reading, and their readings are points without a line. On a new
-      // page that includes the first ones, which had one process only by chance.
+      // If processes answer in turn, the header says so once instead of marking
+      // every reading, and the readings become points without a line. On a new page
+      // that includes the first ones, which had the same process only by chance.
       if (severalProcesses()) {
         const turns = recentTurns();
         turns.forEach((other) => { other.change = ""; });
@@ -1828,9 +1825,8 @@
 
     /* ---------- Time axis ---------- */
 
-    // Distances follow the clock. Only an interruption is squeezed, because
-    // nothing happened in it that the charts could show. Its name and its length
-    // need 36 pixels.
+    // Distances follow the clock, but long interruptions are compressed because
+    // they contain no data. They keep 36 pixels for their name and length.
     function place(width) {
       const squeezed = Math.max(6 * REFRESH_MS, windowMS * .03, windowMS * 36 / width + REFRESH_MS);
       let position = 0;
@@ -1841,13 +1837,13 @@
         }
         sample.position = position;
       });
-      // A new page starts close up instead of with an empty chart.
+      // A new page starts zoomed in, so the charts are not mostly empty.
       span = Math.min(windowMS, Math.max(6 * REFRESH_MS, position));
       samples.forEach((sample) => { sample.x = PLOT_WIDTH * (1 - (position - sample.position) / span); });
     }
 
-    // Rates, percentiles and pauses cover the time since the reading before. After
-    // an interruption or a longer wait for another process, that is one refresh.
+    // Rates, percentiles and pauses cover the time since the previous reading. After
+    // an interruption or a longer wait for another process, this assumes one refresh.
     function startOf(sample, before) {
       const refresh = PLOT_WIDTH * REFRESH_MS / span;
       const adjacent = before && !sample.gap && (!sample.switched || sample.x - before.x < 1.5 * refresh);
@@ -1862,15 +1858,15 @@
       return nearest;
     }
 
-    // What the page knows about a point on the time axis. Inside an interruption
-    // that is only its cause, and before the first reading it is nothing.
+    // Finds what to show at a point on the time axis: a reading, the cause of an
+    // interruption, or null before the first reading.
     function momentAt(x) {
       const edge = 8 / plotWidth * PLOT_WIDTH;
       const index = samples.findIndex((sample) => sample.x >= x);
       const after = samples[index];
       if (index === 0 && after.x - x > edge) return null;
       if (index > 0 && after.gap) {
-        // A narrow interruption keeps the middle for itself.
+        // Keeps the middle of a narrow interruption reachable.
         const [left, right] = [samples[index - 1].x, startOf(after)];
         if (x >= right) return { x: after.x, sample: after, gap: null };
         if (x > left + Math.min(edge / 2, (right - left) / 4)) return { x, sample: null, gap: after.gap };
@@ -1940,8 +1936,8 @@
       lane.plot.append(canvas, lane.marks, lane.note);
     }
 
-    // Splits the visible samples into stretches without a missing value, an
-    // interruption or another process. Nothing is drawn between two stretches.
+    // Splits the visible samples into runs at missing values, interruptions and
+    // changes of process. Nothing is drawn between two runs.
     function runsOf(visible, read) {
       const runs = [];
       let run = null;
@@ -1971,7 +1967,7 @@
           const pixel = PLOT_WIDTH / width;
           run.forEach((point) => {
             if (!(point.value > 0)) return;
-            // Wide bars keep a gap between them, narrow ones stay visible.
+            // Leaves a gap between wide bars and keeps narrow ones visible.
             const inset = point.x - point.start > 6 * pixel ? pixel : 0;
             const left = Math.max(point.x - 24 * pixel, Math.min(point.start + inset, point.x - 2 * pixel));
             bars += "M" + round(left) + " 100V" + y(point) + "H" + round(point.x - inset) + "V100Z";
@@ -2019,7 +2015,7 @@
       lane.summary = " the last " + formatSpan(span) + ": " + (lane.note.hidden ? summary.join("; ") : lowerFirst(lane.empty)) + ".";
     }
 
-    // The text alternative of a chart has the values that its label shows.
+    // The text alternative of a chart includes the values of the held moment.
     function describe(lane) {
       const values = held && lane.series.concat(lane.extras).map((entry) => {
         const value = entry.read(held);
@@ -2031,10 +2027,10 @@
     const TICK_STEPS = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800]
       .map((seconds) => seconds * 1000);
 
-    // Browsers can be set to larger text, which leaves less room on the time axis.
+    // Larger browser text leaves less room on the time axis.
     const textScale = () => parseFloat(window.getComputedStyle(page).fontSize) / 16;
 
-    // Ticks sit on round clock times, so they travel with the data.
+    // Ticks are placed at round clock times and move with the data.
     function drawTicks(visible, width) {
       const step = TICK_STEPS.find((candidate) => candidate / span * width >= 84) || span;
       const format = step < MINUTE ? clock : step < DAY ? clockMinutes : clockDay;
@@ -2066,7 +2062,7 @@
         line.style.left = tick.x / 10 + "%";
         lines.push(line);
         if (left < half || left > width - half) return;
-        // Over several days the same time comes more than once, so midnight shows the date.
+        // Times repeat over several days, so midnight shows the date instead.
         const start = new Date(tick.time);
         const day = step >= 180 * MINUTE && !start.getHours() && !start.getMinutes();
         const label = element("span", "", (day ? clockDay : format).format(tick.time));
@@ -2077,19 +2073,19 @@
       byId("tape").replaceChildren(...lines);
     }
 
-    // Of two causes, the short text names the one that took longer.
+    // With two causes, the short form names only the longer one.
     const describeGap = (gap, short) => (short ? gap.cause.split(" and ")[0] : gap.cause) + ", " + formatSpan(gap.length);
 
-    // What happened right before a reading.
+    // The interruption and the change of process right before a reading.
     const eventsOf = (sample, short) =>
       [sample.gap && "after " + lowerFirst(describeGap(sample.gap, short)), sample.change && lowerFirst(sample.change)].filter(Boolean).slice(0, short ? 1 : 2);
 
-    // Draws what cuts the time axis: its start, interruptions and restarts.
+    // Draws the first reading, interruptions and restarts on the time axis.
     const breakNames = element("div");
     function drawBreaks(visible, width) {
       const marks = [];
       const names = [];
-      let free = -Infinity; // Where the next change of the process has room for its name.
+      let free = -Infinity; // The first position with room for the name of the next change of process.
       let named = null; // The last interruption with a name: { cause, left }.
       const add = (list, className, left, size, content) => {
         const node = element("div", className);
@@ -2107,11 +2103,11 @@
           const size = Math.max(0, startOf(sample) - left);
           const room = size / PLOT_WIDTH * width;
           add(marks, "break break--gap", left, size, "");
-          // One name is enough for a row of short interruptions.
+          // Short interruptions in a row with the same cause share one name.
           const repeated = named && named.cause === sample.gap.cause && (left - named.left) / PLOT_WIDTH * width < 72;
           if (room >= 18 && !repeated) {
             named = { cause: sample.gap.cause, left };
-            // Upright text, with the length in a second line. Phones have no room for a second cause.
+            // Vertical text with the length on a second line. Phones only show the first cause.
             const [cause, more] = sample.gap.cause.split(/(?= and )/);
             const text = element("span");
             text.append(cause, element("span", "lane__wide", more), room >= 34 ? "\n" + formatSpan(sample.gap.length) : "");
@@ -2153,7 +2149,7 @@
       [byId("strip-ok"), byId("strip-warning"), byId("strip-critical")].forEach((node, level) => node.setAttribute("d", shapes[level]));
     }
 
-    // The charts move like a tape: a new reading pushes the older ones to the left.
+    // Slides the charts to the left when a new reading arrives.
     function advance(distance) {
       if (reducedMotion.matches || document.hidden || distance < 1) return;
       const moving = [byId("ticks"), byId("strip"), byId("tape"), byId("breaks"), breakNames, ...lanes.map((lane) => lane.svg)];
@@ -2167,7 +2163,7 @@
       ));
     }
 
-    // One sample to the left of the window keeps the lines running to the edge.
+    // Includes one sample left of the window, so the lines reach the edge.
     const visibleSamples = () => samples.slice(Math.max(0, samples.findIndex((sample) => sample.x >= 0) - 1));
 
     function drawFor(pixels) {
@@ -2177,7 +2173,7 @@
       drawTicks(visible, width);
       drawBreaks(visible, width);
       drawStrip(visible);
-      // Points shrink with the space between them.
+      // Points get smaller when readings are closer together.
       lanesRoot.style.setProperty("--point", Math.max(3.5, Math.min(6, REFRESH_MS / span * pixels)) + "px");
       lanes.forEach((lane) => drawLane(lane, visible, pixels));
       renderPlayhead();
@@ -2190,8 +2186,8 @@
       drawFor(plotWidth);
     }
 
-    // The browser stretches the charts to the paper, but text keeps its size
-    // there, so everything on the time axis is fitted to a narrow page.
+    // The browser stretches the charts to the paper but not the text, so the time
+    // axis is laid out for a narrow page.
     const PAPER_WIDTH = 340;
     function drawForPaper() {
       if (samples.length) drawFor(PAPER_WIDTH);
@@ -2219,7 +2215,7 @@
       });
     }
 
-    const OUTSIDE = "before this window"; // Where a held moment is that the charts no longer show.
+    const OUTSIDE = "before this window"; // For a held moment that has left the charts.
     function renderCursor(width = plotWidth) {
       const heldInView = held && held.x >= 0;
       playheadLine.hidden = !samples.length || (held && !heldInView);
@@ -2242,7 +2238,7 @@
       setText(cursorTime, name(false));
       if (cursorTime.scrollWidth > Math.min(width, cursorTime.clientWidth)) setText(cursorTime, name(true));
 
-      // Measure first and move afterwards, so that the browser lays out the page once.
+      // Reads all sizes before it writes styles, which avoids a second layout.
       const chip = cursorTime.offsetWidth;
       const chipLeft = Math.min(width - chip, Math.max(0, x / PLOT_WIDTH * width - chip / 2));
       const covered = ticks.map((tick) => {
@@ -2254,7 +2250,7 @@
       ticks.forEach((tick, index) => tick.classList.toggle("is-covered", covered[index]));
     }
 
-    // A focused control that goes away hands the focus on instead of dropping it.
+    // Hides or disables a control. If it had the focus, `next` gets it.
     function withdraw(control, property, gone, next) {
       if (gone && control === document.activeElement) next.focus({ preventScroll: true });
       control[property] = gone;
@@ -2266,7 +2262,7 @@
       page.dataset.held = held && held.x < 0 ? "outside" : String(Boolean(held));
       playhead.value = String(held ? Math.max(0, Math.round(held.x)) : PLOT_WIDTH);
       withdraw(byId("now"), "disabled", !held, playhead);
-      // Screen readers repeat a value that changes, so "Now" does not list readings.
+      // Screen readers announce every change of this text, so "Now" has no readings.
       const facts = held ? [formatTime(held.time), ...(held.x < 0 ? [OUTSIDE] : []), verdictOf(held)] : ["Now"];
       if (held) {
         if (held.gap) facts.push("after an interruption: " + lowerFirst(describeGap(held.gap)));
@@ -2296,14 +2292,14 @@
       renderDetails();
     }
 
-    // The browser takes a gesture back when it turns out to be a scroll or a
-    // pinch. The moment is then the one from before the gesture.
+    // The browser cancels a gesture that turns into a scroll or a pinch. This goes
+    // back to the moment that was held before it.
     function restore(sample) {
       if (sample) hold(sample);
       else release();
     }
 
-    // Moves by readings, not by distance, so that no reading is skipped.
+    // Moves by readings instead of by distance, so it does not skip any.
     function step(count) {
       const inView = samples.filter((sample) => sample.x >= 0);
       if (!inView.length) return;
@@ -2331,7 +2327,7 @@
     }
 
     let press = null; // A pressed pointer: { id, x, y, dragged, before }.
-    let pointer = ""; // Safari calls the click of a tap a mouse click, so the press before it decides.
+    let pointer = ""; // Safari reports the click after a tap as a mouse click, so this comes from pointerdown.
     let tapTimer = 0;
     lanesRoot.addEventListener("pointerdown", (event) => {
       pointer = event.pointerType;
@@ -2341,7 +2337,7 @@
     });
 
     lanesRoot.addEventListener("pointermove", (event) => {
-      // A press can end outside of the lanes, where nothing here hears of it.
+      // A press can end outside of the lanes, where these listeners miss it.
       if (!event.buttons) press = null;
       if (press && press.id === event.pointerId) {
         const aside = Math.abs(event.clientX - press.x);
@@ -2361,7 +2357,7 @@
 
     lanesRoot.addEventListener("pointerup", (event) => {
       if (!press || press.id !== event.pointerId) return;
-      // The click that ends a drag arrives after this and must not release the moment.
+      // The click event of a drag comes after this and must not release the moment.
       window.setTimeout(() => { press = null; });
     });
     lanesRoot.addEventListener("pointercancel", (event) => {
@@ -2373,11 +2369,11 @@
 
     lanesRoot.addEventListener("click", (event) => {
       if (!event.target.closest(".lane__plot") || (press && press.dragged)) return;
-      // The position of a click is rounded, so hold what the cursor already shows.
+      // Click positions are rounded, so prefer the position of the cursor.
       const clicked = pointerX(event);
       const hovered = peekX !== null && Math.abs(peekX - clicked) * plotWidth < PLOT_WIDTH;
       const moment = momentAt(hovered ? peekX : clicked);
-      // A touch has no hover, so a tap on an interruption names it for a while.
+      // Touch screens have no hover, so a tap shows the name of an interruption for 5 s.
       peek(moment && moment.gap ? clicked : null);
       window.clearTimeout(tapTimer);
       if (moment && moment.gap && pointer === "touch") tapTimer = window.setTimeout(() => peek(null), 5000);
@@ -2386,7 +2382,7 @@
       else hold(moment.sample);
     });
 
-    let scrub = null; // A press on the slider: { before }, with the moment that was held then.
+    let scrub = null; // A press on the slider: { before }, the moment that was held when it began.
     playhead.addEventListener("pointerdown", () => { scrub = scrub || { before: held }; });
     window.addEventListener("pointerup", () => { scrub = null; });
     window.addEventListener("pointercancel", () => {
@@ -2399,7 +2395,7 @@
       const target = nearestSample(Number(playhead.value));
       if (!target) return;
       if (target === (held || samples.at(-1))) {
-        // Assistive technology nudges the value by less than one reading.
+        // Assistive technologies change the value by less than one reading.
         if (!scrub) step(Math.sign(Number(playhead.value) - Math.round(from)));
         renderPlayhead();
       } else if (target === samples.at(-1)) {
@@ -2425,7 +2421,7 @@
 
     [byId("now"), byId("release")].forEach((button) => button.addEventListener("click", () => {
       release();
-      // The button that was pressed is gone now, so the focus moves to the slider.
+      // The pressed button is hidden or disabled now, so the slider gets the focus.
       playhead.focus({ preventScroll: true });
     }));
 
@@ -2448,7 +2444,7 @@
       if (values.every((value) => value !== null)) {
         return values.map((value) => formatNumber(value, { minimumFractionDigits: 2, maximumFractionDigits: 2 })).join(" / ");
       }
-      // Windows has no load average, which is not a failure.
+      // Windows has no load average. That is not a collection error.
       return errorsOf(sample).includes("system.load") ? null : "Unsupported";
     }
 
@@ -2489,7 +2485,7 @@
       "response-time": [(sample) => sample.responseMS * 1e6, formatDuration]
     };
 
-    // The page was rendered by one process. After a restart only a reload can name the new one.
+    // The PID is rendered into the page, so after a restart it takes a reload to update it.
     function pidOf(sample) {
       if (severalProcesses()) return "Several";
       return sample.replaced ? "Reload to update" : String(PID);
@@ -2518,7 +2514,7 @@
         const level = known ? LEVELS[result.level] : "idle";
         row.dataset.level = level;
         row.hidden = Boolean(check.quiet) && !result.level;
-        // A value that the next reading can bring looks different from one that cannot be read.
+        // Values that the next reading can bring look different from values that cannot be read.
         use.setAttribute("href", "#icon-" + (known || result.known || result.pending ? level : "unknown"));
         setText(name, check.name + (result.label ? ", " + result.label : ""));
         setText(count, result.pending ? "needs an earlier reading" : result.total ? countOf(result) : result.total === 0 ? "no responses" : "");
@@ -2570,7 +2566,7 @@
       byId("download").disabled = !sample;
     }
 
-    // Without the focus, a column that scrolls cannot be scrolled with the keyboard.
+    // The column needs a tab stop while it scrolls, or keyboards cannot scroll it.
     function updateTabStop() {
       const details = byId("details");
       if (details.scrollHeight > details.clientHeight) details.tabIndex = 0;
@@ -2586,27 +2582,27 @@
       "system.network": "network", "system.tcp_connections": "TCP connections of the host"
     };
 
-    // Announces changes of state only. Readings change with every poll. Screen
-    // readers skip a text that is already there, so a repeated one ends with a
-    // space that nobody hears.
+    // Announces only changes of state, because readings change with every poll.
+    // Screen readers ignore text that did not change, so a repeated message gets a
+    // trailing space.
     function announce(text) {
       announcer.textContent = text && text === announcer.textContent ? text + "\u00a0" : text;
     }
 
-    // A check that swings around a limit is announced once, at its worst.
+    // Uses the peak level, so a check that hovers around a limit is announced once.
     const spokenProblems = (sample) => listFormat.format(sample.checks.flatMap((result, index) =>
       result.level ? [CHECKS[index].name + (result.peak > 1 ? " critical" : " over the limit")] : []));
 
-    // Whether the service answered again and again lately, but not every time.
+    // Whether the service has recently answered only some of the time.
     const dropsOut = () => samples.length > 0 && isRecent(samples.at(-1).clocks[1], Date.now()) &&
       [recentRestarts, failedReadings].some((judge) => resultOf(samples.at(-1), judge).level);
 
-    // The next failure is nothing new then. Only three in a row are an outage.
+    // If so, a failure only counts as an outage after three in a row.
     const isExpected = () => Boolean(failure) && !failure.signedOut && !failure.repeated && failure.count < 3 && dropsOut();
     const isLive = () => !paused && !outdated && (!failure || isExpected());
 
     let lastState = "";
-    let lastCalm = true; // Whether that was no news or good news.
+    let lastCalm = true; // Whether that state had no problems.
     function renderState() {
       const newest = samples.at(-1);
       const every = "every " + formatInterval(REFRESH_MS);
@@ -2620,8 +2616,8 @@
         const level = LEVELS[problemsOf(newest)[0].level];
         state = { level, icon: level, title: verdictOf(newest), detail: failure.title + ", trying again", live: false, spoken: spokenProblems(newest) };
       } else if (failure) {
-        // A session that has ended says nothing about the service. But whatever
-        // fails, the service is not known to be better than at the last reading.
+        // An ended session says nothing about the service, so it only warns. The
+        // level never drops below that of the last reading.
         const problems = newest ? problemsOf(newest) : [];
         const own = !failure.signedOut && (failure.count > 2 || !newest) ? 2 : 1;
         const level = LEVELS[Math.max(own, ...problems.map((problem) => problem.level))];
@@ -2655,8 +2651,8 @@
         state = {
           level, icon: unread.length && !waiting ? "unknown" : level, live: !unanswered, detail: notes.join("; "),
           title: waiting ? "Collecting" : verdictOf(newest),
-          // Nothing is news before an answer has arrived, and one reading later the
-          // 5xx check has something to say too.
+          // Keeps the last announcement until an answer arrives, and waits one more
+          // reading for the 5xx check.
           spoken: unanswered ? lastState : problems.length ? spokenProblems(newest) : waiting ? "" :
             responding && responding.pending && lastCalm ? lastState : verdictOf(newest),
           calm: unanswered ? lastCalm : !problems.length
@@ -2675,7 +2671,7 @@
       const signedOut = Boolean(failure) && Boolean(failure.signedOut);
       setText(byId("retry-label"), signedOut ? "Open in new tab" : retry ? "Trying\u2026" : "Retry now");
       byId("retry-icon").setAttribute("href", signedOut ? "#icon-open" : "#icon-retry");
-      // Enter would pause the page if the focus went on to the next button.
+      // If the next button got the focus, another Enter would pause the page.
       withdraw(byId("retry"), "hidden", paused || !(failure || dropsOut()), playhead);
       byId("pause-icon").setAttribute("href", paused ? "#icon-resume" : "#icon-pause");
       setText(byId("pause-label"), paused ? "Resume" : "Pause");
@@ -2686,7 +2682,7 @@
       }
     }
 
-    // Browsers on phones extend the color of the roof to their own bars.
+    // Mobile browsers color their own bars with theme-color.
     function tintBrowser() {
       const color = window.getComputedStyle(page).getPropertyValue("--roof-" + roof.dataset.level).trim();
       document.querySelectorAll("meta[name=theme-color]").forEach((bar) => { bar.content = color; });
@@ -2696,14 +2692,14 @@
 
     const stoppedBy = () => paused ? "pause" : document.hidden ? "hidden tab" : null;
 
-    // Every poll can trigger a server-side collection, so hidden and paused
-    // pages stop polling and resume as soon as they are used again.
+    // Every poll can trigger a collection on the server, so hidden and paused pages
+    // do not poll.
     function schedulePoll(delay) {
       window.clearTimeout(pollTimer);
       pollTimer = document.hidden || paused ? 0 : window.setTimeout(poll, Math.max(0, delay));
     }
 
-    // The origin leaves out a user name and a password in the address, which fetch refuses.
+    // fetch refuses URLs with a user name and a password. The origin leaves them out.
     const request = (redirect, signal) => fetch(window.location.origin + window.location.pathname + window.location.search, {
       headers: { Accept: "application/json" },
       cache: "no-store",
@@ -2717,7 +2713,7 @@
       const started = performance.now();
       const asked = Date.now();
       lastPollStarted = started;
-      // A hung request must not freeze the page in its last state.
+      // Ends a hanging request, or the page would stay in its last state.
       const controller = pending = new AbortController();
       const slow = window.setTimeout(() => {
         late = true;
@@ -2728,8 +2724,9 @@
       let time = NaN;
       let problem = null;
       try {
-        // A dropped connection fails like a redirect to the sign-in page of another
-        // origin, so the second try does not follow redirects.
+        // A dropped connection and a redirect to a sign-in page on another origin fail
+        // in the same way. The second try does not follow redirects, which tells them
+        // apart.
         const response = await request("follow", controller.signal).catch((error) => {
           if (!(error instanceof TypeError)) throw error;
           return request("manual", controller.signal);
@@ -2763,15 +2760,15 @@
         return;
       }
       const added = append(snapshot, time, performance.now() - started);
-      // The server collects once per refresh, so nobody gets the same snapshot for long.
+      // The server collects once per refresh, so a snapshot that repeats for longer is stale.
       const repeated = !added && started - samples.at(-1).clocks[2] > 2.5 * REFRESH_MS;
       if (repeated && !stoppedBy()) stopFor("stale data", stop ? Date.now() : asked);
-      failure = repeated ? { title: "No new readings", advice: "The server or a cache keeps sending the same one.", count: 1, every: REFRESH_MS, repeated } : null;
+      failure = repeated ? { title: "No new readings", advice: "The server or a cache keeps sending the same snapshot.", count: 1, every: REFRESH_MS, repeated } : null;
       if (added) {
         const newest = samples.at(-2);
         const shown = span;
         draw();
-        // While the window still fills up, the axis changes its scale instead.
+        // Until the window is full, the axis changes its scale instead.
         if (newest && shown === span) advance((PLOT_WIDTH - newest.x) / PLOT_WIDTH * plotWidth);
         renderNow();
       }
@@ -2780,8 +2777,8 @@
       if (!failure) beat();
     }
 
-    // Polling goes on, so this tab recovers with its history. A reload would lose that.
-    const SIGN_IN = "Sign in again in a new tab, and this page goes on by itself.";
+    // This tab keeps polling and recovers with its history. A reload would lose it.
+    const SIGN_IN = "Sign in again in a new tab and this page will continue.";
 
     function describeAnswer({ type, status }) {
       if (type === "opaqueredirect") {
@@ -2796,18 +2793,18 @@
     function describeError(error, timedOut) {
       if (timedOut) return { title: "No answer within " + formatInterval(REQUEST_TIMEOUT_MS), advice: "", cause: "no answer", every: REQUEST_TIMEOUT_MS + REFRESH_MS };
       if (error instanceof TypeError) return { title: "Could not connect", advice: "", cause: "no answer" };
-      return { title: "The answer was not a snapshot", advice: "This address may lead to a sign-in page now. " + SIGN_IN, cause: "no snapshot", signedOut: true };
+      return { title: "The answer was not a snapshot", advice: "This address may now lead to a sign-in page. " + SIGN_IN, cause: "no snapshot", signedOut: true };
     }
 
-    // One short pulse per reading shows that the page is alive.
+    // Pulses once per reading.
     function beat() {
       if (reducedMotion.matches) return;
       byId("beat").animate([{ transform: "none", opacity: .7 }, { transform: "scale(2.7)", opacity: 0 }],
         { duration: 700, easing: EASE, pseudoElement: "::after" });
     }
 
-    // Polling stops while the page is paused or hidden. When it goes on after
-    // more than a refresh, the header waits for the next answer.
+    // Stops polling while the page is paused or hidden. After more than one refresh,
+    // the header waits for the next answer before it calls the page live.
     function stopOrGoOn() {
       stopFor(stoppedBy());
       if (paused || document.hidden) {
@@ -2827,7 +2824,7 @@
         window.open(window.location.href, "_blank", "noopener");
         return;
       }
-      // A request that hangs would keep the next one waiting.
+      // poll() does nothing while another request is in flight.
       if (pending) pending.abort();
       pending = null;
       late = false;
@@ -2837,7 +2834,7 @@
       }
       const attempt = retry = {};
       renderState();
-      // An answer can be too fast to see, and the same failure changes nothing else on the page.
+      // Shows "Trying" for at least RETRY_MS, or a fast failure would go unnoticed.
       await Promise.all([poll(), new Promise((done) => window.setTimeout(done, RETRY_MS))]);
       if (retry !== attempt) return;
       retry = null;
@@ -2852,7 +2849,7 @@
 
     /* ---------- Preferences, copy and download ---------- */
 
-    // Storage can be blocked, and the page works without it.
+    // Storage can be blocked. The page works without it.
     function storageGet(key) {
       try { return window.localStorage.getItem(key); } catch (_) { return null; }
     }
@@ -2866,7 +2863,7 @@
 
     const systemTheme = () => darkScheme.matches ? "dark" : "light";
 
-    // The theme that was chosen here or in another tab. Without one the page follows the system.
+    // The theme chosen here or in another tab, or null to follow the system.
     let chosen = storageGet("monitor.theme");
 
     function applyTheme() {
@@ -2874,7 +2871,7 @@
       const other = theme === "dark" ? "light" : "dark";
       page.dataset.switching = "";
       page.dataset.theme = theme;
-      tintBrowser(); // Reading a color applies the theme before controls can fade again.
+      tintBrowser(); // Reads a color, which applies the theme before transitions are back.
       delete page.dataset.switching;
       byId("theme-icon").setAttribute("href", theme === "dark" ? "#icon-sun" : "#icon-moon");
       byId("theme").setAttribute("aria-label", "Use the " + other + " theme");
@@ -2883,7 +2880,7 @@
 
     byId("theme").addEventListener("click", () => {
       const theme = page.dataset.theme === "dark" ? "light" : "dark";
-      // Choosing the theme of the system goes back to following the system.
+      // Choosing the system's theme goes back to following the system.
       chosen = theme === systemTheme() ? null : theme;
       storageSet("monitor.theme", chosen);
       applyTheme();
@@ -2977,7 +2974,7 @@
     renderDetails();
     renderState();
     new ResizeObserver(draw).observe(track);
-    // The column also begins to scroll when its content gets a row more.
+    // An added row can also make the column scroll, so this watches its content too.
     const tabStop = new ResizeObserver(updateTabStop);
     [byId("details"), byId("details").lastElementChild].forEach((node) => tabStop.observe(node));
     document.addEventListener("visibilitychange", stopOrGoOn);

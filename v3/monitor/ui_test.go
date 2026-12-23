@@ -18,8 +18,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// renderFullDashboard renders the page of an app-wide mount with every optional
-// metric enabled, so that no part of it is left out.
+// renderFullDashboard renders the page for an app-wide mount with every optional
+// metric enabled.
 func renderFullDashboard(t *testing.T) string {
 	t.Helper()
 	config := ConfigDefault
@@ -87,17 +87,17 @@ func TestDashboardIsSelfContained(t *testing.T) {
 	for _, external := range []string{`<link rel="stylesheet"`, "<script src", "<img", "<iframe", "@import", "url(", "import("} {
 		assert.NotContains(t, pageHTML, external)
 	}
-	// Encoded data can spell any short word.
+	// Base64 data can contain any short word.
 	text := strings.ToLower(regexp.MustCompile(`data:image/[^"]+`).ReplaceAllString(pageHTML, ""))
 	assert.NotContains(t, text, "chart.js")
 	assert.NotContains(t, text, "cdn")
-	// Everything the snapshot reports is written as text, never parsed as HTML.
+	// Snapshot values are written as text and never parsed as HTML.
 	assert.NotContains(t, pageHTML, "innerHTML")
 	assert.NotContains(t, pageHTML, "insertAdjacentHTML")
 }
 
-// The page is a template, so the Go compiler does not notice a script that a
-// browser refuses. Node.js finds it in a moment where it is installed.
+// The page is a template, so a syntax error in its script does not break the
+// build. Node.js catches it where it is installed.
 func TestDashboardScriptsParse(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -120,7 +120,8 @@ func TestDashboardScriptsParse(t *testing.T) {
 	}
 }
 
-// A renamed element must not leave the script talking to nothing.
+// Every id is unique, and the ids that the script and the ARIA attributes use
+// exist in the markup.
 func TestDashboardScriptAndMarkupAgree(t *testing.T) {
 	pageHTML := renderFullDashboard(t)
 
@@ -146,8 +147,7 @@ func TestDashboardScriptAndMarkupAgree(t *testing.T) {
 	}
 }
 
-// Eight metrics share one time axis, so that a change in one can be read
-// against all the others at the same moment.
+// The eight charts come in a fixed order below the time axis that they share.
 func TestDashboardLanes(t *testing.T) {
 	pageHTML := renderFullDashboard(t)
 
@@ -164,11 +164,11 @@ func TestDashboardLanes(t *testing.T) {
 		`id="details"`,
 	)
 	assert.Equal(t, 8, strings.Count(pageHTML, `class="lane__plot" role="img"`))
-	// The rows are known before the lanes arrive, so that a slow link moves nothing.
+	// The number of rows is set up front, which avoids layout shifts on slow links.
 	assert.Contains(t, pageHTML, `id="lanes" style="--lanes: 8"`)
 }
 
-// Every reading of the snapshot stays on the page without opening anything.
+// The details list every value of the snapshot without a dialog.
 func TestDashboardDetails(t *testing.T) {
 	pageHTML := renderFullDashboard(t)
 
@@ -191,8 +191,8 @@ func TestDashboardDetails(t *testing.T) {
 	assert.NotContains(t, pageHTML, "<dialog")
 }
 
-// A route-only mount never sees application traffic. The page says so and shows
-// how to change it instead of charting empty HTTP metrics.
+// A route-only mount never sees application traffic, so the page leaves out the
+// HTTP charts and shows the app-wide setup.
 func TestDashboardExplainsRouteOnlyMount(t *testing.T) {
 	routeOnly, err := newMiddleware()
 	require.NoError(t, err)
@@ -211,8 +211,8 @@ func TestDashboardExplainsRouteOnlyMount(t *testing.T) {
 	assert.NotContains(t, appWide.index, `id="http-setup"`)
 }
 
-// Exact GC pauses are opt-in, so the lane falls back to counting collections
-// and names the option that records pauses.
+// Exact GC pauses are opt-in. Without them the page charts collections and names
+// the option that records pauses.
 func TestDashboardExplainsDisabledGCPauses(t *testing.T) {
 	disabled, err := newMiddleware()
 	require.NoError(t, err)
@@ -236,7 +236,7 @@ func TestDashboardPollingLifecycle(t *testing.T) {
 		`const controller = pending = new AbortController();`,
 		`window.clearTimeout(timeout);`,
 		`if (pending) return;`,
-		// A retry replaces a request that hangs, and its answer no longer counts.
+		// A retry aborts a hanging request and ignores its result.
 		`if (pending) pending.abort();`,
 		`if (pending !== controller) return;`,
 		// Hidden and paused pages must not keep triggering collections.
@@ -245,14 +245,14 @@ func TestDashboardPollingLifecycle(t *testing.T) {
 		`const due = lastPollStarted + REFRESH_MS - performance.now();`,
 		`schedulePoll(0);`,
 		`Accept: "application/json"`,
-		// Browsers refuse to fetch an address with a user name and a password in
-		// it, so the page names the origin itself.
+		// Browsers refuse to fetch URLs with a user name and a password, so the
+		// page builds the URL from the origin.
 		`fetch(window.location.origin + window.location.pathname + window.location.search, {`,
 		// A redirect to the sign-in page of another origin is not an outage.
 		`request("follow", controller.signal)`,
 		`request("manual", controller.signal)`,
 		`"Redirected to another address"`,
-		// Signing in happens in another tab, because a reload loses the history.
+		// The sign-in opens in a new tab, because a reload would lose the history.
 		`window.open(window.location.href, "_blank", "noopener")`,
 	} {
 		assert.Contains(t, pageHTML, contract)
@@ -260,13 +260,13 @@ func TestDashboardPollingLifecycle(t *testing.T) {
 	assert.NotContains(t, pageHTML, `window.setTimeout(poll, REFRESH_MS)`)
 	assert.NotContains(t, pageHTML, `window.location.hash`)
 	assert.NotContains(t, pageHTML, `window.location.reload`)
-	// The page never claims a state it has not reached yet.
+	// The page starts in the connecting state.
 	assert.Contains(t, pageHTML, `data-level="idle"`)
 	assert.Contains(t, pageHTML, `<span id="verdict">Connecting</span>`)
 }
 
-// Values come from collected snapshots only. Missing samples and pauses in
-// polling stay visible as gaps, and so does a change of the process.
+// All values come from collected snapshots. Missing samples, pauses in polling and
+// changes of process show up as gaps.
 func TestDashboardNeverInventsData(t *testing.T) {
 	pageHTML := renderFullDashboard(t)
 
@@ -288,36 +288,36 @@ func TestDashboardNeverInventsData(t *testing.T) {
 	assert.Contains(t, pageHTML, `">30 s"`)
 }
 
-// The header never claims more than the readings show.
+// The header reports only what the readings support.
 func TestDashboardVerdictStaysWithinTheData(t *testing.T) {
 	pageHTML := renderFullDashboard(t)
 
 	for _, contract := range []string{
-		// One failed response in a quiet minute is no incident.
+		// Critical needs at least five failed responses.
 		`failed < 5 ? 1 : 2`,
-		// A route-only mount knows nothing about HTTP.
+		// A route-only mount has no HTTP data.
 		`RECORDS_HTTP ? "All checks pass" : "Host checks pass"`,
 		`"no responses in the "`,
-		// A process that keeps restarting is not fine, but a rolling deployment is.
+		// Crash loops warn. Rolling deployments do not.
 		`name: "Restarts", limits: RESTART_LIMITS`,
 		`severalProcesses() ? 0 : levelOf(found.length, RESTART_LIMITS)`,
-		// One dead process of several must not hide behind the answers of the others.
+		// A dead process is reported even while the others still answer.
 		`name: "Failed readings", limits: OUTAGE_LIMITS`,
 		`" of the last " + total + " readings failed"`,
-		// The first rates can cover hours that nobody watched, and the counters of
-		// two processes have nothing to do with each other.
+		// The first rates can cover any length of time, and the counters of two
+		// processes cannot be compared.
 		`"5xx needs another reading"`,
 		`"several processes answer in turn, so readings switch between them"`,
-		// A cache that repeats one snapshot is not a live service.
+		// A cache that repeats one snapshot is reported.
 		`"No new readings"`,
 		`"stale data"`,
-		// A held moment that the charts no longer show is not marked in them.
+		// A held moment can be older than the time window.
 		`"before this window"`,
-		// A failed poll never makes an incident look less serious.
+		// A failed poll does not lower the level of an incident.
 		`Math.max(own, ...problems.map((problem) => problem.level))`,
-		// The page keeps the longest time window, and says so.
+		// The page says how much history it keeps.
 		`"Save the readings of the last "`,
-		// Readings that stopped are not shown as current ones.
+		// Old readings are not labeled as current.
 		`"Checks at the last reading"`,
 		`"First reading at "`,
 	} {
@@ -341,17 +341,17 @@ func TestDashboardAccessibilityContract(t *testing.T) {
 	assert.Contains(t, pageHTML, `touch-action: pan-y pinch-zoom`)
 	assert.Contains(t, pageHTML, `"pointercancel"`)
 	assert.Contains(t, pageHTML, `event.key === "Escape"`)
-	// A scroll or a pinch can begin on a chart or on the slider. It must not
-	// leave a moment selected.
+	// A scroll or a pinch that starts on a chart or on the slider must not leave a
+	// moment selected.
 	assert.Contains(t, pageHTML, `restore(press.before)`)
 	assert.Contains(t, pageHTML, `restore(scrub.before)`)
-	// Charts are images, so their text has the values of the held moment too.
+	// The text alternative of a chart includes the values of the held moment.
 	assert.Contains(t, pageHTML, `(held ? " at " + formatTime(held.time)`)
-	// An empty chart says why, in its text too.
+	// It also gives the reason why a chart is empty.
 	assert.Contains(t, pageHTML, `lowerFirst(lane.empty)`)
-	// A pointer is not needed to learn what interrupted the charts.
+	// The details name interruptions too, for keyboard and touch.
 	assert.Contains(t, pageHTML, `id="details-event"`)
-	// Labels on the time axis follow the size of the text in the browser.
+	// The labels on the time axis follow the browser's text size.
 	assert.Contains(t, pageHTML, `pixels / textScale()`)
 	assert.Equal(t, 3, strings.Count(pageHTML, `type="radio" name="window"`))
 
@@ -372,20 +372,19 @@ func TestDashboardPreferences(t *testing.T) {
 	head, _, found := strings.Cut(pageHTML, "</head>")
 	require.True(t, found)
 	assert.Contains(t, head, `localStorage.getItem("monitor.theme")`)
-	// A choice in another tab counts too, and nothing fades from one theme to
-	// the other, because text cannot be read in between.
+	// Other tabs pick up the choice, and a theme change skips all transitions.
 	assert.Contains(t, pageHTML, `window.addEventListener("storage"`)
 	assert.Contains(t, pageHTML, `[data-switching] * { transition: none !important; }`)
 
 	_, dark, found := strings.Cut(head, `:root[data-theme="dark"] {`)
 	require.True(t, found)
 	dark, _, _ = strings.Cut(dark, "}")
-	// The bar of the browser starts in the color of the header in both themes.
+	// theme-color starts with the color of the idle header in both themes.
 	assert.Contains(t, head, `media="(prefers-color-scheme: light)" content="#475860"`)
 	assert.Contains(t, head, `--roof-idle: #475860;`)
 	assert.Contains(t, head, `media="(prefers-color-scheme: dark)" content="#303d42"`)
 	assert.Contains(t, dark, `--roof-idle: #303d42;`)
-	// Without JavaScript the page follows the system, in the colors of the dark theme.
+	// Without JavaScript the page follows the system and reuses the dark theme's colors.
 	_, fallback, found := strings.Cut(head, `<noscript>`)
 	require.True(t, found)
 	tokens := regexp.MustCompile(`--[a-z0-9-]+: #[0-9a-f]{6};`).FindAllString(fallback, -1)

@@ -35,8 +35,7 @@ type dashboardPage struct {
 	DescriptorLabel string
 	PID             int
 	// RecordsHTTP is false for a route-only mount, which never sees application
-	// traffic. The page then explains the app-wide mount instead of charting
-	// empty HTTP metrics.
+	// traffic. The page then shows the app-wide setup instead of empty HTTP charts.
 	RecordsHTTP bool
 	GCPauses    bool
 }
