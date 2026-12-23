@@ -49,7 +49,7 @@ func failing(err openfeature.ResolutionError) memprovider.InMemoryFlag {
 	return rule(func(openfeature.FlattenedContext) (any, details) { return true, details{ResolutionError: err} })
 }
 
-// recording is a flag that keeps what it is given.
+// recording is a flag that keeps every evaluation context it gets.
 func recording(kept *[]openfeature.FlattenedContext) memprovider.InMemoryFlag {
 	return rule(func(evalCtx openfeature.FlattenedContext) (any, details) {
 		*kept = append(*kept, evalCtx)
@@ -57,7 +57,7 @@ func recording(kept *[]openfeature.FlattenedContext) memprovider.InMemoryFlag {
 	})
 }
 
-// newAPI returns an SDK that no other test sees.
+// newAPI returns a separate SDK instance, so tests do not share providers.
 func newAPI(t testing.TB, provider openfeature.FeatureProvider) *openfeature.EvaluationAPI {
 	t.Helper()
 	api := isolated.NewAPI()
@@ -70,7 +70,7 @@ func newClient(t *testing.T, set flags) *openfeature.Client {
 	return newAPI(t, memprovider.NewInMemoryProvider(set)).NewClient()
 }
 
-// byUser targets the user that the request names.
+// byUser uses the X-User header as the targeting key.
 func byUser(c fiber.Ctx) openfeature.EvaluationContext {
 	return openfeature.NewEvaluationContext(c.Get("X-User"), nil)
 }
@@ -91,8 +91,8 @@ func get(t *testing.T, app *fiber.App, path, user string) (int, string) {
 	return resp.StatusCode, string(body)
 }
 
-// The SDK takes any context.Context. c is one as well, but the SDK only finds the user in it because
-// New stores it under the SDK's own key. If an SDK update changes that lookup, "c" fails here.
+// c is a context.Context too, but the SDK only finds the user in it because New also stores the
+// evaluation context there, under the SDK's own key. If an SDK update changes that lookup, "c" fails.
 func TestTheSDKFindsTheUser(t *testing.T) {
 	t.Parallel()
 	provider := memprovider.NewInMemoryProvider(flags{
@@ -136,13 +136,13 @@ func TestTheSDKFindsTheUser(t *testing.T) {
 	}
 }
 
-// Each New adds to the one before, so a route can add what only it knows, such as a param.
+// Each New adds to the one before, so a route can add its own attributes, such as a param.
 func TestEvaluationContextsAddUp(t *testing.T) {
 	t.Parallel()
 	var kept []openfeature.FlattenedContext
 	client := newClient(t, flags{"beta": recording(&kept)})
 	app := fiber.New()
-	app.Use(func(c fiber.Ctx) error { // without New
+	app.Use(func(c fiber.Ctx) error { // set by hand, without New
 		evalCtx := openfeature.NewTargetlessEvaluationContext(map[string]any{"plan": "none", "region": "eu"})
 		c.SetContext(openfeature.WithTransactionContext(c.Context(), evalCtx))
 		return c.Next()
@@ -172,7 +172,7 @@ func TestEvaluationContextsAddUp(t *testing.T) {
 func TestTheMostSpecificEvaluationContextWins(t *testing.T) {
 	t.Parallel()
 	levels := []string{"SDK", "request", "client", "check"}
-	// from sets the attribute of its own level, and those of the levels that should replace it.
+	// from sets the attribute of its own level and of every level that should override it.
 	from := func(level int) openfeature.EvaluationContext {
 		attributes := map[string]any{}
 		for _, name := range levels[level:] {
@@ -201,11 +201,11 @@ func TestTheMostSpecificEvaluationContextWins(t *testing.T) {
 	require.Equal(t, []openfeature.FlattenedContext{
 		{openfeature.TargetingKey: "check", "SDK": "SDK", "request": "request", "client": "client", "check": "check"},
 	}, kept)
-	require.Equal(t, from(1), afterwards, "the next check starts without what was for this one")
+	require.Equal(t, from(1), afterwards, "the context of this check must not reach the next one")
 }
 
-// Providers keep what they are given, to report who saw which variant or as a cache key,
-// while Fiber uses the memory behind c.Get and c.Params again for the next request.
+// Providers keep what they get, to report who saw which variant or as a cache key, while Fiber
+// reuses the memory behind c.Get and c.Params for the next request.
 func TestAProviderCanKeepTheEvaluationContext(t *testing.T) {
 	t.Parallel()
 	type name string
@@ -246,7 +246,7 @@ func TestAProviderCanKeepTheEvaluationContext(t *testing.T) {
 			app.Get("/", fiberopenfeature.RequireFlag("beta", config))
 			handler := app.Handler()
 			users := []string{"ann", "bob"}
-			ctx := &fasthttp.RequestCtx{} // the server uses it again as well
+			ctx := &fasthttp.RequestCtx{} // the server reuses it too
 			for _, user := range users {
 				ctx.Request.Reset()
 				ctx.ResetUserValues()
@@ -264,8 +264,8 @@ func TestAProviderCanKeepTheEvaluationContext(t *testing.T) {
 	}
 }
 
-// Requests can share what the app returns, so the middleware must not change it. Only the race
-// detector sees a write, as it would not change the text.
+// Requests can share what the app returns, so the middleware must not write to it. A write would put
+// back the same text, so only the race detector can notice it.
 func TestRequestsCanShareAttributes(t *testing.T) {
 	t.Parallel()
 	shared := openfeature.NewEvaluationContext("ann", map[string]any{
@@ -352,7 +352,7 @@ func TestARouteCanNeedSeveralFlags(t *testing.T) {
 	}
 }
 
-// Providers also say why they chose a value. RequireFlag only looks at the value.
+// Providers also give a reason for each value. RequireFlag only looks at the value.
 func TestTheReasonDoesNotMatter(t *testing.T) {
 	t.Parallel()
 	for _, reason := range []openfeature.Reason{
@@ -406,7 +406,7 @@ func TestAClientCanUseTheProviderOfADomain(t *testing.T) {
 	require.Equal(t, fiber.StatusOK, status)
 }
 
-// eventfulProvider sends events, as providers do when they lose their vendor.
+// eventfulProvider sends events, as providers do when they lose the connection to their vendor.
 type eventfulProvider struct {
 	*memprovider.InMemoryProvider
 	events chan openfeature.Event
@@ -414,7 +414,7 @@ type eventfulProvider struct {
 
 func (p *eventfulProvider) EventChannel() <-chan openfeature.Event { return p.events }
 
-// The SDK keeps asking a provider that lost its vendor, because it may still have its flags.
+// The SDK still asks a provider that is stale or reports an error, because it may have kept its flags.
 func TestAProviderInTroubleStillDecides(t *testing.T) {
 	t.Parallel()
 	for state, event := range map[openfeature.State]openfeature.EventType{
@@ -443,7 +443,7 @@ func waitFor(t *testing.T, client *openfeature.Client, state openfeature.State) 
 	require.Eventually(t, func() bool { return client.State() == state }, 10*time.Second, time.Millisecond)
 }
 
-// startingProvider starts the way start does.
+// startingProvider calls start when the SDK initializes it, so a test can make that hang or fail.
 type startingProvider struct {
 	openfeature.NoopProvider
 	start func() error
@@ -502,7 +502,7 @@ func TestDefaultDecidesWhenThereIsNoValue(t *testing.T) {
 
 			status, body := get(t, app, "/closed", "ann")
 			require.Equal(t, fiber.StatusNotFound, status)
-			require.Equal(t, "Not Found", body, "without the provider's error")
+			require.Equal(t, "Not Found", body, "the provider's error must not reach the response")
 			status, _ = get(t, app, "/open", "ann")
 			require.Equal(t, fiber.StatusOK, status)
 
@@ -562,7 +562,8 @@ func TestNextSkipsTheFlag(t *testing.T) {
 
 type traceKey struct{}
 
-// recordingHook records what the SDK's hooks and providers get besides the evaluation context.
+// recordingHook records the trace and the hint that reach it, and returns err. The SDK gives
+// providers the same ctx.
 type recordingHook struct {
 	openfeature.UnimplementedHook
 	trace, hint any
@@ -610,7 +611,7 @@ func TestOptionsAreForTheirFlagOnly(t *testing.T) {
 	require.Equal(t, "unchanged", hook.hint)
 }
 
-// appendingClient is a client of the app's own that adds an option to every check.
+// appendingClient is a custom client that appends an option to every check.
 type appendingClient struct{ openfeature.IClient }
 
 func (a appendingClient) BooleanValue(ctx context.Context, flag string, defaultValue bool,
@@ -622,17 +623,17 @@ func (a appendingClient) BooleanValue(ctx context.Context, flag string, defaultV
 
 func TestWhatAClientAppendsStaysWithItsRequest(t *testing.T) {
 	t.Parallel()
-	options := make([]openfeature.Option, 0, 1) // append would not need a new array
+	options := make([]openfeature.Option, 0, 1) // has room, so append would write into it
 	app := fiber.New()
 	app.Get("/beta", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
 		Client:  appendingClient{newClient(t, flags{"beta": always(true)})},
 		Options: options,
 	}))
 	get(t, app, "/beta", "ann")
-	require.Nil(t, options[:1][0], "the array that all requests share")
+	require.Nil(t, options[:1][0], "a request wrote into the array that all of them share")
 }
 
-// An app can set its provider after its routes. No other test uses the SDK's global one.
+// An app can set its provider after its routes. This is the only test with the SDK's global one.
 func TestTheDefaultClientUsesTheGlobalProvider(t *testing.T) {
 	t.Parallel()
 	t.Cleanup(openfeature.Shutdown)
@@ -646,10 +647,10 @@ func TestTheDefaultClientUsesTheGlobalProvider(t *testing.T) {
 	}
 }
 
-// unused keeps the compiler from leaving out work whose result nothing else uses.
+// unused keeps the compiler from optimizing away a result that nothing else uses.
 var unused openfeature.EvaluationContext
 
-// "function only" is what the app's own function takes. The rest is what the middleware adds.
+// "function only" measures the app's own function. What the others take on top is the middleware.
 func BenchmarkOpenFeature(b *testing.B) {
 	evaluationContext := func(c fiber.Ctx) openfeature.EvaluationContext {
 		return openfeature.NewEvaluationContext(c.Get("X-User"), map[string]any{"plan": "pro", "country": c.Get("X-Country")})

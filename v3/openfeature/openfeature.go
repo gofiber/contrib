@@ -1,4 +1,5 @@
-// Package openfeature tells feature flags who a request is from, and puts routes behind flags.
+// Package openfeature adds feature flags to Fiber with the OpenFeature SDK. It tells every flag check
+// who the request is from, and puts routes behind flags.
 package openfeature
 
 import (
@@ -11,8 +12,8 @@ import (
 	"github.com/open-feature/go-sdk/openfeature"
 )
 
-// sdkKey is the key that the SDK looks up a request's evaluation context with. It is not
-// exported, but the SDK asks any context it is given for it.
+// sdkKey is the key under which the SDK looks up the evaluation context of a request. The SDK does
+// not export it, so keySpy catches it during a lookup.
 var sdkKey = func() any {
 	spy := keySpy{Context: context.Background()}
 	openfeature.TransactionContext(&spy)
@@ -31,8 +32,8 @@ func (s *keySpy) Value(key any) any {
 }
 
 // New returns a middleware that sets the evaluation context of a request, so every flag check
-// that gets c.Context() is for that request's user. If an earlier New already set one, it adds
-// to it. New panics if config has no EvaluationContext.
+// that gets c.Context() is for that request's user. If an earlier New has already set one, this
+// one adds to it. New panics if config has no EvaluationContext.
 func New(config Config) fiber.Handler {
 	if config.EvaluationContext == nil {
 		panic("openfeature middleware: EvaluationContext is required")
@@ -46,8 +47,8 @@ func New(config Config) fiber.Handler {
 		evalCtx := extend(openfeature.TransactionContext(c.Context()), config.EvaluationContext(c))
 		ctx := openfeature.WithTransactionContext(c.Context(), evalCtx)
 		c.SetContext(ctx)
-		// c is a context.Context too, but does not look into c.Context(). Without this, a check
-		// that gets c by mistake would leave out the user, without an error.
+		// c is a context.Context too, but it does not look into c.Context(). Without this line, a
+		// check that gets c by mistake would leave out the user and report no error.
 		c.Locals(sdkKey, ctx.Value(sdkKey))
 		return c.Next()
 	}
@@ -81,9 +82,8 @@ func RequireFlag(flag string, config ...FlagConfig) fiber.Handler {
 	}
 }
 
-// extend returns base with a copy of evalCtx on top. It has to copy because the strings may be views
-// of the request, whose memory Fiber uses again, while providers keep them: to report who saw which
-// variant, or as a cache key.
+// extend returns base with a copy of evalCtx on top. Strings from the request point to memory that
+// Fiber reuses, but providers keep them, to report who saw which variant or as a cache key.
 func extend(base, evalCtx openfeature.EvaluationContext) openfeature.EvaluationContext {
 	attributes := base.Attributes()
 	for name, value := range evalCtx.Attributes() {
@@ -98,8 +98,8 @@ func extend(base, evalCtx openfeature.EvaluationContext) openfeature.EvaluationC
 	return openfeature.NewEvaluationContext(strings.Clone(targetingKey), attributes)
 }
 
-// deepCopy copies a string, slice or map of any type, such as fiber.Map, and those in it.
-// Other values stay as they are.
+// deepCopy copies a string, slice or map of any type, such as fiber.Map, including the ones nested
+// in it. It returns other values unchanged.
 func deepCopy(v reflect.Value) reflect.Value {
 	switch v.Kind() {
 	case reflect.String:
