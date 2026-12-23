@@ -681,6 +681,76 @@ func TestIntervalDropsFailuresBetweenWindows(t *testing.T) {
 	require.Equal(t, circuitbreaker.StateOpen, cb.GetState(), "three failures inside one window still open the circuit")
 }
 
+func TestSuccessStartsTheFailureCountOver(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		interval time.Duration
+		want     circuitbreaker.State
+	}{
+		{"without Interval only failures in a row count", 0, circuitbreaker.StateClosed},
+		{"with Interval every failure of the window counts", time.Hour, circuitbreaker.StateOpen},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cb := circuitbreaker.New(circuitbreaker.Config{
+				FailureThreshold: 3,
+				Interval:         tc.interval,
+				Timeout:          time.Hour,
+			})
+			app := newApp(cb)
+
+			trip(t, app, 2)
+			get(t, app, "/ok")
+			trip(t, app, 1)
+			require.Equal(t, tc.want, cb.GetState())
+		})
+	}
+}
+
+func TestFailuresInARowOpenTheCircuitAfterASuccess(t *testing.T) {
+	t.Parallel()
+
+	cb := circuitbreaker.New(circuitbreaker.Config{FailureThreshold: 3, Timeout: time.Hour})
+	app := newApp(cb)
+
+	trip(t, app, 2)
+	get(t, app, "/ok")
+	get(t, app, "/missing")
+	trip(t, app, 2)
+	// A route miss is neutral, so it does not vouch for the dependency either.
+	get(t, app, "/missing")
+	require.Equal(t, circuitbreaker.StateClosed, cb.GetState())
+
+	trip(t, app, 1)
+	require.Equal(t, circuitbreaker.StateOpen, cb.GetState())
+}
+
+func TestStaleSuccessKeepsTheFailureCount(t *testing.T) {
+	t.Parallel()
+
+	cb := circuitbreaker.New(circuitbreaker.Config{FailureThreshold: 3, Timeout: time.Hour})
+	app := newApp(cb)
+	entered, release := make(chan struct{}), make(chan struct{})
+	free := releaser(t, release)
+	app.Get("/slow", func(c fiber.Ctx) error {
+		close(entered)
+		<-release
+		return c.SendString("OK")
+	})
+
+	slow := inBackground(app, "/slow")
+	awaitEntry(t, entered, "the slow request was never admitted")
+	cb.Reset()
+	trip(t, app, 2)
+	free()
+	slow.wait(t)
+
+	require.Equal(t, int64(2), cb.Metrics()["failures"])
+}
+
 func TestIntervalWindowIsNotDroppedEarly(t *testing.T) {
 	t.Parallel()
 
