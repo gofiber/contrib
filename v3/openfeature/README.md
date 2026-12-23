@@ -48,6 +48,8 @@ This package has the same name as the SDK's. Here it is imported as `fiberopenfe
 |:---------|:-----|:------------|:--------|
 | Next | `func(fiber.Ctx) bool` | Skips the check and lets the request through when it returns true. | `nil` |
 | Client | `openfeature.IClient` | Evaluates the flag. Set it to use the provider of a domain, for example `openfeature.NewClient("checkout")`. | `openfeature.NewDefaultClient()` |
+| EvaluationContext | `func(fiber.Ctx) openfeature.EvaluationContext` | Adds to what `New` has set, for this check only. Where both set the same, this one wins. | `nil` |
+| Options | `[]openfeature.Option` | Go to the SDK with this check: `openfeature.WithHooks`, once with all hooks, and `openfeature.WithHookHints`. | `nil` |
 | Default | `bool` | Used when the provider has no value for the flag. With `true`, the route stays open. | `false` |
 | Disabled | `fiber.Handler` | Answers a request whose flag is off. | Returns `fiber.ErrNotFound` |
 | ErrorHandler | `fiber.ErrorHandler` | Answers a request whose flag could not be evaluated. | `nil`, so `Default` decides |
@@ -106,20 +108,67 @@ func main() {
 }
 ```
 
-### Check a flag in a handler
+A route can need several flags: add a `RequireFlag` for each.
+
+### Read a flag in a handler
+
+`RequireFlag` is for on/off flags. In a handler, the SDK's client reads every kind of flag for the user that `New` set:
 
 ```go
 client := openfeature.NewDefaultClient()
+none := openfeature.EvaluationContext{}
 
-app.Get("/", func(c fiber.Ctx) error {
-	if client.Boolean(c.Context(), "new-home", false, openfeature.EvaluationContext{}) {
-		return c.SendString("new home page")
-	}
-	return c.SendString("home page")
+app.Get("/search", func(c fiber.Ctx) error {
+	ctx := c.Context()
+	return c.JSON(fiber.Map{
+		"newRanking": client.Boolean(ctx, "new-ranking", false, none),
+		"theme":      client.String(ctx, "theme", "light", none),
+		"pageSize":   client.Int(ctx, "page-size", 20, none),
+		"titleBoost": client.Float(ctx, "title-boost", 1.5, none),
+		"limits":     client.Object(ctx, "limits", nil, none),
+	})
 })
 ```
 
-The check is for the user that `New` set. The last argument can add attributes for this check only. They don't go through `New`, so copy strings from `c` there with `strings.Clone`.
+You get the third argument when the provider has no value. To see the error too, use for example `client.StringValue`, or `client.StringValueDetails` for the variant and the reason.
+
+The last argument can add attributes for this check only. They don't go through `New`, so copy strings from `c` there with `strings.Clone`.
+
+### Roll a flag out by company
+
+A rollout goes by the targeting key, usually the user's ID. A single flag can use another one:
+
+```go
+app.Get("/reports", fiberopenfeature.RequireFlag("new-reports", fiberopenfeature.FlagConfig{
+	// Everyone in a company gets the new reports at the same time.
+	EvaluationContext: func(c fiber.Ctx) openfeature.EvaluationContext {
+		return openfeature.NewEvaluationContext(fiber.Locals[string](c, "companyID"), nil)
+	},
+}), newReports)
+```
+
+### Include visitors who aren't signed in
+
+Without a targeting key, a provider can't tell visitors apart for a gradual rollout. Give them a random one:
+
+```go
+app.Use(fiberopenfeature.New(fiberopenfeature.Config{
+	EvaluationContext: func(c fiber.Ctx) openfeature.EvaluationContext {
+		if userID := fiber.Locals[string](c, "userID"); userID != "" {
+			return openfeature.NewEvaluationContext(userID, nil)
+		}
+		id := c.Cookies("visitor")
+		if id == "" {
+			id = utils.UUIDv4()
+			c.Cookie(&fiber.Cookie{Name: "visitor", Value: id, MaxAge: 365 * 24 * 60 * 60, HTTPOnly: true, Secure: true})
+		}
+		// With the prefix, a changed cookie can't pass for a user's ID.
+		return openfeature.NewEvaluationContext("visitor-"+id, nil)
+	},
+}))
+```
+
+`utils` is `github.com/gofiber/utils/v2`. Visitors can change the cookie until they get the variant they want, so don't rely on a flag to keep someone out.
 
 ### Find out why a route is closed
 
@@ -130,6 +179,19 @@ openfeature.AddHooks(hooks.NewLoggingHook(false, slog.Default()))
 ```
 
 `hooks` is `github.com/open-feature/go-sdk/openfeature/hooks`. With `true`, it logs the evaluation context as well.
+
+## OpenFeature features
+
+| Feature | With Fiber |
+|:--------|:-----------|
+| Targeting | `New` sets the evaluation context of the request, and `FlagConfig.EvaluationContext` that of one check. What is the same for every request, such as the region, can go into `openfeature.SetEvaluationContext`. If several set the same attribute, a hook wins, then the check, the client, the request and the SDK. |
+| Flag types | `RequireFlag` takes on/off flags. [Handlers can read every type](#read-a-flag-in-a-handler). |
+| Domains | Set `FlagConfig.Client` to `openfeature.NewClient("checkout")`. |
+| Hooks | Add them to every check with `openfeature.AddHooks`, to those of a client with `client.AddHooks`, or to one `RequireFlag` with `Options`. |
+| Tracking | Call `client.Track` with `c.Context()`, and the event belongs to the user of the request. Providers keep its name and details, so copy strings from `c` there with `strings.Clone`. |
+| Provider states | Until the provider is ready, and after a fatal error, `Default` decides. A provider that is stale or reports an error is still asked, as it may have kept its flags. |
+| Events | Use `openfeature.AddHandler`, for example to log when the provider loses its vendor. |
+| Shutdown | Call `openfeature.Shutdown` from `app.Hooks().OnPostShutdown`, so that the provider can send what it still holds. The app has to stop gracefully, for example with `ListenConfig.GracefulContext`. |
 
 ## How it works
 
@@ -144,7 +206,6 @@ openfeature.AddHooks(hooks.NewLoggingHook(false, slog.Default()))
 ### What the provider gets
 
 - The provider gets everything that `EvaluationContext` returns, and may send it to the vendor. The middleware adds nothing, so an email or IP address only leaves your app if you add it.
-- Give anonymous visitors a targeting key too, such as a random ID from a cookie. Providers may need it to decide who is part of a gradual rollout.
 - You can return values from `c` as they are. The middleware copies strings, also those in slices and maps, because providers may keep them after the request, for example to report who saw which variant. Copy others yourself, such as strings in a struct, with `strings.Clone`.
 
 ### When the provider has no value
@@ -167,4 +228,4 @@ openfeature.AddHooks(hooks.NewLoggingHook(false, slog.Default()))
 
 ### Cost
 
-With two attributes, `New` adds about 1.2 µs and 14 allocations to a request, not counting your own function. `RequireFlag` adds about 1.3 µs and 10 allocations with the in-memory provider.
+With two attributes, `New` adds about 0.8 µs and 12 allocations to a request, not counting your own function. `RequireFlag` adds about 1.2 µs and 10 allocations with the in-memory provider.
