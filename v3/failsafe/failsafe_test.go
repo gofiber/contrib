@@ -23,6 +23,7 @@ import (
 	"github.com/gofiber/contrib/v3/failsafe"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -489,4 +490,60 @@ func TestManyRequestsAtOnce(t *testing.T) {
 	for range 4 {
 		require.True(t, slots.TryAcquirePermit())
 	}
+}
+
+// timeout.New answers and leaves the handler running, so c is no longer the middleware's to touch.
+func TestAHandlerThatOutlivesItsTimeout(t *testing.T) {
+	t.Parallel()
+	for name, between := range map[string]fiber.Handler{
+		"directly inside":          func(c fiber.Ctx) error { return c.Next() },
+		"behind a swallowed error": func(c fiber.Ctx) error { _ = c.Next(); return nil },
+		"let through by OnReject":  failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), OnReject: letThrough}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			breaker := newBreaker(100)
+			limiter := quickLearner()
+			answered, done := make(chan struct{}), make(chan struct{})
+			app := fiber.New()
+			app.Use(failsafe.New(failsafe.Config{AdaptiveLimiter: limiter, CircuitBreaker: breaker}), between)
+			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+				defer close(done)
+				for i := 0; ; i++ {
+					select {
+					case <-answered:
+						return nil
+					default: // still using the request
+						c.Status(fiber.StatusOK)
+						c.Locals(i, i)
+						c.Locals(i - 1)
+					}
+				}
+			}, timeout.Config{Timeout: time.Millisecond}))
+			status, _ := get(t, app, "/")
+			close(answered)
+			<-done
+			require.Equal(t, fiber.StatusServiceUnavailable, status)
+			require.Equal(t, uint(1), breaker.Metrics().Failures())
+			require.Equal(t, 100, limiter.Limit())
+		})
+	}
+}
+
+// Added before failsafe, timeout.New leaves the slot with the handler until it is really done.
+func TestTimeoutOutsideKeepsTheSlotWithTheHandler(t *testing.T) {
+	t.Parallel()
+	slots := bulkhead.New[any](1)
+	breaker := newBreaker(100)
+	release := make(chan struct{})
+	app := fiber.New()
+	app.Use(timeout.New(func(c fiber.Ctx) error { return c.Next() }, timeout.Config{Timeout: 50 * time.Millisecond}))
+	app.Use(failsafe.New(failsafe.Config{Bulkhead: slots, CircuitBreaker: breaker}))
+	app.Get("/", func(fiber.Ctx) error { <-release; return nil })
+	status, _ := get(t, app, "/")
+	require.Equal(t, fiber.StatusServiceUnavailable, status)
+	require.False(t, slots.TryAcquirePermit(), "the handler still runs")
+	close(release)
+	require.NoError(t, slots.AcquirePermit(t.Context()))
+	require.Equal(t, uint(1), breaker.Metrics().Failures(), "it answered too late")
 }
