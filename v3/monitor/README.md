@@ -224,12 +224,14 @@ replace alerting.
   dashed line marks a restart, or a reading from another process.
 - Latency percentiles are upper bounds, because durations are counted in
   buckets. `≤25 ms` means that the percentile is 25 ms or less.
-- **Save history**, beside the time windows, downloads every reading that the page
-  has kept. **Copy JSON**, above the details, copies the snapshot of the moment in
+- **Save history**, beside the time windows, downloads the readings that the page
+  keeps. **Copy JSON**, above the details, copies the snapshot of the moment in
   view.
 
 Readings start when the page opens, stay in its browser tab, and are gone after a
-reload.
+reload. The page keeps what its longest time window shows, which is 15 minutes
+unless `Refresh` is above 3 seconds. Save the history of an incident before it
+leaves that window.
 
 With several processes behind one address, such as Fiber's prefork mode or a
 load balancer, each poll can reach another process, and every process counts on
@@ -320,9 +322,10 @@ configured refresh TTL, which starts when a collection finishes.
 The dashboard stops polling while it is paused or its browser tab is hidden, and
 polls again as soon as it is used again, so a forgotten tab does not keep
 triggering collections. A snapshot request that takes longer than the refresh
-interval, or 10 seconds if that is longer, is aborted. While the server does not
-answer, the header says why, the last readings are dimmed, and **Retry now** asks
-again at once. The header also says when a cache keeps answering with the same
+interval is aborted, but never before 10 seconds and always after 30. While the
+server does not answer, the header says why, the last readings are dimmed, and
+**Retry now** asks again at once. The header then stays at least as serious as it
+was at the last reading. It also says when a cache keeps answering with the same
 snapshot. When a snapshot is partial, the header names the metric groups that
 could not be collected. Disk details never expose the filesystem path,
 mountpoint, or device name.
@@ -363,8 +366,10 @@ filesystem paths, or device names.
   dependency. Its script and its styles are inline, so an app that sends a
   `Content-Security-Policy` header has to allow `'unsafe-inline'` for `script-src`
   and `style-src` on this route. Otherwise the page stays at "Connecting".
-- It follows the browser color scheme until the other theme is chosen on the
-  page, and remembers that choice. Switching back follows the browser again.
+- It has a light and a dark theme. It follows the color scheme of the browser
+  until the other theme is chosen on the page. That choice is remembered and
+  applies to all open tabs of the monitor, and switching back follows the browser
+  again. Prints are always light.
 - It works with a keyboard and with assistive technologies: arrow keys move the
   slider from reading to reading, every chart describes its latest, lowest, and
   highest values and those of the selected moment, and changes of the checks are

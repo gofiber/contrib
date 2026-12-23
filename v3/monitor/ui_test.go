@@ -232,7 +232,7 @@ func TestDashboardPollingLifecycle(t *testing.T) {
 	pageHTML := renderFullDashboard(t)
 
 	for _, contract := range []string{
-		`const REQUEST_TIMEOUT_MS = Math.max(REFRESH_MS, 10000);`,
+		`const REQUEST_TIMEOUT_MS = Math.min(Math.max(REFRESH_MS, 10000), 30000);`,
 		`const controller = pending = new AbortController();`,
 		`window.clearTimeout(timeout);`,
 		`if (pending) return;`,
@@ -306,13 +306,17 @@ func TestDashboardVerdictStaysWithinTheData(t *testing.T) {
 		`" of the last " + total + " readings failed"`,
 		// The first rates can cover hours that nobody watched, and the counters of
 		// two processes have nothing to do with each other.
-		`"the 5xx check needs another reading"`,
+		`"5xx needs another reading"`,
 		`"several processes answer in turn, so readings switch between them"`,
 		// A cache that repeats one snapshot is not a live service.
 		`"No new readings"`,
 		`"stale data"`,
 		// A held moment that the charts no longer show is not marked in them.
 		`"before this window"`,
+		// A failed poll never makes an incident look less serious.
+		`Math.max(own, ...problems.map((problem) => problem.level))`,
+		// The page keeps the longest time window, and says so.
+		`"Save the readings of the last "`,
 		// Readings that stopped are not shown as current ones.
 		`"Checks at the last reading"`,
 		`"First reading at "`,
@@ -368,6 +372,27 @@ func TestDashboardPreferences(t *testing.T) {
 	head, _, found := strings.Cut(pageHTML, "</head>")
 	require.True(t, found)
 	assert.Contains(t, head, `localStorage.getItem("monitor.theme")`)
+	// A choice in another tab counts too, and nothing fades from one theme to
+	// the other, because text cannot be read in between.
+	assert.Contains(t, pageHTML, `window.addEventListener("storage"`)
+	assert.Contains(t, pageHTML, `[data-switching] * { transition: none !important; }`)
+
+	_, dark, found := strings.Cut(head, `:root[data-theme="dark"] {`)
+	require.True(t, found)
+	dark, _, _ = strings.Cut(dark, "}")
+	// The bar of the browser starts in the color of the header in both themes.
+	assert.Contains(t, head, `media="(prefers-color-scheme: light)" content="#475860"`)
+	assert.Contains(t, head, `--roof-idle: #475860;`)
+	assert.Contains(t, head, `media="(prefers-color-scheme: dark)" content="#303d42"`)
+	assert.Contains(t, dark, `--roof-idle: #303d42;`)
+	// Without JavaScript the page follows the system, in the colors of the dark theme.
+	_, fallback, found := strings.Cut(head, `<noscript>`)
+	require.True(t, found)
+	tokens := regexp.MustCompile(`--[a-z0-9-]+: #[0-9a-f]{6};`).FindAllString(fallback, -1)
+	assert.NotEmpty(t, tokens)
+	for _, token := range tokens {
+		assert.Contains(t, dark, token)
+	}
 }
 
 // Both themes keep WCAG AA contrast: 4.5:1 for text, 3:1 for chart marks.

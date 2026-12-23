@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#475860">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#475860">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#303d42">
   <meta name="description" content="{{.Description}}">
   <title>{{.Title}}</title>
   <link rel="icon" href="{{.FaviconURL}}">
@@ -17,6 +18,10 @@
         theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
       }
       document.documentElement.dataset.theme = theme;
+      // The bar of the browser follows a saved theme too.
+      const bars = [...document.querySelectorAll("meta[name=theme-color]")];
+      const { content } = bars[theme === "dark" ? 1 : 0];
+      bars.forEach((bar) => { bar.content = content; });
     })();
   </script>
   <style>
@@ -109,6 +114,9 @@
 
     [hidden] { display: none !important; }
 
+    /* Controls fade when they are used, but a new theme applies to everything at once. */
+    [data-switching] * { transition: none !important; }
+
     html {
       -webkit-text-size-adjust: 100%;
       text-size-adjust: 100%;
@@ -139,6 +147,8 @@
     ul { list-style: none; }
 
     ::selection { background: var(--deep); color: var(--surface); }
+    .roof ::selection { background: var(--on-roof); color: var(--on-roof-warning); }
+    .roof[data-level="warning"] ::selection { background: var(--on-roof-warning); color: var(--on-roof); }
 
     :focus-visible { outline: 2px solid var(--middle); outline-offset: 2px; }
 
@@ -190,6 +200,7 @@
 
     /* ---------- Roof ---------- */
 
+    /* Its colors change at once, because light text that fades to dark cannot be read in between. */
     .roof {
       display: grid;
       grid-template-columns: calc(var(--gutter) - var(--pad)) minmax(0, 1fr) auto;
@@ -198,7 +209,6 @@
       padding: .5625rem var(--pad);
       background: var(--roof-ok);
       color: var(--on-roof);
-      transition: background-color .25s, color .25s;
     }
 
     .roof[data-level="idle"] { background: var(--roof-idle); }
@@ -215,7 +225,7 @@
     .roof__verdict .button { min-width: 7rem; margin-left: .75rem; }
     .verdict { font-size: var(--text-verdict); font-weight: 650; line-height: 1.2; letter-spacing: -.012em; overflow-wrap: anywhere; text-wrap: balance; }
     .verdict__detail { display: flex; align-items: center; gap: .5rem; margin-top: .125rem; }
-    .verdict__detail span:last-child { opacity: .86; }
+    .verdict__detail span:last-child { opacity: .86; text-wrap: balance; }
 
     /* The pulse is a second dot, because growing and fading cost no painting. */
     .beat { position: relative; flex: none; width: .4375rem; height: .4375rem; }
@@ -571,8 +581,8 @@
     /* The head is high enough for this second line. */
     .details__event { flex-basis: 100%; line-height: 1.25; }
     /* The hint and the way back share one slot, so that nothing moves between the two. */
-    .details__slot { display: flex; align-items: flex-start; gap: .75rem; min-height: 2.125rem; }
-    .details__slot p { color: var(--ink-3); text-wrap: pretty; }
+    .details__slot { display: flex; flex-wrap: wrap; align-items: flex-start; gap: .5rem .75rem; min-height: 2.125rem; }
+    .details__slot p { flex: 1 1 8rem; color: var(--ink-3); text-wrap: pretty; }
     .details__slot #copy { margin-left: auto; }
     .details__body { columns: 16rem auto; column-gap: 2.5rem; }
 
@@ -679,14 +689,19 @@
       .details__head { position: static; }
     }
 
+    /* Beside the name and the controls the verdict has too little room here, so it takes a line of its own. */
+    @media screen and (max-width: 68.74rem) {
+      .roof { display: flex; flex-wrap: wrap; align-items: start; gap: .5rem .75rem; reading-flow: flex-visual; }
+      .roof__name { flex: 1 1 8rem; padding-right: 0; }
+      .roof__controls { padding-left: 0; }
+      .roof__verdict { flex: 1 0 100%; order: 1; }
+    }
+
     @media screen and (max-width: 45rem) {
       :root { --gutter: 1rem; --ruler: 2.5rem; --lane: auto; --pad: 1rem; --thumb-bottom: .25rem; --text-reading: 1rem; }
 
-      /* Larger text takes another line instead of the space of its neighbor. */
-      .roof { display: flex; flex-wrap: wrap; align-items: start; gap: .75rem; padding: .75rem var(--pad); reading-flow: flex-visual; }
-      .roof__name { flex: 1 1 8rem; padding-right: 0; }
-      .roof__controls { padding-left: 0; }
-      .roof__verdict { display: grid; flex: 1 0 100%; grid-template-columns: auto minmax(0, 1fr); order: 1; }
+      .roof { gap: .75rem; padding: .75rem var(--pad); }
+      .roof__verdict { display: grid; grid-template-columns: auto minmax(0, 1fr); }
       .roof__verdict .button { grid-column: 2; justify-self: start; margin: 0; }
 
       /* Only the time track stays in view, the row above it scrolls away. */
@@ -762,10 +777,11 @@
     /* Values stand below their names, and the verdict below its icon. */
     @media screen and (max-width: 16rem) {
       .roof__verdict { grid-template-columns: minmax(0, 1fr); }
-      .roof__verdict .button { grid-column: auto; max-width: 100%; white-space: normal; }
-      .details__slot, .rows > div { flex-wrap: wrap; }
+      .roof__verdict .button { grid-column: auto; }
+      .button { max-width: 100%; white-space: normal; }
+      .rows > div { flex-wrap: wrap; row-gap: 0; }
       .rows dd { margin-left: auto; white-space: normal; }
-      .rows .row--share { grid-template-columns: auto minmax(0, 1fr); }
+      .rows .row--share { grid-template-columns: auto minmax(0, 1fr); row-gap: 0; }
       .rows .row--share dt { grid-column: 1 / -1; }
       .checks li { grid-template-columns: auto minmax(0, 1fr) auto; }
       .checks span { grid-column: 2 / -1; }
@@ -841,7 +857,16 @@
       .ruler__now:disabled { border-color: Canvas; }
     }
   </style>
-  <noscript><style>.roof__verdict, .roof__controls, .work, .details { display: none; }</style></noscript>
+  <noscript>
+    <style>
+      .roof__verdict, .roof__controls, .work, .details { display: none; }
+
+      /* The script chooses the theme, so without it the few colors that remain come from here. */
+      @media screen and (prefers-color-scheme: dark) {
+        :root { color-scheme: dark; --ground: #09161b; --ink: #e4eff2; --ink-3: #87999f; --line: #273840; --roof-idle: #303d42; }
+      }
+    </style>
+  </noscript>
 </head>
 <body>
   <svg width="0" height="0" hidden aria-hidden="true">
@@ -892,7 +917,7 @@
               <label><input type="radio" name="window"><span></span></label>
               <label><input type="radio" name="window"><span></span></label>
             </fieldset>
-            <button type="button" class="button button--small" id="download" title="Save every reading of this page as JSON" disabled>Save history</button>
+            <button type="button" class="button button--small" id="download" title="Save the readings as JSON" disabled>Save history</button>
           </div>
           <div class="ruler__bar">
             <div class="ruler__track" id="track">
@@ -1157,7 +1182,7 @@
             <div><dt>Round trip</dt><dd id="detail-response-time"></dd></div>
             <div><dt>Readings kept</dt><dd id="detail-history-kept"></dd></div>
           </dl>
-          <p class="details__note">Readings start when the page opens and stay in this tab.{{if .RecordsHTTP}} Latency values are upper bounds, because durations are counted in buckets.{{end}}</p>
+          <p class="details__note">Readings start when the page opens, and this tab keeps the last <span id="history-span"></span> of them.{{if .RecordsHTTP}} Latency values are upper bounds, because durations are counted in buckets.{{end}}</p>
         </section>
       </div>
     </aside>
@@ -1174,8 +1199,9 @@
     const RECORDS_HTTP = {{.RecordsHTTP}};
     const GC_PAUSES = {{.GCPauses}};
     const PID = {{.PID}};
-    const REQUEST_TIMEOUT_MS = Math.max(REFRESH_MS, 10000);
-    const LATE_MS = Math.min(REQUEST_TIMEOUT_MS / 2, 2 * REFRESH_MS);
+    // A slow collection can take as long as a refresh, but a server that hangs must show soon.
+    const REQUEST_TIMEOUT_MS = Math.min(Math.max(REFRESH_MS, 10000), 30000);
+    const LATE_MS = Math.min(2 * REFRESH_MS, 5000);
     const RETRY_MS = 600;
 
     const MINUTE = 60000;
@@ -1400,6 +1426,7 @@
       },
       {
         id: "cpu", title: "CPU as a share of all cores", axis: percentAxis, format: formatPercent,
+        empty: "No CPU data from this host",
         series: [
           { id: "process-cpu", name: "process", spoken: "process CPU", color: "primary", wash: true, read: path("process.cpu_percent") },
           { id: "host-cpu", name: "host", color: "context", read: path("system.cpu_percent") }
@@ -2593,11 +2620,16 @@
         const level = LEVELS[problemsOf(newest)[0].level];
         state = { level, icon: level, title: verdictOf(newest), detail: failure.title + ", trying again", live: false, spoken: spokenProblems(newest) };
       } else if (failure) {
-        // A session that has ended says nothing about the service.
-        const level = !failure.signedOut && (failure.count > 2 || !newest) ? "critical" : "warning";
+        // A session that has ended says nothing about the service. But whatever
+        // fails, the service is not known to be better than at the last reading.
+        const problems = newest ? problemsOf(newest) : [];
+        const own = !failure.signedOut && (failure.count > 2 || !newest) ? 2 : 1;
+        const level = LEVELS[Math.max(own, ...problems.map((problem) => problem.level))];
+        const last = !newest ? "" : problems.length ? "Last reading at " + formatTime(newest.time) + ": " + lowerFirst(verdictOf(newest)) + "." :
+          "Charts stop at " + formatTime(newest.time) + ".";
         state = {
           level, icon: level, title: failure.title, live: false, spoken: failure.title,
-          detail: [failure.advice, newest ? "Charts stop at " + formatTime(newest.time) + "." : "", failure.signedOut ? "" : "Trying again every " + formatInterval(failure.every) + "."].filter(Boolean).join(" ")
+          detail: [failure.advice, last, failure.signedOut ? "" : "Trying again every " + formatInterval(failure.every) + "."].filter(Boolean).join(" ")
         };
       } else if (newest) {
         const problems = problemsOf(newest);
@@ -2615,7 +2647,7 @@
         else if (restarts.length) notes.push("restarted " + (repeats > 1 ? repeats + " times in the " + LAST_SPAN : "at " + formatTime(bootOf(restarts.at(-1)))));
         else if (failures.value && !failures.level) notes.push(failuresOf(failures));
         if (!RECORDS_HTTP) notes.push("HTTP traffic is not recorded");
-        else if (responding.pending && !waiting) notes.push("the 5xx check needs another reading");
+        else if (responding.pending && !waiting) notes.push("5xx needs another reading");
         else if (responding.total === 0) notes.push("no responses in the " + responding.label);
         else if (responding.level > responding.own && shareOfErrors(newest) !== null) notes.push(formatPercent(shareOfErrors(newest)) + " in the latest reading");
         if (errors.length) notes.push("no data for " + listFormat.format(errors.map((name) => COLLECTORS[name] || name)));
@@ -2656,8 +2688,8 @@
 
     // Browsers on phones extend the color of the roof to their own bars.
     function tintBrowser() {
-      document.querySelector("meta[name=theme-color]").content =
-        window.getComputedStyle(page).getPropertyValue("--roof-" + roof.dataset.level).trim();
+      const color = window.getComputedStyle(page).getPropertyValue("--roof-" + roof.dataset.level).trim();
+      document.querySelectorAll("meta[name=theme-color]").forEach((bar) => { bar.content = color; });
     }
 
     /* ---------- Polling ---------- */
@@ -2834,29 +2866,41 @@
 
     const systemTheme = () => darkScheme.matches ? "dark" : "light";
 
-    function applyTheme(theme) {
-      page.dataset.theme = theme;
+    // The theme that was chosen here or in another tab. Without one the page follows the system.
+    let chosen = storageGet("monitor.theme");
+
+    function applyTheme() {
+      const theme = chosen === "light" || chosen === "dark" ? chosen : systemTheme();
       const other = theme === "dark" ? "light" : "dark";
+      page.dataset.switching = "";
+      page.dataset.theme = theme;
+      tintBrowser(); // Reading a color applies the theme before controls can fade again.
+      delete page.dataset.switching;
       byId("theme-icon").setAttribute("href", theme === "dark" ? "#icon-sun" : "#icon-moon");
       byId("theme").setAttribute("aria-label", "Use the " + other + " theme");
       byId("theme").title = "Use the " + other + " theme";
-      tintBrowser();
     }
 
     byId("theme").addEventListener("click", () => {
       const theme = page.dataset.theme === "dark" ? "light" : "dark";
       // Choosing the theme of the system goes back to following the system.
-      storageSet("monitor.theme", theme === systemTheme() ? null : theme);
-      applyTheme(theme);
+      chosen = theme === systemTheme() ? null : theme;
+      storageSet("monitor.theme", chosen);
+      applyTheme();
     });
 
-    darkScheme.addEventListener("change", () => {
-      if (!["light", "dark"].includes(storageGet("monitor.theme"))) applyTheme(systemTheme());
+    darkScheme.addEventListener("change", applyTheme);
+    window.addEventListener("storage", () => {
+      chosen = storageGet("monitor.theme");
+      applyTheme();
     });
 
     function setupWindows() {
       const saved = Number(storageGet("monitor.window"));
       windowMS = WINDOWS.includes(saved) ? saved : WINDOWS[1];
+      const kept = formatSpan(WINDOWS[2]);
+      byId("download").title = "Save the readings of the last " + kept + " as JSON";
+      setText(byId("history-span"), kept);
       document.querySelectorAll("input[name=window]").forEach((input, index) => {
         input.value = String(WINDOWS[index]);
         input.checked = WINDOWS[index] === windowMS;
@@ -2928,7 +2972,7 @@
     names.append(breakNames);
     lanes[0].plot.append(names);
     setupWindows();
-    applyTheme(page.dataset.theme);
+    applyTheme();
     renderNow();
     renderDetails();
     renderState();
