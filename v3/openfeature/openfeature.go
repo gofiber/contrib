@@ -64,7 +64,11 @@ func RequireFlag(flag string, config ...FlagConfig) fiber.Handler {
 			return c.Next()
 		}
 
-		on, err := cfg.Client.BooleanValue(c.Context(), flag, cfg.Default, openfeature.EvaluationContext{})
+		var evalCtx openfeature.EvaluationContext
+		if cfg.EvaluationContext != nil {
+			evalCtx = detach(cfg.EvaluationContext(c))
+		}
+		on, err := cfg.Client.BooleanValue(c.Context(), flag, cfg.Default, evalCtx, cfg.Options...)
 		if err != nil && cfg.ErrorHandler != nil {
 			return cfg.ErrorHandler(c, err)
 		}

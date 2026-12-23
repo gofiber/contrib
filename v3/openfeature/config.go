@@ -1,6 +1,8 @@
 package openfeature
 
 import (
+	"slices"
+
 	"github.com/gofiber/fiber/v3"
 	"github.com/open-feature/go-sdk/openfeature"
 )
@@ -35,6 +37,19 @@ type FlagConfig struct {
 	// Optional. Default: openfeature.NewDefaultClient()
 	Client openfeature.IClient
 
+	// EvaluationContext adds to what New has set, for this check only. Where both set the same, this
+	// one wins, for example with a company's ID as the targeting key, to roll the flag out by
+	// company. As in Config, the provider gets all of it, and strings are copied.
+	//
+	// Optional. Default: nil
+	EvaluationContext func(c fiber.Ctx) openfeature.EvaluationContext
+
+	// Options go to the SDK with this check: openfeature.WithHooks, once with all hooks because a
+	// second one would replace the first, and openfeature.WithHookHints.
+	//
+	// Optional. Default: nil
+	Options []openfeature.Option
+
 	// Default is used when the provider has no value for the flag: it fails, is not set or not
 	// ready yet, does not know the flag, or has it disabled. With true, the route stays open.
 	//
@@ -64,5 +79,6 @@ func flagConfigDefault(config ...FlagConfig) FlagConfig {
 	if cfg.Disabled == nil {
 		cfg.Disabled = func(fiber.Ctx) error { return fiber.ErrNotFound }
 	}
+	cfg.Options = slices.Clip(cfg.Options) // so a Client that appends to them gets a new array
 	return cfg
 }

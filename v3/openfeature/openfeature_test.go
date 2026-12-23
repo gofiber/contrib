@@ -2,6 +2,7 @@ package openfeature_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http/httptest"
 	"sync"
@@ -17,25 +18,56 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+type (
+	flags   = map[string]memprovider.InMemoryFlag
+	details = openfeature.ProviderResolutionDetail
+)
+
 // rule makes a flag whose value depends on the evaluation context.
-func rule(isOn func(evalCtx openfeature.FlattenedContext) bool) memprovider.InMemoryFlag {
-	evaluate := func(_ memprovider.InMemoryFlag, evalCtx openfeature.FlattenedContext) (any, openfeature.ProviderResolutionDetail) {
-		return isOn(evalCtx), openfeature.ProviderResolutionDetail{Reason: openfeature.TargetingMatchReason}
+func rule(evaluate func(evalCtx openfeature.FlattenedContext) (any, details)) memprovider.InMemoryFlag {
+	evaluator := func(_ memprovider.InMemoryFlag, evalCtx openfeature.FlattenedContext) (any, details) {
+		return evaluate(evalCtx)
 	}
-	return memprovider.InMemoryFlag{State: memprovider.Enabled, ContextEvaluator: &evaluate}
+	return memprovider.InMemoryFlag{State: memprovider.Enabled, ContextEvaluator: &evaluator}
 }
 
-// onlyAnn is a flag that is on for ann and off for everyone else.
-func onlyAnn() memprovider.InMemoryFlag {
-	return rule(func(evalCtx openfeature.FlattenedContext) bool { return evalCtx[openfeature.TargetingKey] == "ann" })
+// forAnn is a flag with one value for ann and another for everyone else.
+func forAnn(ann, others any) memprovider.InMemoryFlag {
+	return rule(func(evalCtx openfeature.FlattenedContext) (any, details) {
+		if evalCtx[openfeature.TargetingKey] == "ann" {
+			return ann, details{}
+		}
+		return others, details{}
+	})
 }
 
-// newClient returns a client whose provider no other test sees.
-func newClient(t *testing.T, flags map[string]memprovider.InMemoryFlag) *openfeature.Client {
+func onlyAnn() memprovider.InMemoryFlag         { return forAnn(true, false) }
+func always(value any) memprovider.InMemoryFlag { return forAnn(value, value) }
+
+// failing is a flag that its provider cannot evaluate.
+func failing(err openfeature.ResolutionError) memprovider.InMemoryFlag {
+	return rule(func(openfeature.FlattenedContext) (any, details) { return true, details{ResolutionError: err} })
+}
+
+// recording is a flag that keeps what it is given.
+func recording(kept *[]openfeature.FlattenedContext) memprovider.InMemoryFlag {
+	return rule(func(evalCtx openfeature.FlattenedContext) (any, details) {
+		*kept = append(*kept, evalCtx)
+		return true, details{}
+	})
+}
+
+// newAPI returns an SDK that no other test sees.
+func newAPI(t testing.TB, provider openfeature.FeatureProvider) *openfeature.EvaluationAPI {
 	t.Helper()
 	api := isolated.NewAPI()
-	require.NoError(t, api.SetProviderAndWait(t.Context(), memprovider.NewInMemoryProvider(flags)))
-	return api.NewClient()
+	require.NoError(t, api.SetProviderAndWait(t.Context(), provider))
+	return api
+}
+
+func newClient(t *testing.T, set flags) *openfeature.Client {
+	t.Helper()
+	return newAPI(t, memprovider.NewInMemoryProvider(set)).NewClient()
 }
 
 // byUser targets the user that the request names.
@@ -61,28 +93,45 @@ func get(t *testing.T, app *fiber.App, path, user string) (int, string) {
 
 // The SDK takes any context.Context. c is one as well, but the SDK only finds the user in it because
 // New stores it under the SDK's own key. If an SDK update changes that lookup, "c" fails here.
-func TestFlagChecksFindTheUser(t *testing.T) {
+func TestTheSDKFindsTheUser(t *testing.T) {
 	t.Parallel()
-	client := newClient(t, map[string]memprovider.InMemoryFlag{"beta": onlyAnn()})
+	provider := memprovider.NewInMemoryProvider(flags{
+		"beta":      onlyAnn(),
+		"theme":     forAnn("dark", "light"),
+		"page-size": forAnn(50, 20),
+		"ratio":     forAnn(0.5, 0.1),
+		"limits":    forAnn(fiber.Map{"rps": 100}, fiber.Map{"rps": 10}),
+	})
+	client := newAPI(t, provider).NewClient()
+	useSDK := func(c fiber.Ctx, ctx context.Context) error {
+		none := openfeature.EvaluationContext{}
+		client.Track(ctx, c.Route().Path, none, openfeature.NewTrackingEventDetails(1))
+		return c.JSON([]any{
+			client.Boolean(ctx, "beta", false, none),
+			client.String(ctx, "theme", "", none),
+			client.Int(ctx, "page-size", 0, none),
+			client.Float(ctx, "ratio", 0, none),
+			client.Object(ctx, "limits", nil, none),
+		})
+	}
 	app := fiber.New()
-	app.Use(fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: byUser}))
-	app.Get("/c.Context()", func(c fiber.Ctx) error {
-		on, err := client.BooleanValue(c.Context(), "beta", false, openfeature.EvaluationContext{})
-		require.NoError(t, err)
-		return c.JSON(on)
-	})
-	app.Get("/c", func(c fiber.Ctx) error {
-		on, err := client.BooleanValue(c, "beta", false, openfeature.EvaluationContext{})
-		require.NoError(t, err)
-		return c.JSON(on)
-	})
+	app.Use(fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: func(c fiber.Ctx) openfeature.EvaluationContext {
+		return openfeature.NewEvaluationContext(c.Get("X-User"), map[string]any{"user": c.Get("X-User")})
+	}}))
+	app.Get("/c.Context()", func(c fiber.Ctx) error { return useSDK(c, c.Context()) })
+	app.Get("/c", func(c fiber.Ctx) error { return useSDK(c, c) })
 	for _, passed := range []string{"c.Context()", "c"} {
 		t.Run(passed, func(t *testing.T) {
 			t.Parallel()
-			_, on := get(t, app, "/"+passed, "ann")
-			require.Equal(t, "true", on, "ann")
-			_, on = get(t, app, "/"+passed, "bob")
-			require.Equal(t, "false", on, "bob")
+			_, values := get(t, app, "/"+passed, "ann")
+			require.Equal(t, `[true,"dark",50,0.5,{"rps":100}]`, values)
+			_, values = get(t, app, "/"+passed, "bob")
+			require.Equal(t, `[false,"light",20,0.1,{"rps":10}]`, values)
+
+			events := provider.TrackingEvents("/" + passed)
+			require.Len(t, events, 2)
+			require.Equal(t, "ann", events[0].ContextAttributes["user"])
+			require.Equal(t, "bob", events[1].ContextAttributes["user"])
 		})
 	}
 }
@@ -90,27 +139,69 @@ func TestFlagChecksFindTheUser(t *testing.T) {
 // Each New adds to the one before, so a route can add what only it knows, such as a param.
 func TestEvaluationContextsAddUp(t *testing.T) {
 	t.Parallel()
-	seen := make(chan openfeature.FlattenedContext, 2)
-	client := newClient(t, map[string]memprovider.InMemoryFlag{
-		"beta": rule(func(evalCtx openfeature.FlattenedContext) bool { seen <- evalCtx; return true }),
-	})
+	var kept []openfeature.FlattenedContext
+	client := newClient(t, flags{"beta": recording(&kept)})
 	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error { // without New
+		evalCtx := openfeature.NewTargetlessEvaluationContext(map[string]any{"plan": "none", "region": "eu"})
+		c.SetContext(openfeature.WithTransactionContext(c.Context(), evalCtx))
+		return c.Next()
+	})
 	app.Use(fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: func(fiber.Ctx) openfeature.EvaluationContext {
 		return openfeature.NewEvaluationContext("ann", map[string]any{"plan": "free", "country": "PR"})
 	}}))
 	app.Get("/:tenant", fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: func(c fiber.Ctx) openfeature.EvaluationContext {
-		return openfeature.NewTargetlessEvaluationContext(map[string]any{"plan": "pro", "tenant": c.Params("tenant")})
+		return openfeature.NewEvaluationContext(c.Query("as"), map[string]any{"plan": "pro", "tenant": c.Params("tenant")})
 	}}), func(c fiber.Ctx) error {
 		client.Boolean(c.Context(), "beta", false, openfeature.EvaluationContext{})
 		client.Boolean(c, "beta", false, openfeature.EvaluationContext{})
 		return nil
 	})
-	get(t, app, "/acme", "")
-	want := openfeature.FlattenedContext{
-		openfeature.TargetingKey: "ann", "plan": "pro", "country": "PR", "tenant": "acme",
+	for path, user := range map[string]string{"/acme": "ann", "/acme?as=bob": "bob"} {
+		kept = nil
+		get(t, app, path, "")
+		want := openfeature.FlattenedContext{
+			openfeature.TargetingKey: user, "plan": "pro", "region": "eu", "country": "PR", "tenant": "acme",
+		}
+		require.Equal(t, []openfeature.FlattenedContext{want, want}, kept, "for c.Context() and for c")
 	}
-	require.Equal(t, want, <-seen, "c.Context()")
-	require.Equal(t, want, <-seen, "c")
+}
+
+// An app can also set evaluation contexts on the SDK and on a client. If two of them have the
+// same attribute, the more specific one wins.
+func TestTheMostSpecificEvaluationContextWins(t *testing.T) {
+	t.Parallel()
+	levels := []string{"SDK", "request", "client", "check"}
+	// from sets the attribute of its own level, and those of the levels that should replace it.
+	from := func(level int) openfeature.EvaluationContext {
+		attributes := map[string]any{}
+		for _, name := range levels[level:] {
+			attributes[name] = levels[level]
+		}
+		return openfeature.NewEvaluationContext(levels[level], attributes)
+	}
+	var kept []openfeature.FlattenedContext
+	var afterwards openfeature.EvaluationContext
+	api := newAPI(t, memprovider.NewInMemoryProvider(flags{"beta": recording(&kept)}))
+	api.SetEvaluationContext(from(0))
+	client := api.NewClient()
+	client.SetEvaluationContext(from(2))
+	app := fiber.New()
+	app.Use(fiberopenfeature.New(fiberopenfeature.Config{
+		EvaluationContext: func(fiber.Ctx) openfeature.EvaluationContext { return from(1) },
+	}))
+	app.Get("/", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
+		Client:            client,
+		EvaluationContext: func(fiber.Ctx) openfeature.EvaluationContext { return from(3) },
+	}), func(c fiber.Ctx) error {
+		afterwards = openfeature.TransactionContext(c.Context())
+		return nil
+	})
+	get(t, app, "/", "")
+	require.Equal(t, []openfeature.FlattenedContext{
+		{openfeature.TargetingKey: "check", "SDK": "SDK", "request": "request", "client": "client", "check": "check"},
+	}, kept)
+	require.Equal(t, from(1), afterwards, "the next check starts without what was for this one")
 }
 
 // Providers keep what they are given, to report who saw which variant or as a cache key,
@@ -118,10 +209,11 @@ func TestEvaluationContextsAddUp(t *testing.T) {
 func TestAProviderCanKeepTheEvaluationContext(t *testing.T) {
 	t.Parallel()
 	type name string
-	attributes := func(user string) map[string]any {
+	attributes := func(user string, bytes []byte) map[string]any {
 		return map[string]any{
 			user:       true,
 			"text":     user,
+			"bytes":    bytes,
 			"name":     name(user),
 			"list":     []string{user},
 			"mixed":    []any{1, user, nil},
@@ -136,33 +228,39 @@ func TestAProviderCanKeepTheEvaluationContext(t *testing.T) {
 			"since":    time.Unix(1, 0),
 		}
 	}
-	var kept []openfeature.FlattenedContext
-	client := newClient(t, map[string]memprovider.InMemoryFlag{
-		"beta": rule(func(evalCtx openfeature.FlattenedContext) bool { kept = append(kept, evalCtx); return true }),
-	})
-	app := fiber.New()
-	app.Use(fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: func(c fiber.Ctx) openfeature.EvaluationContext {
-		return openfeature.NewEvaluationContext(c.Get("X-User"), attributes(c.Get("X-User")))
-	}}))
-	app.Get("/", func(c fiber.Ctx) error {
-		client.Boolean(c.Context(), "beta", false, openfeature.EvaluationContext{})
-		return nil
-	})
-	handler := app.Handler()
-	users := []string{"ann", "bob"}
-	ctx := &fasthttp.RequestCtx{} // the server uses it again as well
-	for _, user := range users {
-		ctx.Request.Reset()
-		ctx.ResetUserValues()
-		ctx.Request.Header.SetMethod(fiber.MethodGet)
-		ctx.Request.SetRequestURI("/")
-		ctx.Request.Header.Set("X-User", user)
-		handler(ctx)
+	evaluationContext := func(c fiber.Ctx) openfeature.EvaluationContext {
+		user := c.Get("X-User")
+		return openfeature.NewEvaluationContext(user, attributes(user, c.Request().Header.Peek("X-User")))
 	}
-	for i, user := range users {
-		want := openfeature.FlattenedContext(attributes(user))
-		want[openfeature.TargetingKey] = user
-		require.Equal(t, want, kept[i])
+	for _, setBy := range []string{"New", "RequireFlag"} {
+		t.Run(setBy, func(t *testing.T) {
+			t.Parallel()
+			var kept []openfeature.FlattenedContext
+			config := fiberopenfeature.FlagConfig{Client: newClient(t, flags{"beta": recording(&kept)})}
+			app := fiber.New()
+			if setBy == "New" {
+				app.Use(fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: evaluationContext}))
+			} else {
+				config.EvaluationContext = evaluationContext
+			}
+			app.Get("/", fiberopenfeature.RequireFlag("beta", config))
+			handler := app.Handler()
+			users := []string{"ann", "bob"}
+			ctx := &fasthttp.RequestCtx{} // the server uses it again as well
+			for _, user := range users {
+				ctx.Request.Reset()
+				ctx.ResetUserValues()
+				ctx.Request.Header.SetMethod(fiber.MethodGet)
+				ctx.Request.SetRequestURI("/")
+				ctx.Request.Header.Set("X-User", user)
+				handler(ctx)
+			}
+			for i, user := range users {
+				want := openfeature.FlattenedContext(attributes(user, []byte(user)))
+				want[openfeature.TargetingKey] = user
+				require.Equal(t, want, kept[i])
+			}
+		})
 	}
 }
 
@@ -220,7 +318,7 @@ func TestPanicsOnABadConfig(t *testing.T) {
 
 func TestAFlagHidesItsRoute(t *testing.T) {
 	t.Parallel()
-	client := newClient(t, map[string]memprovider.InMemoryFlag{"beta": onlyAnn()})
+	client := newClient(t, flags{"beta": onlyAnn()})
 	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusNotFound).SendString("app's own page for " + err.Error())
 	}})
@@ -238,65 +336,205 @@ func TestAFlagHidesItsRoute(t *testing.T) {
 	require.Equal(t, unknownBody, body)
 }
 
-// failing is a flag that its provider cannot evaluate.
-func failing() memprovider.InMemoryFlag {
-	evaluate := func(memprovider.InMemoryFlag, openfeature.FlattenedContext) (any, openfeature.ProviderResolutionDetail) {
-		return true, openfeature.ProviderResolutionDetail{
-			ResolutionError: openfeature.NewGeneralResolutionError("dial tcp 10.0.0.7:443: connection refused"),
+func TestARouteCanNeedSeveralFlags(t *testing.T) {
+	t.Parallel()
+	config := fiberopenfeature.FlagConfig{Client: newClient(t, flags{"reports": always(true), "beta": onlyAnn()})}
+	reports, beta := fiberopenfeature.RequireFlag("reports", config), fiberopenfeature.RequireFlag("beta", config)
+	app := fiber.New()
+	app.Use(fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: byUser}))
+	app.Get("/reports/beta", reports, beta, page("reports"))
+	app.Get("/beta/reports", beta, reports, page("reports"))
+	for _, path := range []string{"/reports/beta", "/beta/reports"} {
+		for user, want := range map[string]int{"ann": fiber.StatusOK, "bob": fiber.StatusNotFound} {
+			status, _ := get(t, app, path, user)
+			require.Equal(t, want, status, "%s for %s", path, user)
 		}
 	}
-	return memprovider.InMemoryFlag{State: memprovider.Enabled, ContextEvaluator: &evaluate}
 }
 
-// slowProvider never gets ready.
-type slowProvider struct {
-	openfeature.NoopProvider
-	stop <-chan struct{}
-}
-
-func (p slowProvider) Init(openfeature.EvaluationContext) error { <-p.stop; return nil }
-func (slowProvider) Shutdown()                                  {}
-
-// The SDK reports an error for the first three, but not for the others.
-func TestDefaultDecidesWhenTheProviderHasNoValue(t *testing.T) {
+// Providers also say why they chose a value. RequireFlag only looks at the value.
+func TestTheReasonDoesNotMatter(t *testing.T) {
 	t.Parallel()
-	slow := isolated.NewAPI()
-	require.NoError(t, slow.SetProvider(t.Context(), slowProvider{stop: t.Context().Done()}))
-	for name, client := range map[string]*openfeature.Client{
-		"provider fails": newClient(t, map[string]memprovider.InMemoryFlag{"beta": failing()}),
-		"not ready yet":  slow.NewClient(),
-		"flag unknown":   newClient(t, nil),
-		"flag disabled":  newClient(t, map[string]memprovider.InMemoryFlag{"beta": {State: memprovider.Disabled}}),
-		"no provider":    isolated.NewAPI().NewClient(),
+	for _, reason := range []openfeature.Reason{
+		openfeature.DefaultReason, openfeature.TargetingMatchReason, openfeature.SplitReason, openfeature.DisabledReason,
+		openfeature.StaticReason, openfeature.CachedReason, openfeature.UnknownReason, openfeature.ErrorReason,
+	} {
+		for value, want := range map[bool]int{true: fiber.StatusOK, false: fiber.StatusNotFound} {
+			client := newClient(t, flags{"beta": rule(func(openfeature.FlattenedContext) (any, details) {
+				return value, details{Reason: reason}
+			})})
+			app := fiber.New()
+			app.Get("/beta", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
+				Client: client, Default: !value,
+			}), page("beta"))
+			status, _ := get(t, app, "/beta", "ann")
+			require.Equal(t, want, status, "%t because of %s", value, reason)
+		}
+	}
+}
+
+// Switching a flag off at the provider closes the route without a restart.
+func TestAChangedFlagCountsFromTheNextRequest(t *testing.T) {
+	t.Parallel()
+	provider := memprovider.NewInMemoryProvider(flags{"beta": always(true)})
+	app := fiber.New()
+	app.Get("/beta", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
+		Client: newAPI(t, provider).NewClient(),
+	}), page("beta"))
+	status, _ := get(t, app, "/beta", "ann")
+	require.Equal(t, fiber.StatusOK, status)
+	provider.UpdateFlags(flags{"beta": always(false)})
+	status, _ = get(t, app, "/beta", "ann")
+	require.Equal(t, fiber.StatusNotFound, status)
+}
+
+func TestAClientCanUseTheProviderOfADomain(t *testing.T) {
+	t.Parallel()
+	api := newAPI(t, memprovider.NewInMemoryProvider(flags{"beta": always(false)}))
+	require.NoError(t, api.SetProviderAndWait(t.Context(), memprovider.NewInMemoryProvider(flags{"beta": always(true)}),
+		openfeature.WithDomain("checkout")))
+	app := fiber.New()
+	app.Get("/shop", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
+		Client: api.NewClient(openfeature.WithDomain("shop")), // has no provider of its own
+	}), page("shop"))
+	app.Get("/checkout", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
+		Client: api.NewClient(openfeature.WithDomain("checkout")),
+	}), page("checkout"))
+	status, _ := get(t, app, "/shop", "ann")
+	require.Equal(t, fiber.StatusNotFound, status)
+	status, _ = get(t, app, "/checkout", "ann")
+	require.Equal(t, fiber.StatusOK, status)
+}
+
+// eventfulProvider sends events, as providers do when they lose their vendor.
+type eventfulProvider struct {
+	*memprovider.InMemoryProvider
+	events chan openfeature.Event
+}
+
+func (p *eventfulProvider) EventChannel() <-chan openfeature.Event { return p.events }
+
+// The SDK keeps asking a provider that lost its vendor, because it may still have its flags.
+func TestAProviderInTroubleStillDecides(t *testing.T) {
+	t.Parallel()
+	for state, event := range map[openfeature.State]openfeature.EventType{
+		openfeature.StaleState: openfeature.ProviderStale,
+		openfeature.ErrorState: openfeature.ProviderError,
+	} {
+		t.Run(string(state), func(t *testing.T) {
+			t.Parallel()
+			provider := &eventfulProvider{memprovider.NewInMemoryProvider(flags{"beta": onlyAnn()}), make(chan openfeature.Event, 1)}
+			client := newAPI(t, provider).NewClient()
+			provider.events <- openfeature.Event{EventType: event}
+			waitFor(t, client, state)
+			app := fiber.New()
+			app.Use(fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: byUser}))
+			app.Get("/beta", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{Client: client}), page("beta"))
+			for user, want := range map[string]int{"ann": fiber.StatusOK, "bob": fiber.StatusNotFound} {
+				status, _ := get(t, app, "/beta", user)
+				require.Equal(t, want, status, user)
+			}
+		})
+	}
+}
+
+func waitFor(t *testing.T, client *openfeature.Client, state openfeature.State) {
+	t.Helper()
+	require.Eventually(t, func() bool { return client.State() == state }, 10*time.Second, time.Millisecond)
+}
+
+// startingProvider starts the way start does.
+type startingProvider struct {
+	openfeature.NoopProvider
+	start func() error
+}
+
+func (p *startingProvider) Init(openfeature.EvaluationContext) error { return p.start() }
+func (*startingProvider) Shutdown()                                  {}
+
+func TestDefaultDecidesWhenThereIsNoValue(t *testing.T) {
+	t.Parallel()
+	starting := func(state openfeature.State, start func() error) *openfeature.Client {
+		api := isolated.NewAPI()
+		require.NoError(t, api.SetProvider(t.Context(), &startingProvider{start: start}))
+		client := api.NewClient()
+		waitFor(t, client, state)
+		return client
+	}
+	brokenHook := newClient(t, flags{"beta": always(true)})
+	brokenHook.AddHooks(&recordingHook{err: errors.New("hook failed")})
+	const secret = "dial tcp 10.0.0.7:443: connection refused"
+	for name, tc := range map[string]struct {
+		client *openfeature.Client
+		err    string // what the SDK reports, if anything
+	}{
+		"flag not found": {newClient(t, nil), string(openfeature.FlagNotFoundCode)},
+		"type mismatch":  {newClient(t, flags{"beta": always("on")}), string(openfeature.TypeMismatchCode)},
+		"parse error": {newClient(t, flags{"beta": failing(openfeature.NewParseErrorResolutionError(secret))}),
+			string(openfeature.ParseErrorCode)},
+		"targeting key missing": {newClient(t, flags{"beta": failing(openfeature.NewTargetingKeyMissingResolutionError(secret))}),
+			string(openfeature.TargetingKeyMissingCode)},
+		"invalid context": {newClient(t, flags{"beta": failing(openfeature.NewInvalidContextResolutionError(secret))}),
+			string(openfeature.InvalidContextCode)},
+		"provider fails": {newClient(t, flags{"beta": failing(openfeature.NewGeneralResolutionError(secret))}),
+			string(openfeature.GeneralCode)},
+		"provider not ready": {starting(openfeature.NotReadyState, func() error { <-t.Context().Done(); return nil }),
+			string(openfeature.ProviderNotReadyCode)},
+		"provider cannot start": {starting(openfeature.FatalState, func() error {
+			return &openfeature.ProviderInitError{ErrorCode: openfeature.ProviderFatalCode, Message: secret}
+		}), string(openfeature.ProviderFatalCode)},
+		"hook fails":    {brokenHook, "hook failed"},
+		"flag disabled": {newClient(t, flags{"beta": {State: memprovider.Disabled}}), ""},
+		"no provider":   {isolated.NewAPI().NewClient(), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			var reported error
 			app := fiber.New()
-			app.Get("/closed", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{Client: client}), page("beta"))
+			app.Get("/closed", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{Client: tc.client}), page("beta"))
 			app.Get("/open", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
-				Client: client, Default: true,
+				Client: tc.client, Default: true,
 			}), page("beta"))
+			app.Get("/handled", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
+				Client: tc.client, Default: true, // ErrorHandler goes first
+				ErrorHandler: func(_ fiber.Ctx, err error) error { reported = err; return fiber.ErrServiceUnavailable },
+			}), page("beta"))
+
 			status, body := get(t, app, "/closed", "ann")
 			require.Equal(t, fiber.StatusNotFound, status)
 			require.Equal(t, "Not Found", body, "without the provider's error")
 			status, _ = get(t, app, "/open", "ann")
 			require.Equal(t, fiber.StatusOK, status)
+
+			status, _ = get(t, app, "/handled", "ann")
+			if tc.err == "" {
+				require.NoError(t, reported)
+				require.Equal(t, fiber.StatusOK, status)
+			} else {
+				require.ErrorContains(t, reported, tc.err)
+				require.Equal(t, fiber.StatusServiceUnavailable, status)
+			}
 		})
 	}
 }
 
 func TestDisabledAnswersInstead(t *testing.T) {
 	t.Parallel()
-	client := newClient(t, map[string]memprovider.InMemoryFlag{"new-search": onlyAnn(), "broken": failing()})
-	config := fiberopenfeature.FlagConfig{Client: client, Disabled: page("old search")}
+	client := newClient(t, flags{"new-search": onlyAnn()})
+	config := fiberopenfeature.FlagConfig{
+		Client:       client,
+		Disabled:     page("old search"),
+		ErrorHandler: func(fiber.Ctx, error) error { return fiber.ErrServiceUnavailable },
+	}
 	app := fiber.New()
 	app.Use(fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: byUser}))
 	app.Get("/search", fiberopenfeature.RequireFlag("new-search", config), page("new search"))
-	app.Get("/broken", fiberopenfeature.RequireFlag("broken", config), page("new search"))
+	config.ErrorHandler = nil
+	app.Get("/unknown", fiberopenfeature.RequireFlag("unknown", config), page("new search"))
 	for _, tc := range []struct{ path, user, body string }{
 		{"/search", "ann", "new search"},
 		{"/search", "bob", "old search"},
-		{"/broken", "ann", "old search"},
+		{"/unknown", "ann", "old search"},
 	} {
 		status, body := get(t, app, tc.path, tc.user)
 		require.Equal(t, fiber.StatusOK, status)
@@ -304,72 +542,94 @@ func TestDisabledAnswersInstead(t *testing.T) {
 	}
 }
 
-func TestErrorHandlerAnswersOnlyFailures(t *testing.T) {
-	t.Parallel()
-	client := newClient(t, map[string]memprovider.InMemoryFlag{"beta": onlyAnn(), "broken": failing()})
-	var failure error
-	config := fiberopenfeature.FlagConfig{
-		Client:  client,
-		Default: true, // ErrorHandler goes first
-		ErrorHandler: func(_ fiber.Ctx, err error) error {
-			failure = err
-			return fiber.ErrServiceUnavailable
-		},
-	}
-	app := fiber.New()
-	app.Use(fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: byUser}))
-	app.Get("/beta", fiberopenfeature.RequireFlag("beta", config), page("beta"))
-	app.Get("/broken", fiberopenfeature.RequireFlag("broken", config), page("beta"))
-	for user, want := range map[string]int{"ann": fiber.StatusOK, "bob": fiber.StatusNotFound} {
-		status, _ := get(t, app, "/beta", user)
-		require.Equal(t, want, status, user)
-	}
-	require.NoError(t, failure)
-	status, _ := get(t, app, "/broken", "ann")
-	require.Equal(t, fiber.StatusServiceUnavailable, status)
-	require.ErrorContains(t, failure, "connection refused")
-}
-
 func TestNextSkipsTheFlag(t *testing.T) {
 	t.Parallel()
+	calls := 0
 	app := fiber.New()
 	app.Use("/beta", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
-		Client: newClient(t, map[string]memprovider.InMemoryFlag{"beta": onlyAnn()}),
-		Next:   func(c fiber.Ctx) bool { return c.Path() == "/beta/about" },
+		Client:            newClient(t, flags{"beta": onlyAnn()}),
+		Next:              func(c fiber.Ctx) bool { return c.Path() == "/beta/about" },
+		EvaluationContext: func(c fiber.Ctx) openfeature.EvaluationContext { calls++; return byUser(c) },
 	}))
 	app.Get("/beta/*", page("beta"))
 	status, _ := get(t, app, "/beta/about", "bob")
 	require.Equal(t, fiber.StatusOK, status)
+	require.Zero(t, calls)
 	status, _ = get(t, app, "/beta/page", "bob")
 	require.Equal(t, fiber.StatusNotFound, status)
+	require.Equal(t, 1, calls)
 }
 
 type traceKey struct{}
 
-// traceHook records what the SDK's hooks and providers find in the context they get.
-type traceHook struct {
+// recordingHook records what the SDK's hooks and providers get besides the evaluation context.
+type recordingHook struct {
 	openfeature.UnimplementedHook
-	trace any
+	trace, hint any
+	err         error
 }
 
-func (h *traceHook) Before(ctx context.Context, _ openfeature.HookContext, _ openfeature.HookHints) (*openfeature.EvaluationContext, error) {
-	h.trace = ctx.Value(traceKey{})
-	return nil, nil
+func (h *recordingHook) Before(ctx context.Context, _ openfeature.HookContext, hints openfeature.HookHints) (*openfeature.EvaluationContext, error) {
+	h.trace, h.hint = ctx.Value(traceKey{}), hints.Value("hint")
+	return nil, h.err
 }
 
-func TestTheProviderGetsTheContextOfTheRequest(t *testing.T) {
+func TestHooksAndProvidersGetTheContextOfTheRequest(t *testing.T) {
 	t.Parallel()
-	client := newClient(t, map[string]memprovider.InMemoryFlag{"beta": onlyAnn()})
-	hook := &traceHook{}
+	client := newClient(t, flags{"beta": onlyAnn()})
+	hook := &recordingHook{}
 	client.AddHooks(hook)
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
 		c.SetContext(context.WithValue(c.Context(), traceKey{}, "trace"))
 		return c.Next()
 	})
+	app.Use(fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: byUser}))
 	app.Get("/beta", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{Client: client}))
 	get(t, app, "/beta", "ann")
 	require.Equal(t, "trace", hook.trace)
+}
+
+func TestOptionsAreForTheirFlagOnly(t *testing.T) {
+	t.Parallel()
+	client := newClient(t, flags{"beta": always(true)})
+	hook := &recordingHook{}
+	app := fiber.New()
+	app.Get("/other", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{Client: client}))
+	app.Get("/beta", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
+		Client: client,
+		Options: []openfeature.Option{
+			openfeature.WithHooks(hook),
+			openfeature.WithHookHints(openfeature.NewHookHints(map[string]any{"hint": "from the route"})),
+		},
+	}))
+	get(t, app, "/beta", "ann")
+	require.Equal(t, "from the route", hook.hint)
+	hook.hint = "unchanged"
+	get(t, app, "/other", "ann")
+	require.Equal(t, "unchanged", hook.hint)
+}
+
+// appendingClient is a client of the app's own that adds an option to every check.
+type appendingClient struct{ openfeature.IClient }
+
+func (a appendingClient) BooleanValue(ctx context.Context, flag string, defaultValue bool,
+	evalCtx openfeature.EvaluationContext, options ...openfeature.Option,
+) (bool, error) {
+	options = append(options, openfeature.WithHookHints(openfeature.HookHints{}))
+	return a.IClient.BooleanValue(ctx, flag, defaultValue, evalCtx, options...)
+}
+
+func TestWhatAClientAppendsStaysWithItsRequest(t *testing.T) {
+	t.Parallel()
+	options := make([]openfeature.Option, 0, 1) // append would not need a new array
+	app := fiber.New()
+	app.Get("/beta", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
+		Client:  appendingClient{newClient(t, flags{"beta": always(true)})},
+		Options: options,
+	}))
+	get(t, app, "/beta", "ann")
+	require.Nil(t, options[:1][0], "the array that all requests share")
 }
 
 // An app can set its provider after its routes. No other test uses the SDK's global one.
@@ -379,11 +639,49 @@ func TestTheDefaultClientUsesTheGlobalProvider(t *testing.T) {
 	app := fiber.New()
 	app.Use(fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: byUser}))
 	app.Get("/beta", fiberopenfeature.RequireFlag("beta"), page("beta"))
-	require.NoError(t, openfeature.SetProviderAndWait(memprovider.NewInMemoryProvider(
-		map[string]memprovider.InMemoryFlag{"beta": onlyAnn()},
-	)))
+	require.NoError(t, openfeature.SetProviderAndWait(memprovider.NewInMemoryProvider(flags{"beta": onlyAnn()})))
 	for user, want := range map[string]int{"ann": fiber.StatusOK, "bob": fiber.StatusNotFound} {
 		status, _ := get(t, app, "/beta", user)
 		require.Equal(t, want, status, user)
+	}
+}
+
+// unused keeps the compiler from leaving out work whose result nothing else uses.
+var unused openfeature.EvaluationContext
+
+// "function only" is what the app's own function takes. The rest is what the middleware adds.
+func BenchmarkOpenFeature(b *testing.B) {
+	evaluationContext := func(c fiber.Ctx) openfeature.EvaluationContext {
+		return openfeature.NewEvaluationContext(c.Get("X-User"), map[string]any{"plan": "pro", "country": c.Get("X-Country")})
+	}
+	functionOnly := func(c fiber.Ctx) error { unused = evaluationContext(c); return c.Next() }
+	setUser := fiberopenfeature.New(fiberopenfeature.Config{EvaluationContext: evaluationContext})
+	requireFlag := fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
+		Client: newAPI(b, memprovider.NewInMemoryProvider(flags{"beta": always(true)})).NewClient(),
+	})
+	for _, bc := range []struct {
+		name     string
+		handlers []any
+	}{
+		{"function only", []any{functionOnly}},
+		{"New", []any{setUser}},
+		{"New and RequireFlag", []any{setUser, requireFlag}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			app := fiber.New()
+			app.Use(bc.handlers...)
+			app.Get("/", page("page"))
+			handler := app.Handler()
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fiber.MethodGet)
+			ctx.Request.SetRequestURI("/")
+			ctx.Request.Header.Set("X-User", "ann")
+			ctx.Request.Header.Set("X-Country", "PR")
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.ResetUserValues()
+				handler(ctx)
+			}
+		})
 	}
 }
