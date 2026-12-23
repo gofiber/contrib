@@ -1,0 +1,94 @@
+// Package failsafe protects Fiber handlers from overload with failsafe-go policies.
+package failsafe
+
+import (
+	"cmp"
+	"context"
+
+	failsafego "github.com/failsafe-go/failsafe-go"
+	"github.com/gofiber/fiber/v3"
+)
+
+// New returns a middleware that runs the policies in config before the next handler.
+// It panics if config has no policy, or both an AdaptiveThrottler and a CircuitBreaker.
+func New(config Config) fiber.Handler {
+	cfg := configDefault(config)
+	outer, inner := executors(&cfg)
+
+	return func(c fiber.Ctx) error {
+		if (cfg.Next != nil && cfg.Next(c)) || unreadable(c) {
+			return c.Next()
+		}
+
+		ctx := c.Context()
+		ran := false
+		var handlerErr, refusal error
+
+		err := run(ctx, outer, func() (any, error) {
+			refusal = run(ctx, inner, func() (any, error) {
+				ran = true
+				handlerErr = c.Next()
+				return nil, nil
+			})
+			return nil, nil
+		})
+		if ran {
+			return handlerErr // Fiber gets the handler's own error, unchanged
+		}
+		return cfg.OnReject(c, cmp.Or(refusal, err))
+	}
+}
+
+func configDefault(cfg Config) Config {
+	if cfg.AdaptiveThrottler != nil && cfg.CircuitBreaker != nil {
+		panic("failsafe middleware: set AdaptiveThrottler or CircuitBreaker, not both")
+	}
+	if cfg.OnReject == nil {
+		cfg.OnReject = ConfigDefault.OnReject
+	}
+	return cfg
+}
+
+// executors returns one for the policies that decide when a request may start and
+// one for those that watch how it ended. Either is nil if it has no policy.
+func executors(cfg *Config) (outer, inner failsafego.Executor[any]) {
+	var gates []failsafego.Policy[any]
+	if cfg.RateLimiter != nil {
+		gates = append(gates, cfg.RateLimiter)
+	}
+	if cfg.Bulkhead != nil {
+		gates = append(gates, cfg.Bulkhead)
+	}
+	if cfg.AdaptiveLimiter != nil {
+		gates = append(gates, cfg.AdaptiveLimiter)
+	}
+	if len(gates) > 0 {
+		outer = failsafego.With(gates...)
+	}
+	switch {
+	case cfg.AdaptiveThrottler != nil:
+		inner = failsafego.With[any](cfg.AdaptiveThrottler)
+	case cfg.CircuitBreaker != nil:
+		inner = failsafego.With[any](cfg.CircuitBreaker)
+	}
+	if outer == nil && inner == nil {
+		panic("failsafe middleware: set at least one policy")
+	}
+	return outer, inner
+}
+
+// run calls fn through executor, or directly if there is none.
+func run(ctx context.Context, executor failsafego.Executor[any], fn func() (any, error)) error {
+	if executor == nil {
+		_, err := fn()
+		return err
+	}
+	_, err := executor.WithContext(ctx).Get(fn)
+	return err
+}
+
+// unreadable reports a request that Fiber's server could not read. Fiber still runs
+// Use middleware for it, with the status already set and no route.
+func unreadable(c fiber.Ctx) bool {
+	return c.Response().StatusCode() >= fiber.StatusBadRequest && c.Endpoint() == nil
+}
