@@ -54,6 +54,13 @@ type Config struct {
 	// Optional. Default: nil
 	CircuitBreaker circuitbreaker.CircuitBreaker[any]
 
+	// IsFailure reports whether a request failed, for AdaptiveThrottler and
+	// CircuitBreaker. It gets the handler's own error, before the app's ErrorHandler.
+	//
+	// Optional. Default: ConfigDefault.IsFailure, which counts a 5xx status and any
+	// error except a *fiber.Error below 500 and a *fiber.BindError.
+	IsFailure func(c fiber.Ctx, err error) bool
+
 	// OnReject answers a refused request. err is the error of the policy that refused
 	// it, or of the request's context if that ended first. Returning nil without
 	// writing a response sends an empty 200.
@@ -67,6 +74,19 @@ type Config struct {
 // ConfigDefault is the default config. It has no policy, so it is only good for
 // calling its functions from your own.
 var ConfigDefault = Config{
+	IsFailure: func(c fiber.Ctx, err error) bool {
+		if err == nil {
+			return c.Response().StatusCode() >= fiber.StatusInternalServerError
+		}
+		// A request that does not bind is the client's mistake, a response header is the app's.
+		if bindErr, ok := errors.AsType[*fiber.BindError](err); ok {
+			return bindErr == nil || bindErr.Source == fiber.BindSourceRespHeader
+		}
+		if fiberErr, ok := errors.AsType[*fiber.Error](err); ok {
+			return fiberErr == nil || fiberErr.Code >= fiber.StatusInternalServerError
+		}
+		return true
+	},
 	OnReject: func(_ fiber.Ctx, err error) error {
 		if errors.Is(err, ratelimiter.ErrExceeded) {
 			return fiber.ErrTooManyRequests

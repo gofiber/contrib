@@ -3,6 +3,7 @@ package failsafe_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -67,7 +68,14 @@ func newBreaker(failures uint) circuitbreaker.CircuitBreaker[any] {
 	return circuitbreaker.NewBuilder[any]().WithFailureThreshold(failures).WithDelay(time.Hour).Build()
 }
 
+// fieldErrors is a slice, like the validator package's errors, so Go cannot compare it.
+type fieldErrors []string
+
+func (fieldErrors) Error() string { return "invalid fields" }
+
 func ok(c fiber.Ctx) error { return c.SendString("ok") }
+
+func letThrough(c fiber.Ctx, _ error) error { return c.Next() }
 
 func get(t *testing.T, app *fiber.App, path string) (int, string) {
 	t.Helper()
@@ -182,6 +190,147 @@ func TestSkippedRequestsUseNothing(t *testing.T) {
 	require.Equal(t, fiber.StatusBadGateway, unreadable.Response.StatusCode())
 
 	require.True(t, limiter.TryAcquirePermit(), "the only permit is still there")
+}
+
+func TestWhatCountsAsAFailure(t *testing.T) {
+	t.Parallel()
+	answer := func(status int) fiber.Handler {
+		return func(c fiber.Ctx) error { return c.SendStatus(status) }
+	}
+	fail := func(err error) fiber.Handler {
+		return func(fiber.Ctx) error { return err }
+	}
+	for name, tc := range map[string]struct {
+		handler fiber.Handler
+		failed  bool
+	}{
+		"200":                         {answer(200), false},
+		"404":                         {answer(404), false},
+		"499":                         {answer(499), false},
+		"500":                         {answer(500), true},
+		"503":                         {answer(503), true},
+		"fiber 404":                   {fail(fiber.ErrNotFound), false},
+		"fiber 500":                   {fail(fiber.ErrInternalServerError), true},
+		"wrapped fiber 404":           {fail(fmt.Errorf("load: %w", fiber.ErrNotFound)), false},
+		"fiber 400 around a cause":    {fail(fmt.Errorf("%w: %w", fiber.ErrBadRequest, io.EOF)), false},
+		"unexpected error":            {fail(io.ErrUnexpectedEOF), true},
+		"error Go cannot compare":     {fail(fieldErrors{"name"}), true},
+		"nil fiber error":             {fail((*fiber.Error)(nil)), true},
+		"nil bind error":              {fail((*fiber.BindError)(nil)), true},
+		"response header not binding": {fail(&fiber.BindError{Source: fiber.BindSourceRespHeader, Err: io.EOF}), true},
+		"malformed body": {func(c fiber.Ctx) error {
+			var in struct{ A int }
+			return c.Bind().JSON(&in)
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			breaker := newBreaker(100)
+			app := fiber.New()
+			app.Get("/", failsafe.New(failsafe.Config{CircuitBreaker: breaker}), tc.handler)
+			get(t, app, "/")
+			require.Equal(t, uint(1), breaker.Metrics().Executions())
+			require.Equal(t, tc.failed, breaker.Metrics().Failures() == 1)
+		})
+	}
+}
+
+func TestAFailingAnswerReachesTheClientUnchanged(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+		return c.SendString("replaced")
+	}})
+	app.Use(failsafe.New(failsafe.Config{CircuitBreaker: newBreaker(100)}))
+	app.Get("/", func(c fiber.Ctx) error {
+		return c.Status(fiber.StatusInternalServerError).SendString("handler's own")
+	})
+	status, body := get(t, app, "/")
+	require.Equal(t, fiber.StatusInternalServerError, status)
+	require.Equal(t, "handler's own", body)
+}
+
+// The app's ErrorHandler may answer an error with a 404, but it runs after the
+// middleware, so only IsFailure can tell that the app is fine.
+func TestIsFailureSeesTheHandlersOwnError(t *testing.T) {
+	t.Parallel()
+	errNoRows := errors.New("no rows")
+	for name, tc := range map[string]struct {
+		isFailure func(fiber.Ctx, error) bool
+		failures  uint
+	}{
+		"default": {nil, 2},
+		"custom": {func(c fiber.Ctx, err error) bool {
+			return !errors.Is(err, errNoRows) && failsafe.ConfigDefault.IsFailure(c, err)
+		}, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			breaker := newBreaker(100)
+			var handled error
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				handled = err
+				return c.SendStatus(fiber.StatusNotFound)
+			}})
+			app.Use(failsafe.New(failsafe.Config{CircuitBreaker: breaker, IsFailure: tc.isFailure}))
+			app.Get("/missing", func(fiber.Ctx) error { return errNoRows })
+			app.Get("/broken", func(fiber.Ctx) error { return io.ErrUnexpectedEOF })
+			get(t, app, "/missing")
+			require.Equal(t, errNoRows, handled, "Fiber gets the handler's own error")
+			get(t, app, "/broken")
+			require.Equal(t, tc.failures, breaker.Metrics().Failures())
+		})
+	}
+}
+
+func TestRefusalsAreNotFailures(t *testing.T) {
+	t.Parallel()
+	answer500 := func(c fiber.Ctx, _ error) error { return c.SendStatus(fiber.StatusInternalServerError) }
+	for name, handlers := range map[string]func(breaker circuitbreaker.CircuitBreaker[any]) []any{
+		"same middleware": func(breaker circuitbreaker.CircuitBreaker[any]) []any {
+			return []any{failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), CircuitBreaker: breaker}), ok}
+		},
+		"nested": func(breaker circuitbreaker.CircuitBreaker[any]) []any {
+			return []any{
+				failsafe.New(failsafe.Config{CircuitBreaker: breaker}),
+				failsafe.New(failsafe.Config{Bulkhead: fullBulkhead()}), ok,
+			}
+		},
+		"nested with its own answer": func(breaker circuitbreaker.CircuitBreaker[any]) []any {
+			return []any{
+				failsafe.New(failsafe.Config{CircuitBreaker: breaker}),
+				failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), OnReject: answer500}), ok,
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			breaker := newBreaker(1)
+			app := fiber.New()
+			chain := handlers(breaker)
+			app.Get("/", chain[0], chain[1:]...)
+			status, _ := get(t, app, "/")
+			require.GreaterOrEqual(t, status, fiber.StatusInternalServerError)
+			require.True(t, breaker.IsClosed())
+			require.Zero(t, breaker.Metrics().Failures())
+		})
+	}
+}
+
+// Letting refused requests through and only logging them is a way to try limits out.
+func TestOnRejectCanLetTheRequestThrough(t *testing.T) {
+	t.Parallel()
+	breaker := newBreaker(100)
+	runs := 0
+	app := fiber.New()
+	app.Use(failsafe.New(failsafe.Config{
+		Bulkhead: fullBulkhead(), OnReject: letThrough,
+	}))
+	app.Use(failsafe.New(failsafe.Config{CircuitBreaker: breaker}))
+	app.Get("/", func(fiber.Ctx) error { runs++; return io.ErrUnexpectedEOF })
+	status, _ := get(t, app, "/")
+	require.Equal(t, fiber.StatusInternalServerError, status)
+	require.Equal(t, 1, runs)
+	require.Equal(t, uint(1), breaker.Metrics().Failures(), "the inner breaker still counts the failure")
 }
 
 func TestARequestWhoseContextEndsWhileItWaitsIsRefused(t *testing.T) {

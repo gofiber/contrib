@@ -4,10 +4,17 @@ package failsafe
 import (
 	"cmp"
 	"context"
+	"errors"
 
 	failsafego "github.com/failsafe-go/failsafe-go"
 	"github.com/gofiber/fiber/v3"
 )
+
+// refusedKey marks a refused request in c.Locals, for a failsafe around this one.
+type refusedKey struct{}
+
+// errServerStatus stands in for the error of a handler that wrote a failing status and returned nil.
+var errServerStatus = errors.New("failsafe middleware: the handler answered with a failing status")
 
 // New returns a middleware that runs the policies in config before the next handler.
 // It panics if config has no policy, or both an AdaptiveThrottler and a CircuitBreaker.
@@ -28,20 +35,29 @@ func New(config Config) fiber.Handler {
 			refusal = run(ctx, inner, func() (any, error) {
 				ran = true
 				handlerErr = c.Next()
-				return nil, nil
+				err, refused := outcome(c, handlerErr)
+				if refused || !cfg.IsFailure(c, err) {
+					return nil, nil
+				}
+				return nil, cmp.Or(err, errServerStatus)
 			})
 			return nil, nil
 		})
 		if ran {
 			return handlerErr // Fiber gets the handler's own error, unchanged
 		}
-		return cfg.OnReject(c, cmp.Or(refusal, err))
+		err = cfg.OnReject(c, cmp.Or(refusal, err))
+		c.Locals(refusedKey{}, true)
+		return err
 	}
 }
 
 func configDefault(cfg Config) Config {
 	if cfg.AdaptiveThrottler != nil && cfg.CircuitBreaker != nil {
 		panic("failsafe middleware: set AdaptiveThrottler or CircuitBreaker, not both")
+	}
+	if cfg.IsFailure == nil {
+		cfg.IsFailure = ConfigDefault.IsFailure
 	}
 	if cfg.OnReject == nil {
 		cfg.OnReject = ConfigDefault.OnReject
@@ -85,6 +101,11 @@ func run(ctx context.Context, executor failsafego.Executor[any], fn func() (any,
 	}
 	_, err := executor.WithContext(ctx).Get(fn)
 	return err
+}
+
+// outcome returns the error to judge the request by, and whether a failsafe further in refused it.
+func outcome(c fiber.Ctx, handlerErr error) (err error, refused bool) {
+	return handlerErr, c.Locals(refusedKey{}) != nil
 }
 
 // unreadable reports a request that Fiber's server could not read. Fiber still runs
