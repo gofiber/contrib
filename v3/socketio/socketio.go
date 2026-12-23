@@ -2008,9 +2008,7 @@ func (kws *Websocket) write(messageType int, messageBytes []byte) {
 // send drains the outbound message queue and writes frames to the wire. It
 // is the only goroutine that writes data frames, so no lock guards the
 // connection; the closing frames are written here too, in queue order,
-// after which it exits. The middleware coalesces writes made while the
-// peer still has frames queued for the read loop, so a burst of replies
-// leaves in one syscall.
+// after which it exits.
 func (kws *Websocket) send(ctx context.Context) {
 	defer close(kws.sendDone)
 	conn := kws.Conn
@@ -2182,10 +2180,9 @@ func (kws *Websocket) armTeardownDeadline(graceful bool) {
 }
 
 // closeConn closes the underlying socket, which returns a blocked
-// ReadMessage or WriteMessage; closing twice is harmless. The middleware
-// flushes what it still holds before closing. Only finishRun (and the
-// Shutdown deadline) call it, once the send goroutine is out of its write
-// or its grace period has elapsed.
+// ReadMessage or WriteMessage; closing twice is harmless. Only finishRun
+// (and the Shutdown deadline) call it, once the send goroutine is out of its
+// write or its grace period has elapsed.
 func (kws *Websocket) closeConn() {
 	if c := kws.Conn; c != nil {
 		_ = c.Close()

@@ -68,9 +68,6 @@ updates:
           opentelemetry-modules:
               patterns:
                   - "go.opentelemetry.io/**"
-          fasthttp-websocket-modules:
-              patterns:
-                  - "github.com/fasthttp/websocket/**"
           valyala-utils-modules:
               patterns:
                   - "github.com/valyala/bytebufferpool"
@@ -171,9 +168,6 @@ updates:
           opentelemetry-modules:
               patterns:
                   - "go.opentelemetry.io/**"
-          fasthttp-websocket-modules:
-              patterns:
-                  - "github.com/fasthttp/websocket/**"
           valyala-utils-modules:
               patterns:
                   - "github.com/valyala/bytebufferpool"
@@ -276,9 +270,6 @@ updates:
           opentelemetry-modules:
               patterns:
                   - "go.opentelemetry.io/**"
-          fasthttp-websocket-modules:
-              patterns:
-                  - "github.com/fasthttp/websocket/**"
           valyala-utils-modules:
               patterns:
                   - "github.com/valyala/bytebufferpool"

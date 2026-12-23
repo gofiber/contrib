@@ -200,9 +200,8 @@ The close frame is normalised before it goes on the wire. Only a `code` a
 conformant peer accepts on receive is forwarded — `1000-1003`, `1007-1013` and
 the `3000-4999` application range — and anything else is replaced with
 `1000 Normal Closure`, since a peer answers such codes with a protocol error
-instead of reading a close. `1005` is the exception: it is sent as an empty close
-frame, which is how "no status" is expressed on the wire, so a `reason` passed
-with it is necessarily dropped. `reason` is otherwise scrubbed to valid UTF-8 and
+instead of reading a close. `1005` ("no status") is sent as `1000` too, and drops a
+`reason` passed with it. `reason` is otherwise scrubbed to valid UTF-8 and
 cut back to 123 bytes on a rune boundary (RFC 6455 section 5.5.1).
 
 `Drain` only flips the draining flag; it does **not** refuse new connections by

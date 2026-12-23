@@ -154,7 +154,13 @@ func New(handler func(*Conn), config ...Config) fiber.Handler {
 
 	opts := websocket.AcceptOptions{
 		CheckOrigin: func(fctx *fasthttp.RequestCtx) bool {
-			return originAllowed(string(fctx.Request.Header.Peek(fiber.HeaderOrigin)))
+			// Peek misses another spelling of the name with DisableHeaderNormalizing, which Accept reads.
+			for name, value := range fctx.Request.Header.All() {
+				if utils.EqualFold(string(name), fiber.HeaderOrigin) {
+					return originAllowed(string(value))
+				}
+			}
+			return originAllowed("")
 		},
 		Subprotocols: subprotocols(cfg.Subprotocols),
 		// SetReadLimit bounds messages, as gorilla's default is no limit.
@@ -296,7 +302,6 @@ type Conn struct {
 	ip      string
 	// Read goroutine state, like the library's own read limit.
 	readLimit int64
-	readErr   error
 }
 
 // A Conn is allocated per upgrade and never reused: the event helper reads
@@ -635,11 +640,12 @@ func upgrade(c fiber.Ctx, base *websocket.AcceptOptions, conn *Conn, cfg *Config
 	fctx.Response.Header.CopyTo(kept)
 	err := websocket.Accept(fctx, wsconn.Options(wc, opts), func(ws *websocket.Conn) {
 		wsconn.Attach(wc, ws)
-		defer wsconn.Release(wc)
 		runHandler(conn, wc, cfg.RecoverHandler, handler)
 		// A handler that returns normally leaves the connection open until it is
-		// closed, as before; Accept would close it on return.
-		<-ws.Context().Done()
+		// closed or no longer referenced, as before; Accept would close it on return.
+		wait := wsconn.Detach(wc)
+		conn, wc = nil, nil
+		wait()
 	})
 	if err != nil {
 		status := fctx.Response.StatusCode()

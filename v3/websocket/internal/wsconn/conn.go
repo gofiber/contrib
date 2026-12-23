@@ -11,11 +11,13 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+	"weak"
 
 	"github.com/valyala/fasthttp/websocket"
 )
@@ -42,6 +44,8 @@ const (
 	// closeGrace is how long Close lets a Close frame WriteControl started go
 	// out and be answered, as the middleware's Close waited for pending writes.
 	closeGrace = 100 * time.Millisecond
+	// maxFailedReads is after how many reads of a failed connection the next panics, as gorilla's does.
+	maxFailedReads = 1000
 
 	minCompressionLevel = -2
 	maxCompressionLevel = 9
@@ -81,6 +85,7 @@ type Conn struct {
 	// Read goroutine state.
 	readLimit int64
 	readErr   error
+	failed    int // reads since readErr was set
 	mr        *msgReader
 
 	mw *msgWriter // write goroutine state: the NextWriter not yet closed
@@ -97,25 +102,46 @@ func New(nc net.Conn) *Conn {
 // The helpers below are functions, not methods, so that they are not promoted
 // to the middleware's Conn.
 
-// Options returns opts with the callbacks c's handlers need.
+// Options returns opts with the callbacks c's handlers need. They do not keep c
+// reachable, see Detach.
 func Options(c *Conn, opts websocket.AcceptOptions) *websocket.AcceptOptions {
-	opts.OnPingReceived = c.onPing
-	opts.OnPongReceived = c.onPong
+	w := weak.Make(c)
+	opts.OnPingReceived = func(ctx context.Context, p []byte) {
+		if c := w.Value(); c != nil {
+			c.onPing(ctx, p)
+		}
+	}
+	opts.OnPongReceived = func(ctx context.Context, p []byte) {
+		if c := w.Value(); c != nil {
+			c.onPong(ctx, p)
+		}
+	}
 	return &opts
 }
 
 // Attach binds the accepted connection to c.
 func Attach(c *Conn, ws *websocket.Conn) { c.ws = ws }
 
-// Release stops c's deadline timers once the connection is done.
-func Release(c *Conn) {
-	c.rd.stop()
-	c.wr.stop()
+// Detach closes the connection once nothing refers to c any more, as the
+// finalizer of its socket would. The caller drops c and then calls wait, which
+// returns when the connection is done and its deadline timers are stopped.
+func Detach(c *Conn) (wait func()) {
+	ws, w := c.ws, weak.Make(c)
+	runtime.AddCleanup(c, func(ws *websocket.Conn) { _ = ws.CloseNow() }, ws)
+	return func() {
+		<-ws.Context().Done()
+		if c := w.Value(); c != nil {
+			c.rd.stop()
+			c.wr.stop()
+		}
+	}
 }
 
-func (c *Conn) onPing(_ context.Context, p []byte) {
+// The ping and pong handlers only run for a read of the caller's, not for one
+// of the Close that WriteControl started: a panic there would end the process.
+func (c *Conn) onPing(ctx context.Context, p []byte) {
 	h := c.pingHandler.Load()
-	if h == nil {
+	if h == nil || ctx != c.rd.ctx {
 		return
 	}
 	c.inPing.Store(true)
@@ -126,8 +152,8 @@ func (c *Conn) onPing(_ context.Context, p []byte) {
 	}
 }
 
-func (c *Conn) onPong(_ context.Context, p []byte) {
-	if h := c.pongHandler.Load(); h != nil {
+func (c *Conn) onPong(ctx context.Context, p []byte) {
+	if h := c.pongHandler.Load(); h != nil && ctx == c.rd.ctx {
 		if err := (*h)(string(p)); err != nil {
 			c.rd.cancel(err)
 		}
@@ -248,7 +274,14 @@ func (c *Conn) ReadMessage() (messageType int, p []byte, err error) {
 }
 
 func (c *Conn) beginRead() error {
+	if c.mr != nil && c.readLimit > 0 && c.readErr == nil {
+		// The library would skip the rest of the message without counting it.
+		_, _ = io.Copy(io.Discard, c.mr)
+	}
 	if c.readErr != nil {
+		if c.failed++; c.failed > maxFailedReads {
+			panic("websocket: repeated read on a failed connection")
+		}
 		return c.readErr
 	}
 	if err := c.rd.begin(); err != nil {
@@ -332,6 +365,9 @@ func (r *msgReader) Read(p []byte) (int, error) {
 	}
 	if err != nil && err != io.EOF {
 		return n, c.failRead(c.readError(err))
+	}
+	if err == io.EOF {
+		r.stale, c.mr = true, nil
 	}
 	return n, err
 }
@@ -494,7 +530,9 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 			defer close(c.closed)
 			ctx, cancel := deadlineContext(deadline)
 			defer cancel()
-			_ = c.ws.Close(ctx, code, reason)
+			if c.ws.Close(ctx, code, reason) != nil {
+				_ = c.ws.CloseNow() // the frame may be stuck behind a blocked write
+			}
 		}()
 		return nil
 	case PingMessage:
@@ -633,7 +671,8 @@ func (d *deadline) cancel(cause error) { d.cancelFn(cause) }
 func (d *deadline) set(t time.Time) {
 	var at int64
 	if !t.IsZero() {
-		at = max(int64(t.Sub(d.base)), 1)
+		// Not t.Sub: without a monotonic reading in t, a step of the wall clock would move the deadline.
+		at = max(int64(time.Since(d.base)+time.Until(t)), 1)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()

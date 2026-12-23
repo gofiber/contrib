@@ -756,7 +756,7 @@ func (kws *Websocket) writeClose(code int, reason string) {
 // leaves 1004 reserved, and gorilla-based peers accept only 1000-1003,
 // 1007-1013 and 3000-4999, so anything else fails the connection with a
 // protocol error. 1005 passes through: FormatCloseMessage renders it as the empty
-// payload, which is how "no status" is expressed.
+// payload, which the connection sends as a normal closure.
 func sanitizeCloseCode(code int) int {
 	switch code {
 	case websocket.CloseNoStatusReceived:

@@ -54,8 +54,6 @@ func TestFrameReaderLimit(t *testing.T) {
 }
 
 // clientFrame builds one masked client frame (payload up to 125 bytes).
-
-// clientFrame builds one masked client frame (payload up to 125 bytes).
 func clientFrame(op int, payload []byte) []byte {
 	key := [4]byte{1, 2, 3, 4}
 	f := []byte{0x80 | byte(op), 0x80 | byte(len(payload))}
@@ -110,6 +108,28 @@ func TestPipelinedEcho(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, websocket.TextMessage, mt)
 		assert.Equal(t, fmt.Sprintf("frame-%02d", i), string(p))
+	}
+}
+
+func TestOriginWithoutHeaderNormalizing(t *testing.T) {
+	app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+	app.Get("/ws", New(func(c *Conn) { c.Close() }, Config{Origins: []string{"https://good.example"}, AllowEmptyOrigin: true}))
+
+	for origin, status := range map[string]int{
+		"https://good.example": fiber.StatusSwitchingProtocols,
+		"https://evil.example": fiber.StatusForbidden,
+		"":                     fiber.StatusSwitchingProtocols,
+	} {
+		req := httptest.NewRequest(fiber.MethodGet, "/ws", nil)
+		for _, h := range handshakeRequestHeaders() {
+			req.Header.Set(h[0], h[1])
+		}
+		if origin != "" {
+			req.Header["origin"] = []string{origin}
+		}
+		resp, err := app.Test(req)
+		require.NoError(t, err)
+		assert.Equal(t, status, resp.StatusCode, "origin %q", origin)
 	}
 }
 

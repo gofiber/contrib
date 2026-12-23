@@ -180,6 +180,11 @@ context-based API, with these differences:
   `errors.As` with `*github.com/fasthttp/websocket.CloseError` and comparisons with that
   package's `ErrCloseSent` or `ErrReadLimit` no longer match; use this package's.
   `UpgradeError.Err` is the library's error rather than a `HandshakeError`.
+- A connection the peer resets fails the read with a `CloseError` of code 1006 instead of the
+  `*net.OpError`: `errors.Is` with `syscall.ECONNRESET` no longer matches, and
+  `IsUnexpectedCloseError` is true for it.
+- A text message that is not valid UTF-8 closes the connection with code 1007. Before, it was
+  returned as it came.
 - The library answers every ping and the peer's Close frame itself. A ping handler cannot
   withhold the Pong, and a close handler cannot change the reply. An error a ping or pong
   handler returns ends the read, as before, and also closes the connection. The close
@@ -195,8 +200,14 @@ context-based API, with these differences:
 - A Close frame without a status is sent as a normal closure, and one with a code RFC 6455
   section 7.4 does not allow on the wire is refused. After `WriteControl` of a Close frame,
   `Close` waits up to 100 ms for the close handshake before it closes the socket. Until the
-  peer's reply arrives the library reads on its own between your reads: data messages that
-  arrive meanwhile can be discarded, and the ping and pong handlers can run on its goroutine.
+  peer's reply arrives the library reads on its own between your reads, and with a read limit
+  also within the message a read has begun: data messages that arrive meanwhile can be discarded,
+  and pings and pongs do not reach the handlers. The deadline given to `WriteControl` bounds the
+  wait for the reply too, and the connection is closed when it passes.
+- A ping whose Pong cannot be sent within five seconds, because a write is blocked, closes the
+  connection. Before, that Pong was skipped.
+- A panic in a ping or pong handler closes the connection before `RecoverHandler` runs, so the
+  default one cannot send its message.
 - `EnableWriteCompression` and `SetCompressionLevel` have no effect.
 - A read or write that runs past its deadline closes the connection, and so does a write
   started after its deadline. A `Read` of a `NextReader` after the read deadline fails even
@@ -241,8 +252,11 @@ Once the recover handler returns, the connection is closed: a handler that panic
 cannot be assumed to still own it, and nothing else closes a hijacked connection.
 
 A handler that returns normally leaves the socket open, so it may hand the
-connection to another goroutine before returning and keep writing after. The
-`*websocket.Conn` it receives is allocated for that upgrade alone and never reused,
+connection to another goroutine before returning and keep writing after. Whoever
+holds it last should close it: a connection that is only dropped stays open until
+the garbage collector finds it.
+
+The `*websocket.Conn` a handler receives is allocated for that upgrade alone and never reused,
 so `Locals`, `Params`, `Query`, `Cookies`, `Headers` and `IP` keep answering with
 that connection's own data for as long as anything holds it. Locals keys and values of
 a string or byte-slice kind, named types such as `json.RawMessage` included, are copied
