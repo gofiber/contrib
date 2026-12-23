@@ -5,11 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -185,9 +184,11 @@ func TestNewPanicsOnABadConfig(t *testing.T) {
 func TestSkippedRequestsUseNothing(t *testing.T) {
 	t.Parallel()
 	limiter := ratelimiter.NewBursty[any](1, time.Hour)
-	app := fiber.New()
+	app := fiber.New(fiber.Config{BodyLimit: 1})
+	var seen int
 	app.Use(func(c fiber.Ctx) error {
-		if c.Path() == "/status-set" {
+		seen = c.Response().StatusCode()
+		if strings.HasPrefix(c.Path(), "/status-set") {
 			c.Status(fiber.StatusNotFound)
 		}
 		return c.Next()
@@ -198,18 +199,18 @@ func TestSkippedRequestsUseNothing(t *testing.T) {
 	}))
 	app.Get("/healthz", ok)
 	app.Get("/status-set", ok)
+	app.Use("/status-set-for-use", ok)
 
 	status, _ := get(t, app, "/healthz")
 	require.Equal(t, fiber.StatusOK, status)
 
-	// What fasthttp does when a request cannot be read: Fiber runs the Use chain with the status set.
-	app.Handler()
-	unreadable := &fasthttp.RequestCtx{}
-	app.Server().ErrorHandler(unreadable, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET})
-	require.Equal(t, fiber.StatusBadGateway, unreadable.Response.StatusCode())
+	// Fiber runs the Use chain for a request that its server could not read, with the status set.
+	_, err := app.Test(httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("over the limit")))
+	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	require.Equal(t, fiber.StatusRequestEntityTooLarge, seen)
 
 	require.True(t, limiter.TryAcquirePermit(), "the only permit is still there")
-	for _, path := range []string{"/status-set", "/no-route"} {
+	for _, path := range []string{"/status-set", "/status-set-for-use", "/no-route"} {
 		status, _ = get(t, app, path)
 		require.Equal(t, fiber.StatusTooManyRequests, status, "%s is no reason to skip", path)
 	}

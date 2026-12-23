@@ -138,8 +138,10 @@ func outcome(c fiber.Ctx, handlerErr error) (err error, refused bool) {
 	return handlerErr, false
 }
 
-// unreadable reports a request that Fiber's server could not read. Fiber still runs
-// Use middleware for it, with the status already set and no route.
+// unreadable reports a request that Fiber's server could not read. Fiber still runs Use
+// middleware for it, with the status already set and no route, on a RequestCtx of its own.
+// That one has no number, while the server numbers a connection's requests from one.
 func unreadable(c fiber.Ctx) bool {
-	return c.Response().StatusCode() >= fiber.StatusBadRequest && c.Endpoint() == nil
+	return c.Response().StatusCode() >= fiber.StatusBadRequest &&
+		c.RequestCtx().ConnRequestNum() == 0 && c.Endpoint() == nil
 }
