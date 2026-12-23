@@ -430,6 +430,9 @@
       font-size: var(--text-label);
       font-weight: 600;
       line-height: 1.1;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
       white-space: nowrap;
       pointer-events: none;
     }
@@ -560,8 +563,10 @@
       background: var(--ground);
     }
 
-    .details__head h2 { font-size: var(--text-title); font-weight: 650; }
+    .details__head h2 { font-size: var(--text-title); font-weight: 650; line-height: 1.25; }
     .details__head p { color: var(--ink-2); }
+    /* The head is high enough for this second line. */
+    .details__event { flex-basis: 100%; line-height: 1.25; }
     /* The hint and the way back share one slot, so that nothing moves between the two. */
     .details__slot { display: flex; align-items: flex-start; gap: .75rem; min-height: 2.125rem; }
     .details__slot p { color: var(--ink-3); text-wrap: pretty; }
@@ -754,7 +759,7 @@
     /* Values stand below their names, and the verdict below its icon. */
     @media screen and (max-width: 16rem) {
       .roof__verdict { grid-template-columns: minmax(0, 1fr); }
-      .roof__verdict .button { grid-column: auto; }
+      .roof__verdict .button { grid-column: auto; max-width: 100%; white-space: normal; }
       .details__slot, .rows > div { flex-wrap: wrap; }
       .rows dd { margin-left: auto; white-space: normal; }
       .rows .row--share { grid-template-columns: auto minmax(0, 1fr); }
@@ -798,7 +803,9 @@
       :root { --ground: #ffffff; --gap: var(--sunken); --lane: 4.5rem; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
       body { display: block; }
       .ruler__head { visibility: hidden; }
-      .roof__controls, .details__slot, .setup { display: none; }
+      .roof__controls, .roof__verdict .button, .details__slot, .setup { display: none; }
+      .ruler__now:enabled { border-color: transparent; }
+      .details__head { break-after: avoid; }
       .lane { break-inside: avoid; }
     }
 
@@ -1054,6 +1061,7 @@
       <div class="details__head">
         <h2 id="details-title">Now</h2>
         <p id="details-when"></p>
+        <p class="details__event" id="details-event" hidden></p>
       </div>
       <div class="details__slot">
         <p id="details-hint">Select a moment in the charts to see its details.</p>
@@ -1195,7 +1203,7 @@
     let held = null; // The sample that a click or the slider holds in view.
     let peekX = null; // Where the pointer is on the time axis.
     let paused = false;
-    let failure = null; // The current run of failed polls: { count, title, advice, cause, every, signedOut }.
+    let failure = null; // The current run of failed polls: { count, title, advice, cause, every, signedOut, repeated }.
     let windowMS = 0;
     let span = 1; // The milliseconds that the plots show right now.
     let plotWidth = 1; // The width of the plots in pixels. Reading it again would force a layout.
@@ -1299,7 +1307,9 @@
     }
 
     const maybe = (value, format) => value === null ? null : format(value);
-    const lowerFirst = (text) => text.charAt(0).toLowerCase() + text.slice(1);
+    const upperFirst = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+    // "HTTP 503" stays as it is.
+    const lowerFirst = (text) => /^[A-Z][a-z]/.test(text) ? text.charAt(0).toLowerCase() + text.slice(1) : text;
 
     /* ---------- Readings ---------- */
 
@@ -1733,9 +1743,8 @@
     // A failed poll before an hour in the background is not what the hour is
     // named after, but two long causes are both named.
     function causeOf(elapsed) {
-      const text = [...stops].filter(([, length]) => length >= elapsed / 10).sort((a, b) => b[1] - a[1])
-        .slice(0, 2).map(([cause]) => cause).join(" and ");
-      return text.charAt(0).toUpperCase() + text.slice(1);
+      return upperFirst([...stops].filter(([, length]) => length >= elapsed / 10).sort((a, b) => b[1] - a[1])
+        .slice(0, 2).map(([cause]) => cause).join(" and "));
     }
 
     function append(snapshot, time, responseMS) {
@@ -1762,7 +1771,7 @@
         sample.change = sample.restarted ? "Restarted" : sample.switched ? "Another process" : "";
         if (!sample.switched) sample.previous = { collections: collections(before) };
         if (elapsed > (cause ? 1.8 * REFRESH_MS : Math.max(5 * REFRESH_MS, REFRESH_MS + 15000))) {
-          sample.gap = { cause: cause || (timesBetween(sample, before)[1] < elapsed / 2 ? "Clock changed" : "No data"), length: elapsed };
+          sample.gap = { cause: cause || (timesBetween(sample, before)[1] < elapsed / 2 ? "Clock change" : "No data"), length: elapsed };
         }
       }
       sample.covers = coverageOf(sample, origin);
@@ -1790,9 +1799,10 @@
     /* ---------- Time axis ---------- */
 
     // Distances follow the clock. Only an interruption is squeezed, because
-    // nothing happened in it that the charts could show.
-    function place() {
-      const squeezed = Math.max(6 * REFRESH_MS, windowMS * .03);
+    // nothing happened in it that the charts could show. Its name and its length
+    // need 36 pixels.
+    function place(width) {
+      const squeezed = Math.max(6 * REFRESH_MS, windowMS * .03, windowMS * 36 / width + REFRESH_MS);
       let position = 0;
       samples.forEach((sample, index) => {
         if (index) {
@@ -1829,7 +1839,12 @@
       const index = samples.findIndex((sample) => sample.x >= x);
       const after = samples[index];
       if (index === 0 && after.x - x > edge) return null;
-      if (index > 0 && after.gap && x < Math.min(startOf(after), after.x - edge) && x - samples[index - 1].x > edge) return { x, sample: null, gap: after.gap };
+      if (index > 0 && after.gap) {
+        // A narrow interruption keeps the middle for itself.
+        const [left, right] = [samples[index - 1].x, startOf(after)];
+        if (x >= right) return { x: after.x, sample: after, gap: null };
+        if (x > left + Math.min(edge / 2, (right - left) / 4)) return { x, sample: null, gap: after.gap };
+      }
       const sample = nearestSample(x);
       return sample && { x: sample.x, sample, gap: null };
     }
@@ -1971,7 +1986,7 @@
       const summary = lane.series.map((series, index) => (lane.series.length > 1 ? series.name + " " : "") + (values[index].length ?
         "latest " + (maybe(series.read(samples.at(-1)), lane.format) || "no data") +
         ", lowest " + lane.format(Math.min(...values[index])) + ", highest " + lane.format(Math.max(...values[index])) : "no data"));
-      lane.summary = " the last " + formatSpan(span) + ": " + summary.join("; ") + ".";
+      lane.summary = " the last " + formatSpan(span) + ": " + (lane.note.hidden ? summary.join("; ") : lowerFirst(lane.empty)) + ".";
     }
 
     // The text alternative of a chart has the values that its label shows.
@@ -2021,7 +2036,10 @@
         line.style.left = tick.x / 10 + "%";
         lines.push(line);
         if (left < half || left > width - half) return;
-        const label = element("span", "", format.format(tick.time));
+        // Over several days the same time comes more than once, so midnight shows the date.
+        const start = new Date(tick.time);
+        const day = step >= 180 * MINUTE && !start.getHours() && !start.getMinutes();
+        const label = element("span", "", (day ? clockDay : format).format(tick.time));
         label.style.left = tick.x / 10 + "%";
         labels.push(label);
       });
@@ -2029,7 +2047,12 @@
       byId("tape").replaceChildren(...lines);
     }
 
-    const describeGap = (gap) => gap.cause + ", " + formatSpan(gap.length);
+    // Of two causes, the short text names the one that took longer.
+    const describeGap = (gap, short) => (short ? gap.cause.split(" and ")[0] : gap.cause) + ", " + formatSpan(gap.length);
+
+    // What happened right before a reading.
+    const eventsOf = (sample, short) =>
+      [sample.gap && "after " + lowerFirst(describeGap(sample.gap, short)), sample.change && lowerFirst(sample.change)].filter(Boolean).slice(0, short ? 1 : 2);
 
     // Draws what cuts the time axis: its start, interruptions and restarts.
     const breakNames = element("div");
@@ -2117,30 +2140,31 @@
     // One sample to the left of the window keeps the lines running to the edge.
     const visibleSamples = () => samples.slice(Math.max(0, samples.findIndex((sample) => sample.x >= 0) - 1));
 
+    function drawFor(pixels) {
+      const width = pixels / textScale();
+      place(width);
+      const visible = visibleSamples();
+      drawTicks(visible, width);
+      drawBreaks(visible, width);
+      drawStrip(visible);
+      // Points shrink with the space between them.
+      lanesRoot.style.setProperty("--point", Math.max(3.5, Math.min(6, REFRESH_MS / span * pixels)) + "px");
+      lanes.forEach((lane) => drawLane(lane, visible, pixels));
+      renderPlayhead();
+      renderCursor(pixels);
+    }
+
     function draw() {
       if (!track.clientWidth || !samples.length) return;
       plotWidth = track.clientWidth;
-      place();
-      const visible = visibleSamples();
-      drawTicks(visible, plotWidth / textScale());
-      drawBreaks(visible, plotWidth / textScale());
-      drawStrip(visible);
-      // Points shrink with the space between them.
-      lanesRoot.style.setProperty("--point", Math.max(3.5, Math.min(6, REFRESH_MS / span * plotWidth)) + "px");
-      lanes.forEach((lane) => drawLane(lane, visible, plotWidth));
-      renderPlayhead();
-      renderCursor();
+      drawFor(plotWidth);
     }
 
     // The browser stretches the charts to the paper, but text keeps its size
-    // there, so everything written on the time axis is fitted to a narrow page.
+    // there, so everything on the time axis is fitted to a narrow page.
     const PAPER_WIDTH = 340;
     function drawForPaper() {
-      if (!samples.length) return;
-      const visible = visibleSamples();
-      drawTicks(visible, PAPER_WIDTH / textScale());
-      drawBreaks(visible, PAPER_WIDTH / textScale());
-      renderCursor(PAPER_WIDTH);
+      if (samples.length) drawFor(PAPER_WIDTH);
     }
 
     /* ---------- Time cursor ---------- */
@@ -2165,6 +2189,7 @@
       });
     }
 
+    const OUTSIDE = "before this window"; // Where a held moment is that the charts no longer show.
     function renderCursor(width = plotWidth) {
       const heldInView = held && held.x >= 0;
       playheadLine.hidden = !samples.length || (held && !heldInView);
@@ -2175,24 +2200,27 @@
 
       const moment = peeked || (heldInView ? { x: held.x, sample: held, gap: null } : null);
       const ticks = [...byId("ticks").children];
-      cursorTime.hidden = !moment;
+      cursorTime.hidden = !moment && !held;
       lanes.forEach((lane) => markLane(lane, moment && moment.sample));
-      if (!moment) {
+      if (cursorTime.hidden) {
         ticks.forEach((tick) => tick.classList.remove("is-covered"));
         return;
       }
-      setText(cursorTime, moment.gap ? describeGap(moment.gap) :
-        formatTime(moment.sample.time) + (moment.sample.change ? ", " + lowerFirst(moment.sample.change) : ""));
+      const { x, sample, gap } = moment || { x: 0, sample: held, gap: null };
+      const name = (short) => gap ? describeGap(gap, short) :
+        [formatTime(sample.time), ...(moment ? eventsOf(sample, short) : [OUTSIDE])].join(", ");
+      setText(cursorTime, name(false));
+      if (cursorTime.scrollWidth > Math.min(width, cursorTime.clientWidth)) setText(cursorTime, name(true));
 
       // Measure first and move afterwards, so that the browser lays out the page once.
       const chip = cursorTime.offsetWidth;
-      const chipLeft = Math.min(width - chip, Math.max(0, moment.x / PLOT_WIDTH * width - chip / 2));
+      const chipLeft = Math.min(width - chip, Math.max(0, x / PLOT_WIDTH * width - chip / 2));
       const covered = ticks.map((tick) => {
         const center = parseFloat(tick.style.left) / 100 * width;
         const reach = tick.offsetWidth / 2 + 6;
         return center + reach > chipLeft && center - reach < chipLeft + chip;
       });
-      cursorTime.style.left = "clamp(0px, " + moment.x / 10 + "% - " + chip / 2 + "px, 100% - " + chip + "px)";
+      cursorTime.style.left = "clamp(0px, " + x / 10 + "% - " + chip / 2 + "px, 100% - " + chip + "px)";
       ticks.forEach((tick, index) => tick.classList.toggle("is-covered", covered[index]));
     }
 
@@ -2209,7 +2237,7 @@
       playhead.value = String(held ? Math.max(0, Math.round(held.x)) : PLOT_WIDTH);
       withdraw(byId("now"), "disabled", !held, playhead);
       // Screen readers repeat a value that changes, so "Now" does not list readings.
-      const facts = held ? [formatTime(held.time), verdictOf(held)] : ["Now"];
+      const facts = held ? [formatTime(held.time), ...(held.x < 0 ? [OUTSIDE] : []), verdictOf(held)] : ["Now"];
       if (held) {
         if (held.gap) facts.push("after an interruption: " + lowerFirst(describeGap(held.gap)));
         if (held.change) facts.push(lowerFirst(held.change));
@@ -2249,7 +2277,8 @@
     function step(count) {
       const inView = samples.filter((sample) => sample.x >= 0);
       if (!inView.length) return;
-      const from = held ? Math.max(0, inView.indexOf(held)) : inView.length - 1;
+      const from = held ? inView.indexOf(held) : inView.length - 1;
+      if (from < 0 && count < 0) return; // The held moment is older than the window.
       const to = Math.max(0, from + count);
       if (to >= inView.length - 1) release();
       else hold(inView[to]);
@@ -2494,6 +2523,9 @@
       setText(byId("checks-title"), held || live ? "Checks" : "Checks at the last reading");
       setText(byId("details-when"), held ? formatSpan(newest.time - held.time) + (live ? " ago" : " before the last reading") :
         newest ? formatTime(newest.time) : "");
+      const events = held ? eventsOf(held) : [];
+      byId("details-event").hidden = !events.length;
+      setText(byId("details-event"), upperFirst(events.join(", ")));
       setText(byId("release"), live ? "Back to now" : "Back to the last reading");
       withdraw(byId("release"), "hidden", !held, playhead);
       byId("details-hint").hidden = Boolean(held) || !newest;
@@ -2540,7 +2572,7 @@
       [recentRestarts, failedReadings].some((judge) => resultOf(samples.at(-1), judge).level);
 
     // The next failure is nothing new then. Only three in a row are an outage.
-    const isExpected = () => Boolean(failure) && !failure.signedOut && failure.count < 3 && dropsOut();
+    const isExpected = () => Boolean(failure) && !failure.signedOut && !failure.repeated && failure.count < 3 && dropsOut();
     const isLive = () => !paused && !outdated && (!failure || isExpected());
 
     let lastState = "";
@@ -2627,7 +2659,7 @@
 
     /* ---------- Polling ---------- */
 
-    const stoppedBy = () => paused ? "paused" : document.hidden ? "tab hidden" : null;
+    const stoppedBy = () => paused ? "pause" : document.hidden ? "hidden tab" : null;
 
     // Every poll can trigger a server-side collection, so hidden and paused
     // pages stop polling and resume as soon as they are used again.
@@ -2688,7 +2720,7 @@
       schedulePoll(REFRESH_MS);
 
       if (problem) {
-        failure = { ...problem, count: failure ? failure.count + 1 : 1, every: problem.every || REFRESH_MS };
+        failure = { ...problem, count: failure && !failure.repeated ? failure.count + 1 : 1, every: problem.every || REFRESH_MS };
         misses = misses.filter(({ time }) => isRecent(time, Date.now())).concat({ time: Date.now(), first: failure.count === 1 });
         if (!stoppedBy()) stopFor(problem.cause, stop ? Date.now() : asked);
         renderState();
@@ -2696,7 +2728,10 @@
         return;
       }
       const added = append(snapshot, time, performance.now() - started);
-      failure = null;
+      // The server collects once per refresh, so nobody gets the same snapshot for long.
+      const repeated = !added && started - samples.at(-1).clocks[2] > 2.5 * REFRESH_MS;
+      if (repeated && !stoppedBy()) stopFor("stale data", stop ? Date.now() : asked);
+      failure = repeated ? { title: "No new readings", advice: "The server or a cache keeps sending the same one.", count: 1, every: REFRESH_MS, repeated } : null;
       if (added) {
         const newest = samples.at(-2);
         const shown = span;
@@ -2707,7 +2742,7 @@
       }
       renderDetails();
       renderState();
-      beat();
+      if (!failure) beat();
     }
 
     // Polling goes on, so this tab recovers with its history. A reload would lose that.
@@ -2715,7 +2750,7 @@
 
     function describeAnswer({ type, status }) {
       if (type === "opaqueredirect") {
-        return { title: "Redirected to another address", advice: "Your session may have ended. " + SIGN_IN, cause: "redirected", signedOut: true };
+        return { title: "Redirected to another address", advice: "Your session may have ended. " + SIGN_IN, cause: "redirect", signedOut: true };
       }
       if (status === 401 || status === 403) {
         return { title: "Access denied", advice: "The server answered HTTP " + status + ". " + SIGN_IN, cause: "access denied", signedOut: true };

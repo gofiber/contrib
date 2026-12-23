@@ -220,8 +220,8 @@ replace alerting.
   returns to the newest reading.
 - Lines are never drawn across missing data. A band on the time axis names what
   interrupted the readings: the page was paused, its tab was hidden, or the
-  server did not answer. A dashed line marks a restart, or a reading from another
-  process.
+  server did not answer. The first reading after it names the interruption too. A
+  dashed line marks a restart, or a reading from another process.
 - Latency percentiles are upper bounds, because durations are counted in
   buckets. `≤25 ms` means that the percentile is 25 ms or less.
 - **Save history**, beside the time windows, downloads every reading that the page
@@ -322,9 +322,10 @@ polls again as soon as it is used again, so a forgotten tab does not keep
 triggering collections. A snapshot request that takes longer than the refresh
 interval, or 10 seconds if that is longer, is aborted. While the server does not
 answer, the header says why, the last readings are dimmed, and **Retry now** asks
-again at once. When a snapshot is
-partial, the header names the metric groups that could not be collected. Disk
-details never expose the filesystem path, mountpoint, or device name.
+again at once. The header also says when a cache keeps answering with the same
+snapshot. When a snapshot is partial, the header names the metric groups that
+could not be collected. Disk details never expose the filesystem path,
+mountpoint, or device name.
 
 ## Performance
 

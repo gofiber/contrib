@@ -273,11 +273,11 @@ func TestDashboardNeverInventsData(t *testing.T) {
 	for _, contract := range []string{
 		`function runsOf(`,
 		`function nearestSample(`,
-		`"paused"`,
-		`"tab hidden"`,
+		`"pause"`,
+		`"hidden tab"`,
 		`cause: "no answer"`,
 		`"No data"`,
-		`"Clock changed"`,
+		`"Clock change"`,
 		`"Restarted"`,
 		`"Another process"`,
 	} {
@@ -308,6 +308,11 @@ func TestDashboardVerdictStaysWithinTheData(t *testing.T) {
 		// two processes have nothing to do with each other.
 		`"the 5xx check needs another reading"`,
 		`"several processes answer in turn, so readings switch between them"`,
+		// A cache that repeats one snapshot is not a live service.
+		`"No new readings"`,
+		`"stale data"`,
+		// A held moment that the charts no longer show is not marked in them.
+		`"before this window"`,
 		// Readings that stopped are not shown as current ones.
 		`"Checks at the last reading"`,
 		`"First reading at "`,
@@ -338,8 +343,12 @@ func TestDashboardAccessibilityContract(t *testing.T) {
 	assert.Contains(t, pageHTML, `restore(scrub.before)`)
 	// Charts are images, so their text has the values of the held moment too.
 	assert.Contains(t, pageHTML, `(held ? " at " + formatTime(held.time)`)
+	// An empty chart says why, in its text too.
+	assert.Contains(t, pageHTML, `lowerFirst(lane.empty)`)
+	// A pointer is not needed to learn what interrupted the charts.
+	assert.Contains(t, pageHTML, `id="details-event"`)
 	// Labels on the time axis follow the size of the text in the browser.
-	assert.Contains(t, pageHTML, `plotWidth / textScale()`)
+	assert.Contains(t, pageHTML, `pixels / textScale()`)
 	assert.Equal(t, 3, strings.Count(pageHTML, `type="radio" name="window"`))
 
 	assert.Contains(t, pageHTML, `:focus-visible`)
