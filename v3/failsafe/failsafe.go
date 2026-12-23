@@ -129,8 +129,8 @@ func outcome(c fiber.Ctx, handlerErr error) (err error, refused bool) {
 		return handlerErr, c.Locals(refusedKey{}) != nil
 	}
 	// timeout.New gave up on the handler, or an event stream is open. Either may still be using c.
-	if handlerErr == nil && c.RequestCtx().LastTimeoutErrorResponse() != nil {
-		return fiber.ErrServiceUnavailable, false
+	if c.RequestCtx().LastTimeoutErrorResponse() != nil {
+		return fiber.ErrServiceUnavailable, false // even if OnTimeout answers with a 4xx
 	}
 	return handlerErr, false
 }

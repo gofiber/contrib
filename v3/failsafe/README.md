@@ -226,8 +226,8 @@ In a test, a limiter that learned from everything refused 85% of healthy request
 Only the throttler and the breaker care whether a request failed. Everything that isn't a failure counts as a success, so a 404 can help close a half-open breaker.
 
 - `IsFailure` gets the handler's own error, before the app's `ErrorHandler` answers it. A middleware in between that answers errors itself, such as core's `logger`, leaves it only the status.
-- It decides before the policy does. `HandleErrors` on a builder can only narrow it, and `HandleResult` has nothing to check.
-- A request that core's `timeout` answered always comes with an error, by default a 503. Its handler may still be running, so `IsFailure` should read `c` only when there is no error.
+- Set your own rules there, not on a policy's builder. The policy decides after `IsFailure`, so `HandleErrors` can only narrow it. `HandleIf` and `HandleResult` also see every success, as a nil result and a nil error.
+- For a request that core's `timeout` answered, it always gets `fiber.ErrServiceUnavailable`, even if `OnTimeout` picked another status. The handler may still be running then, so read `c` only when there is no error.
 - A panic frees every slot that the request held. It is a failure only if `recover` runs between `failsafe` and the handler.
 
 ### What happens to refused requests

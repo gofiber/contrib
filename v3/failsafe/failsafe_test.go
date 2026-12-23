@@ -495,18 +495,39 @@ func TestManyRequestsAtOnce(t *testing.T) {
 // timeout.New answers and leaves the handler running, so c is no longer the middleware's to touch.
 func TestAHandlerThatOutlivesItsTimeout(t *testing.T) {
 	t.Parallel()
-	for name, between := range map[string]fiber.Handler{
-		"directly inside":          func(c fiber.Ctx) error { return c.Next() },
-		"behind a swallowed error": func(c fiber.Ctx) error { _ = c.Next(); return nil },
-		"let through by OnReject":  failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), OnReject: letThrough}),
+	next := func(c fiber.Ctx) error { return c.Next() }
+	for name, tc := range map[string]struct {
+		between   fiber.Handler
+		onTimeout fiber.Handler
+		status    int
+		returned  error
+	}{
+		"directly inside": {next, nil, 503, fiber.ErrServiceUnavailable},
+		"behind a swallowed error": {
+			func(c fiber.Ctx) error { _ = c.Next(); return nil }, nil, 503, nil,
+		},
+		"let through by OnReject": {
+			failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), OnReject: letThrough}), nil, 503, fiber.ErrServiceUnavailable,
+		},
+		"answered with a 408": {
+			next, func(fiber.Ctx) error { return fiber.ErrRequestTimeout }, 408, fiber.ErrRequestTimeout,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			breaker := newBreaker(100)
 			limiter := quickLearner()
+			var judged, returned error
 			answered, done := make(chan struct{}), make(chan struct{})
 			app := fiber.New()
-			app.Use(failsafe.New(failsafe.Config{AdaptiveLimiter: limiter, CircuitBreaker: breaker}), between)
+			app.Use(func(c fiber.Ctx) error { returned = c.Next(); return returned })
+			app.Use(failsafe.New(failsafe.Config{
+				AdaptiveLimiter: limiter, CircuitBreaker: breaker,
+				IsFailure: func(c fiber.Ctx, err error) bool {
+					judged = err
+					return failsafe.ConfigDefault.IsFailure(c, err)
+				},
+			}), tc.between)
 			app.Get("/", timeout.New(func(c fiber.Ctx) error {
 				defer close(done)
 				for i := 0; ; i++ {
@@ -519,11 +540,13 @@ func TestAHandlerThatOutlivesItsTimeout(t *testing.T) {
 						c.Locals(i - 1)
 					}
 				}
-			}, timeout.Config{Timeout: time.Millisecond}))
+			}, timeout.Config{Timeout: time.Millisecond, OnTimeout: tc.onTimeout}))
 			status, _ := get(t, app, "/")
 			close(answered)
 			<-done
-			require.Equal(t, fiber.StatusServiceUnavailable, status)
+			require.Equal(t, tc.status, status)
+			require.Equal(t, fiber.ErrServiceUnavailable, judged)
+			require.Equal(t, tc.returned, returned)
 			require.Equal(t, uint(1), breaker.Metrics().Failures())
 			require.Equal(t, 100, limiter.Limit())
 		})
@@ -539,7 +562,7 @@ func TestTimeoutOutsideKeepsTheSlotWithTheHandler(t *testing.T) {
 	app := fiber.New()
 	app.Use(timeout.New(func(c fiber.Ctx) error { return c.Next() }, timeout.Config{Timeout: 50 * time.Millisecond}))
 	app.Use(failsafe.New(failsafe.Config{Bulkhead: slots, CircuitBreaker: breaker}))
-	app.Get("/", func(fiber.Ctx) error { <-release; return nil })
+	app.Get("/", func(fiber.Ctx) error { <-release; return fiber.ErrNotFound })
 	status, _ := get(t, app, "/")
 	require.Equal(t, fiber.StatusServiceUnavailable, status)
 	require.False(t, slots.TryAcquirePermit(), "the handler still runs")
