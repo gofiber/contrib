@@ -8,6 +8,7 @@ import (
 	"github.com/failsafe-go/failsafe-go/adaptivethrottler"
 	"github.com/failsafe-go/failsafe-go/bulkhead"
 	"github.com/failsafe-go/failsafe-go/circuitbreaker"
+	"github.com/failsafe-go/failsafe-go/priority"
 	"github.com/failsafe-go/failsafe-go/ratelimiter"
 	"github.com/gofiber/fiber/v3"
 )
@@ -60,6 +61,12 @@ type Config struct {
 	// Optional. Default: ConfigDefault.IsFailure, which counts a 5xx status and any
 	// error except a *fiber.Error below 500 and a *fiber.BindError.
 	IsFailure func(c fiber.Ctx, err error) bool
+
+	// Priority sets the request's priority, for a prioritized AdaptiveLimiter.
+	// Handlers can read it from c.Context().
+	//
+	// Optional. Default: nil
+	Priority func(c fiber.Ctx) priority.Priority
 
 	// OnReject answers a refused request. err is the error of the policy that refused
 	// it, or of the request's context if that ended first. Returning nil without

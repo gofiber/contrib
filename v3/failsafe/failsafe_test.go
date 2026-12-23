@@ -13,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	failsafego "github.com/failsafe-go/failsafe-go"
 	"github.com/failsafe-go/failsafe-go/adaptivelimiter"
 	"github.com/failsafe-go/failsafe-go/adaptivethrottler"
 	"github.com/failsafe-go/failsafe-go/bulkhead"
 	"github.com/failsafe-go/failsafe-go/circuitbreaker"
+	"github.com/failsafe-go/failsafe-go/priority"
 	"github.com/failsafe-go/failsafe-go/ratelimiter"
 	"github.com/gofiber/contrib/v3/failsafe"
 	"github.com/gofiber/fiber/v3"
@@ -378,6 +380,25 @@ func TestAPanicFreesEverySlot(t *testing.T) {
 	require.True(t, breaker.TryAcquirePermit(), "half-open probe")
 }
 
+func TestPriorityReachesTheLimiterAndTheHandler(t *testing.T) {
+	t.Parallel()
+	var limiterSaw, handlerSaw priority.Priority
+	limiter := adaptivelimiter.NewBuilder[any]().WithLimits(1, 1, 1).
+		OnLimitExceeded(func(e failsafego.ExecutionEvent[any]) { limiterSaw = priority.FromContext(e.Context()) }).
+		Build()
+	app := fiber.New()
+	app.Use(failsafe.New(failsafe.Config{
+		AdaptiveLimiter: limiter,
+		Priority:        func(fiber.Ctx) priority.Priority { return priority.VeryHigh },
+	}))
+	app.Get("/", func(c fiber.Ctx) error { handlerSaw = priority.FromContext(c.Context()); return nil })
+	get(t, app, "/")
+	require.Equal(t, priority.VeryHigh, handlerSaw)
+	limiter.TryAcquirePermit()
+	get(t, app, "/")
+	require.Equal(t, priority.VeryHigh, limiterSaw)
+}
+
 // Letting refused requests through and only logging them is a way to try limits out.
 func TestOnRejectCanLetTheRequestThrough(t *testing.T) {
 	t.Parallel()
@@ -417,6 +438,20 @@ func TestARequestWhoseContextEndsWhileItWaitsIsRefused(t *testing.T) {
 	require.ErrorIs(t, refusal, context.Canceled)
 	full.ReleasePermit()
 	require.True(t, full.TryAcquirePermit(), "the wait took no slot")
+}
+
+// The middleware cancels a context of its own to keep the limiter from learning. It must not be the handler's.
+func TestTheHandlersContextIsNeverCancelled(t *testing.T) {
+	t.Parallel()
+	var kept context.Context
+	app := fiber.New()
+	app.Use(failsafe.New(failsafe.Config{
+		AdaptiveLimiter: adaptivelimiter.NewWithDefaults[any](),
+		Priority:        func(fiber.Ctx) priority.Priority { return priority.High },
+	}))
+	app.Get("/", func(c fiber.Ctx) error { kept = c.Context(); return io.ErrUnexpectedEOF })
+	get(t, app, "/")
+	require.NoError(t, kept.Err())
 }
 
 func TestManyRequestsAtOnce(t *testing.T) {

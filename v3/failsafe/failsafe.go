@@ -7,6 +7,7 @@ import (
 	"errors"
 
 	failsafego "github.com/failsafe-go/failsafe-go"
+	"github.com/failsafe-go/failsafe-go/priority"
 	"github.com/gofiber/fiber/v3"
 )
 
@@ -28,6 +29,11 @@ func New(config Config) fiber.Handler {
 		}
 
 		ctx := c.Context()
+		if cfg.Priority != nil {
+			ctx = priority.ContextWithPriority(ctx, cfg.Priority(c))
+			c.SetContext(ctx)
+		}
+
 		var ran, succeeded bool
 		var handlerErr, refusal error
 
