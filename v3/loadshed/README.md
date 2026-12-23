@@ -142,7 +142,7 @@ LoadCriteria is an interface in the LoadShed middleware that defines the criteri
 
 `CPULoadCriteria` determines the load on the system based on CPU usage and decides whether to shed incoming requests. It operates on the following principles:
 
-- **CPU Usage Measurement**: It measures the CPU usage over a specified interval.
+- **CPU Usage Measurement**: It measures the CPU usage over a specified interval. The default getter does not count the time a CPU idles while waiting for I/O (Linux `iowait`).
 - **Thresholds**: Utilizes `LowerThreshold` and `UpperThreshold` values to decide when to start shedding requests.
 - **Proportional Rejection Probability**:
   - **Below `LowerThreshold`**: No requests are rejected, as the system is considered under acceptable load.
