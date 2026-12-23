@@ -3,7 +3,7 @@ module github.com/gofiber/contrib/v3/mcp
 go 1.26.0
 
 require (
-	github.com/gofiber/fiber/v3 v3.8.1-0.20261222111133-71d57422aabe
+	github.com/gofiber/fiber/v3 v3.8.1-0.20261223162609-7af275fb055d
 	github.com/gofiber/utils/v2 v2.6.7
 	github.com/modelcontextprotocol/go-sdk v1.9.1-0.20261218133218-508fb6849e4c
 	github.com/stretchr/testify v1.12.1
@@ -11,7 +11,7 @@ require (
 )
 
 require (
-	github.com/gofiber/schema v1.11.3 // indirect
+	github.com/gofiber/schema v1.11.4 // indirect
 	github.com/google/jsonschema-go v0.4.4 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
