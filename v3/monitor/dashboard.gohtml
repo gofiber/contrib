@@ -415,6 +415,9 @@
 
     [data-held="true"] .playhead::-webkit-slider-thumb { border-color: var(--ink); }
     [data-held="true"] .playhead::-moz-range-thumb { border-color: var(--ink); }
+    /* The held moment is older than the window, so this is not its place. */
+    [data-held="outside"] .playhead::-webkit-slider-thumb { border-color: var(--ink-3); }
+    [data-held="outside"] .playhead::-moz-range-thumb { border-color: var(--ink-3); }
     .playhead:focus-visible { outline: none; }
     .playhead:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--middle); outline-offset: 2px; }
     .playhead:focus-visible::-moz-range-thumb { outline: 2px solid var(--middle); outline-offset: 2px; }
@@ -2233,7 +2236,7 @@
     function renderPlayhead() {
       playhead.hidden = false;
       byId("now").hidden = false;
-      page.dataset.held = String(Boolean(held));
+      page.dataset.held = held && held.x < 0 ? "outside" : String(Boolean(held));
       playhead.value = String(held ? Math.max(0, Math.round(held.x)) : PLOT_WIDTH);
       withdraw(byId("now"), "disabled", !held, playhead);
       // Screen readers repeat a value that changes, so "Now" does not list readings.
