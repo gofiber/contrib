@@ -21,7 +21,8 @@ We only support the latest two versions of Go. Visit [https://go.dev/doc/devel/r
 1. **Closed State:**  
    - Requests are allowed to pass normally.  
    - Failures are counted.  
-   - If failures exceed a defined **threshold**, the circuit switches to **Open** state.  
+   - If failures reach a defined **threshold**, the circuit switches to **Open** state.  
+   - A success starts the count over, unless an `Interval` is set.  
 
 2. **Open State:**  
    - Requests are **blocked immediately** to prevent overload.  
@@ -94,11 +95,11 @@ reclaims it, or `Timeout` has passed since it was taken.
 
 | Property | Type | Description | Default |
 |:---------|:-----|:------------|:--------|
-| FailureThreshold | `int` | Number of failures required to open the circuit | `5` |
+| FailureThreshold | `int` | Number of failures required to open the circuit: in a row, or within one `Interval` if that is set | `5` |
 | Timeout | `time.Duration` | How long the circuit stays open before a probe is allowed, and the longest a probe keeps its half-open slot | `5 * time.Second` |
 | SuccessThreshold | `int` | Number of successful probes required to close the circuit | `1` |
 | HalfOpenMaxConcurrent | `int` | Max concurrent probes in half-open state | `1` |
-| Interval | `time.Duration` | Period after which failure counts reset in closed state. Zero means failures accumulate until the circuit opens. | `0` |
+| Interval | `time.Duration` | Period after which failure counts reset in closed state; successes do not reset them. Zero means that a success resets the count, so the circuit opens after `FailureThreshold` failures in a row. | `0` |
 | IsFailure | `func(c fiber.Ctx, err error) bool` | Decides whether a served request counts as a failure; it is not asked for a request the server refused before routing. An outcome it does not count that ends with a 4xx status or a request `*fiber.BindError` is neutral, unless the bind error carries a 5xx or nil `*fiber.Error`. | `Status >= 500`, taken from a returned `*fiber.Error` or else from the response; any other returned error except a request `*fiber.BindError` |
 | Clock | `func() time.Time` | Reads the current time. Recovery is derived from it, so substituting a clock drives the circuit through every state without waiting. | `time.Now` |
 | OnOpen | `func(fiber.Ctx) error` | Answers a request **refused because the circuit is open** | `503 response` |
@@ -142,6 +143,8 @@ This guide explains how to use a Circuit Breaker in a Fiber application at diffe
 
 A **global** Circuit Breaker protects all routes.
 
+> **Warning:** every route behind a breaker goes offline when it opens, and any client that can make one of these routes fail, for example with an input that ends in a `500`, can open it. While the circuit is half-open, a single failed probe opens it again. Prefer one breaker per dependency, on the routes that use it (see [section 8](#8-advanced-multiple-circuit-breakers-for-different-services)), and answer bad input with a `4xx`, which does not count as a failure.
+
 **Example: Applying Circuit Breaker to All Routes**
 
 ```go
@@ -157,7 +160,7 @@ func main() {
     
     // Create a new Circuit Breaker with custom configuration
     cb := circuitbreaker.New(circuitbreaker.Config{
-        FailureThreshold: 3,               // Max failures before opening the circuit
+        FailureThreshold: 3,               // Failures in a row before opening the circuit
         Timeout:          5 * time.Second, // Wait time before retrying
         SuccessThreshold: 2,               // Required successes to move back to closed state
     })
@@ -296,7 +299,7 @@ cb := circuitbreaker.New(circuitbreaker.Config{
 
 ### 7. Circuit Breaker with Failure Count Reset Interval
 
-Use `Interval` to reset the failure count once the interval has elapsed in the closed state. The reset is applied lazily: the next failure reported after the interval has elapsed starts a fresh count instead of carrying the old one over. Without `Interval`, failures accumulate indefinitely in the closed state until the threshold is reached.
+Use `Interval` to reset the failure count once the interval has elapsed in the closed state. The reset is applied lazily: the next failure reported after the interval has elapsed starts a fresh count instead of carrying the old one over. Successes do not reset the count while `Interval` is set. Without `Interval`, a success in the closed state resets it, and only failures in a row reach the threshold.
 
 ```go
 cb := circuitbreaker.New(circuitbreaker.Config{
