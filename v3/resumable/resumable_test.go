@@ -231,7 +231,7 @@ func TestMountedAnywhere(t *testing.T) {
 	}
 }
 
-// An app may check who an upload belongs to by its path or its ID, so no other spelling must lead to it.
+// An app may check who an upload belongs to by its path or its ID, so no other spelling may lead to it.
 func TestUploadHasOneSpelling(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -368,7 +368,7 @@ func TestMaxSize(t *testing.T) {
 	require.Equal(t, fiber.StatusRequestEntityTooLarge, res.StatusCode)
 	require.Contains(t, text, "maximum size exceeded")
 
-	// A part that says that it is too long must not finish the upload.
+	// A part whose Content-Length is too long must not finish the upload.
 	url := s.create("/files", 5)
 	res, _ = s.patch(url, 0, "123456")
 	require.Equal(t, fiber.StatusRequestEntityTooLarge, res.StatusCode)
@@ -500,7 +500,7 @@ func TestOnFinish(t *testing.T) {
 	require.Equal(t, []string{"ann " + id(url) + " hello world"}, finished)
 	require.Equal(t, "/downloads/"+id(url), res.Header.Get("X-Download"))
 
-	// The pieces of a parallel upload are no files of their own.
+	// The parts of a parallel upload are not files of their own.
 	finished = nil
 	var parts []string
 	for _, part := range []string{"hello ", "world"} {
@@ -514,7 +514,7 @@ func TestOnFinish(t *testing.T) {
 	require.Equal(t, []string{"bob " + id(res.Header.Get("Location")) + " hello world"}, finished)
 }
 
-// tusd puts the reason of a failure in the response, and Fiber leaves that to the app's ErrorHandler.
+// tusd puts the reason for a failure in the response. In Fiber, that is up to the app's ErrorHandler.
 func TestErrorsGoToTheErrorHandler(t *testing.T) {
 	t.Parallel()
 	errScan := errors.New("scanner is down")
@@ -538,7 +538,7 @@ func TestErrorsGoToTheErrorHandler(t *testing.T) {
 	require.Equal(t, fiber.StatusBadGateway, res.StatusCode)
 	require.Equal(t, errScan, got)
 
-	// tusd answers what the client got wrong.
+	// tusd itself answers a client's mistakes.
 	got = nil
 	res, _ = s.patch(url, 3, "lo")
 	require.Equal(t, fiber.StatusConflict, res.StatusCode)
@@ -568,7 +568,7 @@ func TestNothingIsLogged(t *testing.T) {
 	require.Empty(t, out.String())
 }
 
-// tusd starts goroutines that wait for the end of the request's context, also if a hook panics.
+// tusd starts goroutines that wait for the end of the request's context, even if a hook panics.
 func TestNoGoroutinesStayBehind(t *testing.T) {
 	app := newApp()
 	app.Use(recover.New())
@@ -814,7 +814,7 @@ func TestBodyReadByAnEarlierHandler(t *testing.T) {
 				return string(content)
 			}
 
-			// The handler cannot read it all, and fasthttp then has the text of the error for a body.
+			// The handler cannot read it all, and fasthttp puts the text of the error in its place.
 			conn := s.open(url, 0, 2*stalled, make([]byte, stalled))
 			require.Equal(t, fiber.StatusInternalServerError, statusOf(t, conn))
 			require.Empty(t, stored())
@@ -823,7 +823,7 @@ func TestBodyReadByAnEarlierHandler(t *testing.T) {
 			require.Equal(t, fiber.StatusNoContent, res.StatusCode, text)
 			require.Equal(t, "hello", stored())
 
-			// Without a length there is no telling the two apart.
+			// Without a length, the middleware cannot tell whether the handler got all of it.
 			res, _ = s.patchChunked(url, 5, " world")
 			require.Equal(t, fiber.StatusInternalServerError, res.StatusCode)
 			require.Equal(t, "hello", stored())

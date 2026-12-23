@@ -11,7 +11,7 @@ import (
 type Store interface {
 	handler.DataStore
 
-	// UseIn registers the store, and what it supports of the tus protocol.
+	// UseIn registers the store and the parts of the tus protocol that it supports.
 	UseIn(composer *handler.StoreComposer)
 }
 
@@ -30,9 +30,9 @@ type Config struct {
 	// Required.
 	Store Store
 
-	// Locker keeps two requests from writing to the same upload at once. Every New makes
-	// its own by default, so middlewares that share a store need a common one. Prefork
-	// needs one that works across processes, such as tusd's filelocker.
+	// Locker keeps two requests from writing to the same upload at once. By default every
+	// New makes its own. Give middlewares that share a store the same one. Prefork needs
+	// one that works across processes, such as tusd's filelocker.
 	//
 	// Optional. Default: memorylocker.New()
 	Locker handler.Locker

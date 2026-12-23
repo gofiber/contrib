@@ -22,7 +22,7 @@ import (
 )
 
 // tusdURL is what tusd puts in front of an upload's ID in the URLs it sends.
-// Where the uploads really are depends on the route, so serve swaps it for the path.
+// serve replaces it with the path of the uploads, which depends on the route.
 const tusdURL = "http://tusd/"
 
 var (
@@ -82,7 +82,7 @@ func newMiddleware(config Config, tus handler.Config) fiber.Handler {
 		if !c.App().Server().StreamRequestBody {
 			return errNotStreaming
 		}
-		// Fiber also runs middleware for a request the server refused, with the status set.
+		// Fiber also runs middleware for a request that the server has refused, with the status set.
 		if c.Response().StatusCode() >= fiber.StatusBadRequest {
 			return nil
 		}
@@ -94,7 +94,7 @@ func newMiddleware(config Config, tus handler.Config) fiber.Handler {
 	}
 }
 
-// isDownload reports whether the client wants the file. That is up to the app, at the same URLs.
+// isDownload reports whether a request is for a download, which the app may offer at the same URLs.
 // tus has no GET, and its HEAD names the protocol version.
 func isDownload(c fiber.Ctx) bool {
 	return c.Method() == fiber.MethodGet || (c.Method() == fiber.MethodHead && c.Get("Tus-Resumable") == "")
@@ -111,8 +111,8 @@ func splitPath(c fiber.Ctx) (base, id string) {
 	return strings.Join(parts[:n], "/") + "/", parts[n]
 }
 
-// isCanonical reports whether id is the one spelling of an ID. A store may find the same upload
-// under others, such as a//b, a/b/ or x/../a/b, which would get past an app's own checks.
+// isCanonical reports whether id is spelled the one way that is accepted. A store may find the same
+// upload as a//b, a/b/ or x/../a/b, and those would get past an app's own checks.
 func isCanonical(id string) bool {
 	return path.Clean("/"+id) == "/"+id && !strings.Contains(id, `\`)
 }
@@ -199,7 +199,7 @@ func newRequestBody(req *fasthttp.Request) (*requestBody, error) {
 	if req.IsBodyStream() {
 		return &requestBody{reader: req.BodyStream()}, nil
 	}
-	// If a handler in front could not read all of the body, fasthttp has the text of the error in its place.
+	// If a handler in front could not read all of the body, fasthttp puts the text of the error in its place.
 	body := req.Body()
 	if len(body) > 0 && len(body) != req.Header.ContentLength() {
 		return nil, errBodyRead
@@ -269,7 +269,7 @@ func (x *exchange) end() {
 	x.conn = nil
 }
 
-// failureLog is tusd's logger. It hands the reason of a failure to the exchange
+// failureLog is tusd's logger. It hands the reason for a failure to the exchange
 // and drops the rest, which only repeats what the response says.
 type failureLog struct{}
 
