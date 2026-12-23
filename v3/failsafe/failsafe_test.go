@@ -344,6 +344,30 @@ func TestRefusalsAreNotFailures(t *testing.T) {
 	}
 }
 
+// A retry in between runs the inner failsafe again, and only the last run counts.
+func TestARefusalIsForgottenWhenTheRequestRunsAgain(t *testing.T) {
+	t.Parallel()
+	outer, inner := newBreaker(100), openBreaker()
+	runs := 0
+	app := fiber.New()
+	app.Use(failsafe.New(failsafe.Config{CircuitBreaker: outer}))
+	app.Use(func(c fiber.Ctx) error {
+		if runs++; runs > 1 {
+			return c.Next()
+		}
+		if err := c.Next(); err == nil {
+			return nil
+		}
+		inner.Close()
+		return c.RestartRouting()
+	})
+	app.Get("/", failsafe.New(failsafe.Config{CircuitBreaker: inner}), func(fiber.Ctx) error { return io.ErrUnexpectedEOF })
+	status, _ := get(t, app, "/")
+	require.Equal(t, fiber.StatusInternalServerError, status)
+	require.Equal(t, uint(1), inner.Metrics().Failures())
+	require.NotZero(t, outer.Metrics().Failures(), "the retry reached the handler, which failed")
+}
+
 func TestAdaptiveLimiterLearnsOnlyFromSuccesses(t *testing.T) {
 	t.Parallel()
 	nested := failsafe.New(failsafe.Config{Bulkhead: fullBulkhead()})

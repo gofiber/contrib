@@ -27,6 +27,9 @@ func New(config Config) fiber.Handler {
 		if (cfg.Next != nil && cfg.Next(c)) || unreadable(c) {
 			return c.Next()
 		}
+		if c.Locals(refusedKey{}) != nil {
+			c.Locals(refusedKey{}, nil) // from an earlier run of a request that is retried
+		}
 
 		ctx := c.Context()
 		if cfg.Priority != nil {
