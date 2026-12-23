@@ -467,9 +467,9 @@ func (cb *CircuitBreaker) recordFailure(now time.Time, adm admission) {
 // Only a probe of the current half-open window vouches for recovery, by the
 // same matching rule the failure path uses.
 func (cb *CircuitBreaker) recordSuccess(now time.Time, adm admission) bool {
-	// A closed circuit counts no successes, so the path that carries the
-	// traffic needs no more than the read lock. It keeps failures from being
-	// counted meanwhile, and the load keeps successes from contending on a write.
+	// A closed circuit counts no successes. Without an Interval, one ends the
+	// run of failures; with one, they age out instead. The read lock is enough:
+	// no failure is counted meanwhile, and the load avoids a contended write.
 	cb.mutex.RLock()
 	closed := cb.state == StateClosed
 	if closed && cb.interval <= 0 && adm.current(cb.gen) && cb.failureCount.Load() != 0 {
