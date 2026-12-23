@@ -74,6 +74,9 @@ type Config struct {
 	// it, or of the request's context if that ended first. Returning nil without
 	// writing a response sends an empty 200.
 	//
+	// It can let the request through with c.Next, past the other policies in this config.
+	// A failsafe around this one then counts a success, even if the handler fails.
+	//
 	// Optional. Default: ConfigDefault.OnReject, which returns
 	// fiber.ErrTooManyRequests for the rate limiter and fiber.ErrServiceUnavailable
 	// for the rest.

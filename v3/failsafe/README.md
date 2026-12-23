@@ -131,7 +131,8 @@ func main() {
 
 	prioritizer := adaptivelimiter.NewPrioritizer()
 	// Calibrations decide which priorities to refuse. Without them, priorities do nothing.
-	stop := prioritizer.ScheduleCalibrations(context.Background(), 50*time.Millisecond)
+	ctx, stop := context.WithCancel(context.Background())
+	prioritizer.ScheduleCalibrations(ctx, 50*time.Millisecond)
 	app.Hooks().OnPreShutdown(func() error { stop(); return nil })
 
 	app.Use(failsafe.New(failsafe.Config{
@@ -234,8 +235,13 @@ Only the throttler and the breaker care whether a request failed. Everything tha
 
 - `OnReject` gets failsafe-go's error, so `errors.Is(err, circuitbreaker.ErrOpen)` works. If the request's context ended while it waited, `OnReject` gets the context's error.
 - By default the refusal goes to the app's `ErrorHandler`, like any other error. There is no `Retry-After` header, because only the breaker knows when to try again.
-- `OnReject` can call `c.Next()`, for example to log what a new limit would refuse before you enforce it.
-- When one `failsafe` runs inside another, the outer one doesn't take a refusal by the inner one for a failure.
+- `OnReject` can call `c.Next()` to let the request through, for example to log what a new limit would refuse before you enforce it.
+
+### Using more than one
+
+An outer `failsafe` counts a refusal by an inner one as a success, not as a failure. A flood of refusals can still hide real failures from an outer breaker, so put the breaker in the same config as the limits, or further in.
+
+Give a limit that you only try out a `failsafe` of its own, and add it before the others. The requests that it lets through skip the other policies in its own config, and an outer `failsafe` counts them as successes even if the handler fails.
 
 ### Which requests skip the policies
 
@@ -250,7 +256,7 @@ Those for which `Next` returns true, and those that Fiber's server couldn't read
 - **Mixed routes.** An adaptive limiter learns one normal response time. Routes with very different speeds need a limiter each.
 - **Defaults of the builders.** `adaptivelimiter.NewWithDefaults` starts at 20 requests at once and stops at 200. In a test, a healthy app that needed 100 at once refused half its requests in the first minute. Quiet traffic also shrinks the limit, down to 5 when requests come one at a time, so set all three with `WithLimits(min, max, initial)`. `circuitbreaker.NewWithDefaults` opens after a single failure and stays open for a minute.
 - **Waiting.** Once queueing is on, requests wait as long as it takes unless `WithMaxWaitTime` is set, even after the client has left. Prioritized limiters always queue.
-- **Priorities need `ScheduleCalibrations`.** Without it they do nothing. In a test, 56% of high-priority and 55% of low-priority requests got through, against 98% and 12% with it.
+- **Priorities need `ScheduleCalibrations`.** Without it they do nothing, and limiters that share a prioritizer refuse nothing at all. In a test, 56% of high-priority and 55% of low-priority requests got through, against 98% and 12% with it.
 - **Priorities need tuning.** With failsafe-go's default queue, 38% of high-priority and 30% of low-priority requests got through. With `WithQueueing(2, 10)` it was 100% and 41%, and p99 rose from 128 to about 230 ms. Both were calibrated every 50 ms.
 - **Cost.** One or two policies add about 0.6 to 1.5 µs and 20 to 39 allocations per request.
 - **Versions.** failsafe-go is still pre-1.0, and its types are part of `Config`, so its breaking changes become ours. This module stays on v0.x until failsafe-go reaches 1.0.
