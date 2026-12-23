@@ -2977,7 +2977,9 @@
     renderDetails();
     renderState();
     new ResizeObserver(draw).observe(track);
-    new ResizeObserver(updateTabStop).observe(byId("details"));
+    // The column also begins to scroll when its content gets a row more.
+    const tabStop = new ResizeObserver(updateTabStop);
+    [byId("details"), byId("details").lastElementChild].forEach((node) => tabStop.observe(node));
     document.addEventListener("visibilitychange", stopOrGoOn);
     window.addEventListener("beforeprint", drawForPaper);
     window.addEventListener("afterprint", draw);
