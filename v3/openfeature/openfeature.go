@@ -86,11 +86,12 @@ func RequireFlag(flag string, config ...FlagConfig) fiber.Handler {
 // Fiber reuses, but providers keep them, to report who saw which variant or as a cache key.
 func extend(base, evalCtx openfeature.EvaluationContext) openfeature.EvaluationContext {
 	attributes := base.Attributes()
+	copies := map[identity]reflect.Value{}
 	for name, value := range evalCtx.Attributes() {
 		if text, ok := value.(string); ok { // the usual case, without reflection
 			value = strings.Clone(text)
 		} else if value != nil {
-			value = deepCopy(reflect.ValueOf(value)).Interface()
+			value = deepCopy(reflect.ValueOf(value), copies).Interface()
 		}
 		attributes[strings.Clone(name)] = value
 	}
@@ -98,32 +99,47 @@ func extend(base, evalCtx openfeature.EvaluationContext) openfeature.EvaluationC
 	return openfeature.NewEvaluationContext(strings.Clone(targetingKey), attributes)
 }
 
+// identity tells one slice or map from another.
+type identity struct {
+	typ     reflect.Type
+	pointer any // an unsafe.Pointer
+	length  int
+}
+
 // deepCopy copies a string, slice or map of any type, such as fiber.Map, including the ones nested
-// in it. It returns other values unchanged.
-func deepCopy(v reflect.Value) reflect.Value {
+// in it. It returns other values unchanged. copies has the copy of every slice and map met so far, so
+// one that contains itself does not recurse forever.
+func deepCopy(v reflect.Value, copies map[identity]reflect.Value) reflect.Value {
 	switch v.Kind() {
 	case reflect.String:
 		return reflect.ValueOf(strings.Clone(v.String())).Convert(v.Type())
 	case reflect.Interface:
 		if !v.IsNil() {
-			return deepCopy(v.Elem())
+			return deepCopy(v.Elem(), copies)
 		}
-	case reflect.Slice:
-		if !v.IsNil() {
-			copied := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+	case reflect.Slice, reflect.Map:
+		if v.IsNil() {
+			return v
+		}
+		id := identity{v.Type(), v.UnsafePointer(), v.Len()}
+		copied, met := copies[id]
+		if met {
+			return copied
+		}
+		if v.Kind() == reflect.Slice {
+			copied = reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+			copies[id] = copied
 			for i := range v.Len() {
-				copied.Index(i).Set(deepCopy(v.Index(i)))
+				copied.Index(i).Set(deepCopy(v.Index(i), copies))
 			}
 			return copied
 		}
-	case reflect.Map:
-		if !v.IsNil() {
-			copied := reflect.MakeMapWithSize(v.Type(), v.Len())
-			for key, value := range v.Seq2() {
-				copied.SetMapIndex(deepCopy(key), deepCopy(value))
-			}
-			return copied
+		copied = reflect.MakeMapWithSize(v.Type(), v.Len())
+		copies[id] = copied
+		for entries := v.MapRange(); entries.Next(); {
+			copied.SetMapIndex(deepCopy(entries.Key(), copies), deepCopy(entries.Value(), copies))
 		}
+		return copied
 	}
 	return v
 }

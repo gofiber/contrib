@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -262,6 +263,30 @@ func TestAProviderCanKeepTheEvaluationContext(t *testing.T) {
 			}
 		})
 	}
+}
+
+// JSON cannot express it, but a map or slice in Go can contain itself.
+func TestAnAttributeCanContainItself(t *testing.T) {
+	t.Parallel()
+	attributes := func(user string) map[string]any {
+		group, list := fiber.Map{"user": user}, []any{user, nil, nil}
+		group["self"], group["converted"] = group, map[string]any(group)
+		list[1], list[2] = list, list[:1]
+		return map[string]any{"group": group, "list": list}
+	}
+	original := attributes("ann")
+	var kept []openfeature.FlattenedContext
+	app := fiber.New()
+	app.Get("/", fiberopenfeature.RequireFlag("beta", fiberopenfeature.FlagConfig{
+		Client: newClient(t, flags{"beta": recording(&kept)}),
+		EvaluationContext: func(fiber.Ctx) openfeature.EvaluationContext {
+			return openfeature.NewTargetlessEvaluationContext(original)
+		},
+	}))
+	get(t, app, "/", "")
+	original["group"].(fiber.Map)["user"], original["list"].([]any)[0] = "bob", "bob"
+	// Not with require.Equal, which would print a difference without end.
+	require.True(t, reflect.DeepEqual(openfeature.FlattenedContext(attributes("ann")), kept[0]))
 }
 
 // Requests can share what the app returns, so the middleware must not write to it. A write would put
