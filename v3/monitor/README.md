@@ -177,6 +177,7 @@ the readings that caused a problem:
 | --------------------- | ----------------------------- | -------- |
 | 5xx, last minute      | 1% of responses               | 5% of responses and at least 5 failures |
 | Restarts, last minute | 3 restarts                    | |
+| Failed readings       | 2 interruptions in a minute   | |
 | Host CPU              | 90% for 5 readings in a row   | |
 | Host memory           | 90%                           | 95% |
 | Disk                  | 90%                           | 95% |
@@ -185,12 +186,19 @@ A reading that is critical for 5xx by itself changes the header at once. The
 check then covers the time since that reading instead of the whole minute, so an
 incident stays in the header while it lasts and fades after it ends. The page
 names the time that a check covers, such as `5xx, last 24 s`. With a `Refresh`
-above 30 seconds, the two checks of the last minute cover two refresh intervals
-instead.
+above 30 seconds, the first three checks cover two refresh intervals instead of a
+minute.
 
-The restart check is listed only while it warns. One or two restarts are just a
-note in the header. The check is off while several processes answer in turn,
-because a rolling deployment brings one new process after the other.
+The checks on restarts and failed readings are listed only while they warn:
+
+- One or two restarts are just a note in the header. The check is off while
+  several processes answer in turn, because a rolling deployment brings one new
+  process after the other.
+- A reading fails when the monitor does not answer the page with a snapshot. One
+  such interruption changes the header only while it lasts. When it happens again
+  within a minute, for example because one of several processes is dead, the
+  header keeps saying how many of the last readings failed. Repeated restarts
+  explain such failures, so only the restarts are named then.
 
 The first reading after the page opens can cover any length of time since the last
 visit, so the 5xx check usually waits for the second one. Counts that say `about`
@@ -230,7 +238,8 @@ readings as points instead of joining them into one line. The 5xx check compares
 each reading with an earlier one of the same process, and adds up the results.
 
 When a session ends and the monitor redirects to a sign-in page or answers 401 or
-403, the header says so and offers to reload the page.
+403, the header says so and offers to open the address in a new tab. After signing
+in there, the page goes on by itself and still has its readings.
 
 ## JSON
 
@@ -312,7 +321,8 @@ The dashboard stops polling while it is paused or its browser tab is hidden, and
 polls again as soon as it is used again, so a forgotten tab does not keep
 triggering collections. A snapshot request that takes longer than the refresh
 interval, or 10 seconds if that is longer, is aborted. While the server does not
-answer, the header says why and the last readings are dimmed. When a snapshot is
+answer, the header says why, the last readings are dimmed, and **Retry now** asks
+again at once. When a snapshot is
 partial, the header names the metric groups that could not be collected. Disk
 details never expose the filesystem path, mountpoint, or device name.
 
@@ -349,12 +359,15 @@ filesystem paths, or device names.
 - The business-request hot path uses time reads and atomic operations; system
   and runtime collection is not performed there.
 - The embedded dashboard has no external JavaScript, CSS, font, or chart
-  dependency.
+  dependency. Its script and its styles are inline, so an app that sends a
+  `Content-Security-Policy` header has to allow `'unsafe-inline'` for `script-src`
+  and `style-src` on this route. Otherwise the page stays at "Connecting".
 - It follows the browser color scheme until the other theme is chosen on the
   page, and remembers that choice. Switching back follows the browser again.
 - It works with a keyboard and with assistive technologies: arrow keys move the
   slider from reading to reading, every chart describes its latest, lowest, and
-  highest values, and changes of the checks are announced.
+  highest values and those of the selected moment, and changes of the checks are
+  announced. The layout follows the text size of the browser.
 - Linux, macOS, and Windows are supported with graceful degradation when a
   metric is unavailable. Load averages are intentionally unsupported on Windows
   because gopsutil's Windows implementation starts a background sampler.

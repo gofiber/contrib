@@ -164,6 +164,8 @@ func TestDashboardLanes(t *testing.T) {
 		`id="details"`,
 	)
 	assert.Equal(t, 8, strings.Count(pageHTML, `class="lane__plot" role="img"`))
+	// The rows are known before the lanes arrive, so that a slow link moves nothing.
+	assert.Contains(t, pageHTML, `id="lanes" style="--lanes: 8"`)
 }
 
 // Every reading of the snapshot stays on the page without opening anything.
@@ -175,7 +177,7 @@ func TestDashboardDetails(t *testing.T) {
 	details, _, found = strings.Cut(details, "</aside>")
 	require.True(t, found)
 
-	assertInOrder(t, details, `id="details-title"`, `id="copy"`, `>Checks</h3>`, `>Responses</h3>`, `>Process</h3>`, `>Heap</h3>`, `>Garbage collector</h3>`, `>Host</h3>`, `>This page</h3>`)
+	assertInOrder(t, details, `id="details-title"`, `id="copy"`, `>Checks</h3>`, `>Responses since start</h3>`, `>Process</h3>`, `>Heap</h3>`, `>Garbage collector</h3>`, `>Host</h3>`, `>This page</h3>`)
 	for _, id := range []string{
 		"status-1xx", "status-2xx", "status-3xx", "status-4xx", "status-5xx", "requests",
 		"uptime", "pid", "threads", "descriptors", "process-connections", "gomaxprocs",
@@ -196,6 +198,8 @@ func TestDashboardExplainsRouteOnlyMount(t *testing.T) {
 	require.NoError(t, err)
 	assert.Regexp(t, `const RECORDS_HTTP =\s+false\s*;`, routeOnly.index)
 	assert.NotContains(t, routeOnly.index, `id="lane-requests"`)
+	assert.Contains(t, routeOnly.index, `id="lanes" style="--lanes: 5"`)
+	assert.Equal(t, 5, strings.Count(routeOnly.index, `class="lane__plot" role="img"`))
 	assert.NotContains(t, routeOnly.index, `id="detail-status-2xx"`)
 	assertInOrder(t, routeOnly.index,
 		`id="lane-cpu"`, `id="lane-network"`, `id="http-setup"`, `HTTP traffic is not recorded`, `monitor.Config{`, `Next: func(c fiber.Ctx) bool`)
@@ -229,13 +233,16 @@ func TestDashboardPollingLifecycle(t *testing.T) {
 
 	for _, contract := range []string{
 		`const REQUEST_TIMEOUT_MS = Math.max(REFRESH_MS, 10000);`,
-		`const controller = new AbortController();`,
+		`const controller = pending = new AbortController();`,
 		`window.clearTimeout(timeout);`,
-		`if (pollInFlight) return;`,
+		`if (pending) return;`,
+		// A retry replaces a request that hangs, and its answer no longer counts.
+		`if (pending) pending.abort();`,
+		`if (pending !== controller) return;`,
 		// Hidden and paused pages must not keep triggering collections.
 		`pollTimer = document.hidden || paused ? 0 : window.setTimeout(poll, Math.max(0, delay));`,
-		`document.addEventListener("visibilitychange", handleVisibilityChange);`,
-		`schedulePoll(lastPollStarted + REFRESH_MS - performance.now());`,
+		`document.addEventListener("visibilitychange", stopOrGoOn);`,
+		`const due = lastPollStarted + REFRESH_MS - performance.now();`,
 		`schedulePoll(0);`,
 		`Accept: "application/json"`,
 		// Browsers refuse to fetch an address with a user name and a password in
@@ -245,11 +252,14 @@ func TestDashboardPollingLifecycle(t *testing.T) {
 		`request("follow", controller.signal)`,
 		`request("manual", controller.signal)`,
 		`"Redirected to another address"`,
+		// Signing in happens in another tab, because a reload loses the history.
+		`window.open(window.location.href, "_blank", "noopener")`,
 	} {
 		assert.Contains(t, pageHTML, contract)
 	}
 	assert.NotContains(t, pageHTML, `window.setTimeout(poll, REFRESH_MS)`)
 	assert.NotContains(t, pageHTML, `window.location.hash`)
+	assert.NotContains(t, pageHTML, `window.location.reload`)
 	// The page never claims a state it has not reached yet.
 	assert.Contains(t, pageHTML, `data-level="idle"`)
 	assert.Contains(t, pageHTML, `<span id="verdict">Connecting</span>`)
@@ -291,6 +301,9 @@ func TestDashboardVerdictStaysWithinTheData(t *testing.T) {
 		// A process that keeps restarting is not fine, but a rolling deployment is.
 		`name: "Restarts", limits: RESTART_LIMITS`,
 		`severalProcesses() ? 0 : levelOf(found.length, RESTART_LIMITS)`,
+		// One dead process of several must not hide behind the answers of the others.
+		`name: "Failed readings", limits: OUTAGE_LIMITS`,
+		`" of the last " + total + " readings failed"`,
 		// The first rates can cover hours that nobody watched, and the counters of
 		// two processes have nothing to do with each other.
 		`"the 5xx check needs another reading"`,
@@ -319,6 +332,14 @@ func TestDashboardAccessibilityContract(t *testing.T) {
 	assert.Contains(t, pageHTML, `touch-action: pan-y pinch-zoom`)
 	assert.Contains(t, pageHTML, `"pointercancel"`)
 	assert.Contains(t, pageHTML, `event.key === "Escape"`)
+	// A scroll or a pinch can begin on a chart or on the slider. It must not
+	// leave a moment selected.
+	assert.Contains(t, pageHTML, `restore(press.before)`)
+	assert.Contains(t, pageHTML, `restore(scrub.before)`)
+	// Charts are images, so their text has the values of the held moment too.
+	assert.Contains(t, pageHTML, `(held ? " at " + formatTime(held.time)`)
+	// Labels on the time axis follow the size of the text in the browser.
+	assert.Contains(t, pageHTML, `plotWidth / textScale()`)
 	assert.Equal(t, 3, strings.Count(pageHTML, `type="radio" name="window"`))
 
 	assert.Contains(t, pageHTML, `:focus-visible`)
@@ -369,7 +390,7 @@ func TestDashboardContrast(t *testing.T) {
 			for _, background := range []string{"surface", "ground"} {
 				check(4.5, background, "ink", "ink-2", "ink-3", "critical", "warning")
 			}
-			check(3, "surface", "primary", "middle", "deep", "context")
+			check(3, "surface", "primary", "middle", "deep", "context", "amber")
 			for _, background := range []string{"roof-ok", "roof-idle", "roof-critical"} {
 				check(4.5, background, "on-roof")
 			}

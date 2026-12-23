@@ -47,6 +47,7 @@
       --critical: #ce2324;
       --warning: #955e00;
       --amber: #bb7e05;
+      --gap: var(--ground);
       --roof-ok: #035f74;
       --roof-idle: #475860;
       --roof-warning: #f9bc38;
@@ -88,9 +89,20 @@
       --gutter: 19rem;
       --axis: 4rem;
       --ruler: 2.75rem;
+      --lane: minmax(5.25rem, 1fr);
       --pad: 1.25rem;
       --plot-top: 1.1875rem;
       --plot-bottom: .5rem;
+      --thumb-bottom: .3125rem;
+
+      --text-verdict: 1.5rem;
+      --text-name: 1.125rem;
+      --text-reading: 1.125rem;
+      --text-title: .9375rem;
+      --text-body: .8125rem;
+      --text-label: .75rem;
+      --text-scale: .6875rem;
+      --radius: .375rem;
     }
 
     *, *::before, *::after { box-sizing: border-box; }
@@ -111,7 +123,7 @@
       margin: 0;
       background: var(--ground);
       color: var(--ink);
-      font: 400 .8125rem/1.4 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      font: 400 var(--text-body)/1.4 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
       font-variant-numeric: tabular-nums;
       -webkit-font-smoothing: antialiased;
     }
@@ -155,13 +167,14 @@
 
     .button {
       display: inline-flex;
+      flex: none;
       align-items: center;
       justify-content: center;
       gap: .4375rem;
       min-height: 2rem;
       padding: .25rem .75rem;
       border: 1px solid var(--line);
-      border-radius: .375rem;
+      border-radius: var(--radius);
       background: var(--surface);
       color: var(--ink);
       font: inherit;
@@ -171,7 +184,7 @@
       transition: background-color .15s, border-color .15s;
     }
 
-    .button--small { min-height: 1.75rem; padding: .125rem .5rem; font-size: .75rem; }
+    .button--small { min-height: 1.75rem; padding: .125rem .5rem; font-size: var(--text-label); }
     .button:active { background: var(--line); }
     .button:disabled { border-color: var(--line); background: none; color: var(--ink-3); cursor: default; }
 
@@ -182,7 +195,7 @@
       grid-template-columns: calc(var(--gutter) - var(--pad)) minmax(0, 1fr) auto;
       align-items: center;
       min-height: 4.5rem;
-      padding: .75rem var(--pad);
+      padding: .5625rem var(--pad);
       background: var(--roof-ok);
       color: var(--on-roof);
       transition: background-color .25s, color .25s;
@@ -193,19 +206,23 @@
     .roof[data-level="critical"] { background: var(--roof-critical); }
 
     .roof__name { padding-right: 1.5rem; overflow-wrap: anywhere; }
-    .roof__name h1 { font-size: .9375rem; font-weight: 650; line-height: 1.3; text-wrap: balance; }
-    .roof__name p { font-size: .75rem; line-height: 1.35; opacity: .86; text-wrap: pretty; }
+    .roof__name h1 { font-size: var(--text-name); font-weight: 650; line-height: 1.2; text-wrap: balance; }
+    .roof__name p { font-size: var(--text-label); line-height: 1.35; opacity: .86; text-wrap: pretty; }
 
     .roof__verdict { display: flex; align-items: center; gap: .75rem; min-width: 0; }
     .roof__verdict > .icon { width: 1.875rem; height: 1.875rem; stroke-width: 1.75; }
-    .roof__verdict .button { margin-left: .75rem; }
-    .verdict { font-size: 1.5rem; font-weight: 650; line-height: 1.2; letter-spacing: -.012em; text-wrap: balance; }
+    /* Wide enough for all of its labels but the longest, so that it keeps its size while it tries. */
+    .roof__verdict .button { min-width: 7rem; margin-left: .75rem; }
+    .verdict { font-size: var(--text-verdict); font-weight: 650; line-height: 1.2; letter-spacing: -.012em; overflow-wrap: anywhere; text-wrap: balance; }
     .verdict__detail { display: flex; align-items: center; gap: .5rem; margin-top: .125rem; }
     .verdict__detail span:last-child { opacity: .86; }
 
-    .beat { position: relative; flex: none; width: .4375rem; height: .4375rem; border-radius: 50%; background: currentColor; }
+    /* The pulse is a second dot, because growing and fading cost no painting. */
+    .beat { position: relative; flex: none; width: .4375rem; height: .4375rem; }
+    .beat, .beat::after { border-radius: 50%; background: currentColor; }
+    .beat::after { position: absolute; inset: 0; content: ""; opacity: 0; }
 
-    .roof__controls { display: flex; gap: .5rem; padding-left: 1.5rem; }
+    .roof__controls { display: flex; flex-wrap: wrap; gap: .5rem; padding-left: 1.5rem; }
 
     .roof .button {
       min-width: 2.25rem;
@@ -215,7 +232,7 @@
       color: inherit;
     }
 
-    .roof .button:active { background: color-mix(in srgb, currentColor 26%, transparent); }
+    .roof .button:active { background: color-mix(in srgb, var(--on-roof-warning) 24%, transparent); }
     .roof .button--icon { padding: 0; }
     .roof :focus-visible { outline-color: currentColor; }
 
@@ -228,8 +245,8 @@
     .lanes {
       position: relative;
       display: grid;
-      grid-template-rows: var(--ruler);
-      grid-auto-rows: minmax(5.25rem, 1fr);
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(var(--ruler), auto) repeat(var(--lanes), var(--lane));
       min-height: 0;
     }
 
@@ -241,23 +258,15 @@
 
     .lane { border-top: 1px solid var(--line); }
 
-    .lane__head {
-      display: grid;
-      grid-template-columns: auto minmax(0, 1fr);
-      align-content: center;
-      align-items: baseline;
-      column-gap: .5rem;
-      min-width: 0;
-      padding: 0 1rem 0 var(--pad);
-    }
+    .lane__head { display: grid; align-content: center; min-width: 0; padding: 0 1rem 0 var(--pad); }
+    .lane__title { display: flex; align-items: baseline; gap: .5rem; min-width: 0; }
+    .lane__title h2 { font-weight: 650; }
+    .lane__title p { overflow: hidden; color: var(--ink-3); font-size: var(--text-label); text-overflow: ellipsis; white-space: nowrap; }
 
-    .lane__head h2 { font-size: .8125rem; font-weight: 650; }
-    .lane__head p { overflow: hidden; color: var(--ink-3); font-size: .75rem; text-overflow: ellipsis; white-space: nowrap; }
-
-    .readings { display: flex; grid-column: 1 / -1; margin-top: .125rem; }
-    .readings > div { display: flex; flex: 1 1 0; flex-direction: column-reverse; min-width: 0; }
-    .readings dt { display: flex; align-items: center; gap: .3125rem; color: var(--ink-2); font-size: .75rem; line-height: 1.25; white-space: nowrap; }
-    .readings dd { font-size: 1.125rem; font-weight: 600; line-height: 1.25; letter-spacing: -.01em; white-space: nowrap; }
+    .readings { display: flex; gap: .5rem; margin-top: .125rem; }
+    .readings > div { display: flex; flex: 1 1 0; flex-direction: column-reverse; min-width: max-content; }
+    .readings dt { display: flex; align-items: center; gap: .3125rem; color: var(--ink-2); font-size: var(--text-label); line-height: 1.25; white-space: nowrap; }
+    .readings dd { font-size: var(--text-reading); font-weight: 600; line-height: 1.25; letter-spacing: -.01em; white-space: nowrap; }
 
     /* Readings that no longer update must not pass for current ones. */
     [data-stale="true"] .readings dd,
@@ -266,7 +275,8 @@
     .is-missing { color: var(--ink-3); }
 
     .key { flex: none; width: .75rem; height: 3px; border-radius: 2px; background: var(--series); }
-    .key--bar { width: .4375rem; height: .625rem; border-radius: 1px; }
+    .key--bar { width: .4375rem; height: .625rem; }
+    .readings .key--bar { margin-right: .3125rem; }
 
     .s-primary { --series: var(--primary); }
     .s-middle { --series: var(--middle); }
@@ -305,19 +315,20 @@
     .wash { fill: var(--series); fill-opacity: .12; }
     .bars { fill: var(--series); }
 
-    .lane__axis { position: relative; color: var(--ink-3); font-size: .6875rem; line-height: 1; }
-    .lane__scale span { position: absolute; left: .625rem; white-space: nowrap; transform: translateY(-50%); }
+    .lane__axis { position: relative; color: var(--ink-3); font-size: var(--text-scale); line-height: 1; }
+    .lane__scale span { position: absolute; left: .5rem; white-space: nowrap; transform: translateY(-50%); }
 
     .lane__empty {
       position: absolute;
       inset: 0;
+      z-index: 2;
       width: max-content;
       height: max-content;
       margin: auto;
       padding: .125rem .5rem;
       background: var(--surface);
       color: var(--ink-3);
-      font-size: .75rem;
+      font-size: var(--text-label);
       pointer-events: none;
     }
 
@@ -326,27 +337,29 @@
     .ruler { position: relative; z-index: 4; background: var(--surface); }
 
     .ruler__head { display: flex; align-items: center; justify-content: space-between; min-width: 0; padding: 0 1rem 0 calc(var(--pad) - .5rem); }
-    .windows { display: flex; }
+    .windows { display: flex; flex-wrap: wrap; }
     .windows label { position: relative; cursor: pointer; }
     .windows input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: inherit; }
 
     .windows span {
       display: block;
-      padding: .3125rem .5rem;
-      border-radius: .375rem;
+      padding: .25rem .4375rem;
+      border: 1px solid transparent;
+      border-radius: var(--radius);
       color: var(--ink-2);
       font-weight: 500;
       line-height: 1.25;
       white-space: nowrap;
-      transition: background-color .15s, color .15s;
+      transition: background-color .15s, border-color .15s, color .15s;
     }
 
-    .windows input:checked + span { background: var(--sunken); color: var(--ink); font-weight: 650; }
+    .windows input:checked + span { border-color: var(--context); background: var(--sunken); color: var(--ink); font-weight: 650; }
     .windows input:focus-visible + span { outline: 2px solid var(--middle); outline-offset: 1px; }
 
+    .ruler__bar { display: contents; }
     .ruler__track { position: relative; min-width: 0; }
 
-    .ruler__ticks { position: absolute; inset: 0; overflow: hidden; color: var(--ink-3); font-size: .6875rem; line-height: 1; }
+    .ruler__ticks { position: absolute; inset: 0; overflow: hidden; color: var(--ink-3); font-size: var(--text-scale); line-height: 1; }
     .ruler__ticks div { position: absolute; inset: 0; }
     .ruler__ticks span { position: absolute; top: .5rem; white-space: nowrap; transform: translateX(-50%); }
     .ruler__ticks .is-covered { visibility: hidden; }
@@ -354,7 +367,7 @@
     /* The strip is the history of the checks. Trouble is taller as well as colored. */
     .ruler__strip { position: absolute; right: 0; bottom: .4375rem; left: 0; height: .75rem; overflow: hidden; }
     .ruler__strip svg { display: block; width: 100%; height: 100%; }
-    .strip--ok { fill: var(--primary); fill-opacity: .5; }
+    .strip--ok { fill: var(--primary); }
     .strip--warning { fill: var(--amber); }
     .strip--critical { fill: var(--critical); }
 
@@ -364,7 +377,7 @@
       bottom: 0;
       left: -.5rem;
       width: calc(100% + 1rem);
-      height: 1.625rem;
+      height: calc(1rem + 2 * var(--thumb-bottom));
       margin: 0;
       appearance: none;
       -webkit-appearance: none;
@@ -373,7 +386,8 @@
       touch-action: pan-y pinch-zoom;
     }
 
-    .playhead::-webkit-slider-runnable-track { height: 1rem; background: none; }
+    /* The track stays at the lower edge, however tall the slider is. */
+    .playhead::-webkit-slider-runnable-track { align-self: flex-end; height: 1rem; margin-bottom: var(--thumb-bottom); background: none; }
     .playhead::-moz-range-track { height: 1rem; background: none; }
 
     .playhead::-webkit-slider-thumb {
@@ -413,7 +427,7 @@
       border-radius: .25rem;
       background: var(--ink);
       color: var(--surface);
-      font-size: .75rem;
+      font-size: var(--text-label);
       font-weight: 600;
       line-height: 1.1;
       white-space: nowrap;
@@ -428,7 +442,7 @@
       margin-left: .25rem;
       padding: .125rem .4375rem;
       border: 1px solid transparent;
-      border-radius: .375rem;
+      border-radius: var(--radius);
       background: none;
       color: var(--ink);
       font: inherit;
@@ -444,11 +458,13 @@
 
     .tape, .breaks, .cursors {
       position: absolute;
-      top: var(--ruler);
-      right: var(--axis);
-      bottom: 0;
-      left: var(--gutter);
+      inset: var(--ruler) var(--axis) 0 var(--gutter);
       pointer-events: none;
+    }
+
+    /* On paper browsers misplace an overlay that starts at a row, so only a screen lets the ruler grow. */
+    @media screen {
+      .tape, .breaks, .cursors { top: 0; grid-row: 2 / auto; }
     }
 
     .tape, .breaks { overflow: hidden; }
@@ -458,14 +474,16 @@
     /* An interruption covers the grid, because nothing was measured there. */
     .breaks { z-index: 1; }
     .break { position: absolute; top: 0; bottom: 0; }
-    .break--gap { background: var(--ground); }
+    .break--gap, .name--gap span { background: var(--gap); }
+    /* The last reading before an interruption can be a single point. */
+    .break--gap { clip-path: inset(0 0 0 calc(var(--point, 0px) / 2)); }
     .break--process { border-left: 1px dashed var(--context); }
 
     /*
       The first lane names the breaks, below the row that the cursor labels use.
       A name that is longer than a low lane is high runs on into the next one.
     */
-    .lane__names { position: absolute; inset: 0; z-index: 2; clip-path: inset(0 0 -10rem); color: var(--ink-2); font-size: .75rem; line-height: 1.25; pointer-events: none; }
+    .lane__names { position: absolute; inset: 0; z-index: 2; clip-path: inset(0 0 -10rem); color: var(--ink-2); font-size: var(--text-label); line-height: 1.25; pointer-events: none; }
     .lane__names > div { position: absolute; inset: 0; }
     .name { position: absolute; white-space: pre; }
     .name--gap {
@@ -477,12 +495,12 @@
       writing-mode: vertical-rl;
     }
     .name--start { top: var(--plot-top); bottom: var(--plot-bottom); display: grid; place-content: center end; padding-right: .25rem; color: var(--ink-3); text-align: right; }
-    .name--start span { padding: .125rem .5rem; background: var(--surface); }
+    .name--start span { padding: .125rem .5rem; background: var(--surface); line-height: 1.4; }
     .name--process { top: .125rem; margin-left: .1875rem; padding: 0 .1875rem; background: var(--surface); }
     .name--process.is-left { transform: translateX(calc(-100% - .375rem)); }
 
-    /* The line of the playhead stands at the newest reading until a moment is held. */
-    .cursors { z-index: 2; }
+    /* The line of the playhead stands at the newest reading until a moment is held. Both lines pass behind the names. */
+    .cursors { z-index: 1; }
     .cursors i { position: absolute; top: 0; bottom: 0; left: 0; width: 1px; margin-left: -.5px; background: var(--ink-3); }
     .cursors .is-playhead { top: -.5rem; width: 2px; margin-left: -1px; background: var(--primary); opacity: .45; }
     [data-held="true"] .is-playhead { background: var(--ink); opacity: 1; }
@@ -501,7 +519,7 @@
       One row in the headroom of the lane, so that it covers no data. The space
       in front of the values ends at the cursor and shrinks near an end of the plot.
     */
-    .lane__label { position: absolute; right: 0; bottom: calc(100% - .0625rem); left: 0; display: flex; }
+    .lane__label { position: absolute; right: 0; bottom: calc(100% + 1px); left: 0; display: flex; }
     .lane__label::before { flex: 0 1 calc(var(--x) + .5rem); content: ""; }
     .lane__label.is-left { flex-direction: row-reverse; }
     .lane__label.is-left::before { flex-basis: calc(100% - var(--x) + .5rem); }
@@ -510,10 +528,10 @@
       display: flex;
       flex: none;
       gap: .75rem;
-      padding: .125rem .375rem;
+      padding: 1px .375rem;
       border-radius: .1875rem;
       background: var(--surface);
-      font-size: .75rem;
+      font-size: var(--text-label);
       line-height: 1.25;
       white-space: nowrap;
     }
@@ -542,7 +560,7 @@
       background: var(--ground);
     }
 
-    .details__head h2 { font-size: .9375rem; font-weight: 650; }
+    .details__head h2 { font-size: var(--text-title); font-weight: 650; }
     .details__head p { color: var(--ink-2); }
     /* The hint and the way back share one slot, so that nothing moves between the two. */
     .details__slot { display: flex; align-items: flex-start; gap: .75rem; min-height: 2.125rem; }
@@ -552,7 +570,7 @@
 
     .details section { padding-top: 1.25rem; break-inside: avoid; }
     .details h3 { padding-bottom: .3125rem; border-bottom: 1px solid var(--line); font-weight: 650; }
-    .details__note { padding-top: .375rem; color: var(--ink-2); text-wrap: pretty; }
+    .details__note { padding-top: .375rem; color: var(--ink-2); overflow-wrap: anywhere; text-wrap: pretty; }
 
     .rows > div { display: flex; align-items: baseline; justify-content: space-between; gap: .75rem; padding-top: .3125rem; }
     .rows dt { display: flex; align-items: center; gap: .4375rem; color: var(--ink-2); }
@@ -560,14 +578,14 @@
     .rows .row--share { display: grid; grid-template-columns: minmax(0, 1fr) 3.75rem minmax(5.5rem, auto); gap: .5rem; }
     .rows .row--share dd:nth-of-type(1) { color: var(--ink-2); }
 
-    .checks li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; column-gap: .5rem; padding-top: .3125rem; }
-    .checks .icon { color: var(--context); }
+    .checks li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: baseline; column-gap: .5rem; padding-top: .3125rem; }
+    .checks .icon { align-self: center; color: var(--context); }
     .checks b { font-weight: 600; text-align: right; }
-    .checks small { min-width: 3.5rem; color: var(--ink-3); font-size: .75rem; text-align: right; }
+    .checks small { min-width: 3.5rem; color: var(--ink-3); font-size: var(--text-label); text-align: right; }
     .checks small:empty { display: none; }
     .checks [data-level="idle"] b { grid-column: 3 / -1; }
     /* The line stays when the count is unknown, so that the rows below do not jump. */
-    .checks__count { grid-column: 2 / -1; min-height: 1lh; margin-top: -.0625rem; color: var(--ink-3); font-size: .75rem; }
+    .checks__count { grid-column: 2 / -1; min-height: 1lh; margin-top: -.0625rem; color: var(--ink-3); font-size: var(--text-label); }
     .checks [data-level="ok"] .icon { color: var(--middle); }
     .checks [data-level="warning"] :is(.icon, b) { color: var(--warning); }
     .checks [data-level="critical"] :is(.icon, b) { color: var(--critical); }
@@ -590,12 +608,12 @@
       background: var(--ground);
     }
 
-    .setup h2 { font-size: .9375rem; font-weight: 650; }
-    .setup p { max-width: 65ch; margin-top: .25rem; color: var(--ink-2); text-wrap: pretty; }
+    .setup h2 { font-size: var(--text-title); font-weight: 650; }
+    .setup p { max-width: 52ch; margin-top: .25rem; color: var(--ink-2); text-wrap: pretty; }
     .setup__code { display: grid; justify-items: start; gap: .625rem; min-width: 0; }
-    .setup pre { max-width: 100%; padding: .75rem .875rem; overflow-x: auto; border-radius: .375rem; background: var(--sunken); tab-size: 4; }
+    .setup pre { max-width: 100%; padding: .75rem .875rem; overflow-x: auto; border-radius: var(--radius); background: var(--sunken); tab-size: 4; }
 
-    .foot { padding: .5rem var(--pad); border-top: 1px solid var(--line); background: var(--ground); color: var(--ink-3); font-size: .75rem; overflow-wrap: anywhere; }
+    .foot { padding: .5rem var(--pad); border-top: 1px solid var(--line); background: var(--ground); color: var(--ink-3); font-size: var(--text-label); overflow-wrap: anywhere; }
 
     .noscript { grid-column: 1 / -1; padding: 1.25rem var(--pad); }
 
@@ -611,26 +629,34 @@
       take the height of the lanes, and a very tall roof makes the page scroll.
     */
     @media screen and (min-width: 68.75rem) and (min-height: 38.75rem) {
+      :root { --lane: minmax(3.625rem, 1fr); }
       body { grid-template-rows: auto minmax(min-content, 1fr) auto; }
-      .lanes { grid-auto-rows: minmax(3.625rem, 1fr); }
-
       /* The fade says that the column goes on. At its end only the padding fades. */
       .details {
         contain: size;
         padding-bottom: 2.5rem;
         overflow-y: auto;
-        scrollbar-color: var(--quiet) transparent;
+        scrollbar-color: var(--context) transparent;
         scrollbar-width: thin;
-        -webkit-mask-image: linear-gradient(#000 calc(100% - 2.5rem), transparent);
-        mask-image: linear-gradient(#000 calc(100% - 2.5rem), transparent);
+        -webkit-mask-image: linear-gradient(var(--ink) calc(100% - 2.5rem), transparent);
+        mask-image: linear-gradient(var(--ink) calc(100% - 2.5rem), transparent);
       }
+
+      /* The fade would cut off the lower edge of the focus ring. */
+      .details:focus-visible { -webkit-mask-image: none; mask-image: none; }
     }
 
     @media screen and (min-width: 68.75rem) and (max-height: 47.5rem) {
-      :root { --plot-top: 1rem; --plot-bottom: .375rem; }
+      :root { --plot-top: 1rem; --plot-bottom: .375rem; --text-reading: 1rem; }
       .readings { margin-top: 0; }
       .readings dt { line-height: 1.15; }
-      .readings dd { font-size: 1rem; line-height: 1.2; }
+      .readings dd { line-height: 1.2; }
+    }
+
+    /* The details do not scroll by themselves in a low window, and they must not stretch the lanes. */
+    @media screen and (min-width: 68.75rem) and (max-height: 38.74rem) {
+      :root { --lane: minmax(5.25rem, auto); }
+      .lanes { align-content: start; }
     }
 
     @media screen and (min-width: 112.5rem) {
@@ -639,55 +665,104 @@
 
     /* Otherwise the page scrolls and the time ruler stays in view. */
     @media (max-width: 68.74rem), (max-height: 38.74rem) {
+      .board { align-content: start; }
       .ruler { position: sticky; top: 0; border-bottom: 1px solid var(--line); }
       .ruler + .tape + .lane { border-top: 0; }
       .details__head { position: static; }
     }
 
     @media screen and (max-width: 45rem) {
-      :root { --gutter: 1rem; --axis: 3.5rem; --ruler: 5rem; --pad: 1rem; }
+      :root { --gutter: 1rem; --ruler: 2.5rem; --lane: auto; --pad: 1rem; --thumb-bottom: .25rem; --text-reading: 1rem; }
 
-      .roof { grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: .75rem; }
-      .roof__name { padding-right: 0; }
+      /* Larger text takes another line instead of the space of its neighbor. */
+      .roof { display: flex; flex-wrap: wrap; align-items: start; gap: .75rem; padding: .75rem var(--pad); reading-flow: flex-visual; }
+      .roof__name { flex: 1 1 8rem; padding-right: 0; }
       .roof__controls { padding-left: 0; }
-      .roof__verdict { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-row: 2; grid-column: 1 / -1; }
+      .roof__verdict { display: grid; flex: 1 0 100%; grid-template-columns: auto minmax(0, 1fr); order: 1; }
       .roof__verdict .button { grid-column: 2; justify-self: start; margin: 0; }
 
-      /* The first row of the ruler scrolls away, the time track stays. */
-      .ruler { top: -2.5rem; grid-template-rows: 2.5rem 2.5rem; }
-      .ruler__head { grid-column: 1 / -1; }
-      .ruler__track { grid-row: 2; grid-column: 2; }
+      /* Only the time track stays in view, the row above it scrolls away. */
+      .lanes { grid-template-rows: auto var(--ruler) repeat(var(--lanes), var(--lane)); }
+      .tape, .breaks, .cursors { grid-row: 3 / auto; }
+      .ruler { display: contents; }
+      .ruler__head { flex-wrap: wrap; min-height: 2.5rem; padding-right: var(--pad); }
+      .ruler__head .button { margin-left: .5rem; }
+
+      .ruler__bar {
+        position: sticky;
+        top: 0;
+        z-index: 4;
+        display: grid;
+        grid-template-columns: var(--gutter) minmax(0, 1fr) var(--axis);
+        border-bottom: 1px solid var(--line);
+        background: var(--surface);
+      }
+
+      .ruler__track { grid-column: 2; }
       .ruler__ticks span { top: .3125rem; }
       .ruler__time { top: .125rem; }
       .ruler__strip { bottom: .3125rem; }
-      .playhead { height: 1.5rem; }
-      .ruler__now { grid-row: 2; grid-column: 3; }
 
-      .lanes { grid-auto-rows: auto; }
       .lane { grid-template-rows: auto 5.25rem; }
       .lane__wide { display: none; }
 
       .lane__head {
         position: relative;
         z-index: 3;
+        display: flex;
+        flex-wrap: wrap;
         grid-column: 1 / -1;
-        grid-template-columns: minmax(0, 1fr) auto;
         align-items: start;
+        gap: .25rem 1rem;
         padding: .625rem var(--pad) .125rem;
         background: var(--surface);
       }
 
-      .lane__head p { grid-row: 2; grid-column: 1; white-space: normal; }
-      .readings { grid-row: 1 / 3; grid-column: 2; gap: 1rem; margin: 0; }
+      .lane__title { display: block; flex: 1 1 auto; width: min-content; }
+      .lane__title p { white-space: normal; }
+      .readings { flex-wrap: wrap; gap: .25rem 1rem; margin: 0; }
       .readings > div { flex: none; }
-      .readings dd { font-size: 1rem; }
       .lane__plot { grid-column: 2; }
-      .lane__values { gap: .5rem; }
-      .lane__values .key ~ span { display: none; }
+      /* A second row of values covers the chart and not the names above it. */
+      .lane__label { top: calc(1px - var(--plot-top)); bottom: auto; }
+      .lane__values { flex-wrap: wrap; gap: 0 .5rem; max-width: 100%; }
+      .lane__values .key { display: none; }
       .name--gap { top: 0; justify-content: end; min-height: 100%; padding-bottom: .25rem; }
 
       .details__head { min-height: 0; padding-top: 1.25rem; padding-bottom: .25rem; }
       .setup { grid-template-columns: minmax(0, 1fr); }
+    }
+
+    /*
+      Three percentiles with their names in one line need all the room there is.
+      Units break at the same place for every value, and the header keeps two lines
+      while polls fail now and then, so that nothing below them jumps.
+    */
+    @media screen and (max-width: 22rem) {
+      .lane__head { justify-content: space-between; }
+      .lane__title { max-width: 7.5rem; }
+      .roof__verdict:has(#retry:not([hidden])) .verdict__detail { min-height: 2lh; }
+      .lane__values { gap: 0 .375rem; max-width: calc(100% + .5rem); padding: 1px .25rem; font-size: var(--text-scale); }
+    }
+
+    /* So few letters fit on a line only when the text is enlarged. The values at the cursor take several lines then. */
+    @media screen and (max-width: 18rem) {
+      :root { --plot-top: 2.75rem; }
+      .lane { grid-template-rows: auto 6.8125rem; }
+    }
+
+    /* Values stand below their names, and the verdict below its icon. */
+    @media screen and (max-width: 16rem) {
+      .roof__verdict { grid-template-columns: minmax(0, 1fr); }
+      .roof__verdict .button { grid-column: auto; }
+      .details__slot, .rows > div { flex-wrap: wrap; }
+      .rows dd { margin-left: auto; white-space: normal; }
+      .rows .row--share { grid-template-columns: auto minmax(0, 1fr); }
+      .rows .row--share dt { grid-column: 1 / -1; }
+      .checks li { grid-template-columns: auto minmax(0, 1fr) auto; }
+      .checks span { grid-column: 2 / -1; }
+      .checks b { grid-column: 2; text-align: left; }
+      .checks [data-level="idle"] b { grid-column: 2 / -1; }
     }
 
     /* A tap would leave a hover style behind, so only pointers that hover get one. */
@@ -697,27 +772,34 @@
       .windows input:hover + span { background: var(--sunken); }
     }
 
+    /*
+      A finger needs 44 pixels. The controls of the ruler look smaller than their
+      targets are, and the slider can also be moved in the row of the time labels.
+    */
     @media (pointer: coarse) {
-      .button, .roof .button { min-height: 2.75rem; }
-      .roof .button { min-width: 2.75rem; }
-      .ruler .button { min-height: 2.25rem; }
-      .windows span { padding: .625rem .5625rem; }
-      .ruler__now { min-height: 2.25rem; }
+      :root { --ruler: 3rem; }
+      .button, .roof .button, .windows label { min-width: 2.75rem; min-height: 2.75rem; }
+      .windows label { display: grid; align-items: center; }
+      .windows span { padding: .5rem; }
+      .ruler .button, .ruler__now { position: relative; min-width: 2.75rem; min-height: 2.25rem; }
+      .ruler .button::after, .ruler__now::after { position: absolute; inset: -.3125rem -1px; content: ""; }
+      .playhead { height: 100%; }
     }
 
-    @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after { transition: none !important; }
+    /* Firefox centers the track in the slider and has no other way to move it. */
+    @supports (-moz-appearance: none) {
+      @media (pointer: coarse) {
+        .playhead { padding-top: calc(var(--ruler) - 1rem - 2 * var(--thumb-bottom)); }
+      }
     }
 
     /* A saved incident is printed in the light colors, with all details. */
     @media print {
-      :root { --ground: #ffffff; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      :root { --ground: #ffffff; --gap: var(--sunken); --lane: 4.5rem; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
       body { display: block; }
-      .lanes { grid-auto-rows: 4.5rem; }
       .ruler__head { visibility: hidden; }
       .roof__controls, .details__slot, .setup { display: none; }
       .lane { break-inside: avoid; }
-      .break--gap { background: var(--sunken); }
     }
 
     @media (forced-colors: active) {
@@ -732,18 +814,20 @@
         --grid: color-mix(in srgb, CanvasText 25%, Canvas);
         --quiet: color-mix(in srgb, CanvasText 45%, Canvas);
         --primary: LinkText;
-        --middle: CanvasText;
+        --middle: color-mix(in srgb, LinkText 55%, CanvasText);
         --deep: Highlight;
         --context: color-mix(in srgb, CanvasText 60%, Canvas);
         --critical: CanvasText;
         --warning: CanvasText;
         --amber: CanvasText;
+        --gap: var(--grid);
       }
 
       .roof, .ruler { border-bottom: 1px solid CanvasText; }
       .beat, .key, .dot, .mix i, .cursors i, .lane__line, .tape i, .break, .ruler__time { forced-color-adjust: none; }
-      .break--gap { background: var(--grid); }
-      .windows input:checked + span { outline: 1px solid Highlight; }
+      .beat, .beat::after { background: CanvasText; }
+      .windows span { border-color: Canvas; }
+      .windows input:checked + span { border-color: Highlight; }
       .ruler__now:disabled { border-color: Canvas; }
     }
   </style>
@@ -760,6 +844,7 @@
     <symbol id="icon-pause" viewBox="0 0 24 24"><path d="M8.5 5.5v13M15.5 5.5v13"/></symbol>
     <symbol id="icon-resume" viewBox="0 0 24 24"><path d="M8 5.3v13.4L18.6 12z"/></symbol>
     <symbol id="icon-retry" viewBox="0 0 24 24"><path d="M19.6 12a7.6 7.6 0 1 1-2.2-5.4L19.6 9"/><path d="M19.6 4.4V9H15"/></symbol>
+    <symbol id="icon-open" viewBox="0 0 24 24"><path d="M13.5 4.5h6v6M19.5 4.5l-8 8"/><path d="M18 13.8V18a1.8 1.8 0 0 1-1.8 1.8H6A1.8 1.8 0 0 1 4.2 18V7.8A1.8 1.8 0 0 1 6 6h4.2"/></symbol>
     <symbol id="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 3v1.8M12 19.2V21M3 12h1.8M19.2 12H21M5.6 5.6l1.3 1.3M17.1 17.1l1.3 1.3M18.4 5.6l-1.3 1.3M6.9 17.1l-1.3 1.3"/></symbol>
     <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M20 14.2A8.2 8.2 0 1 1 9.8 4 6.5 6.5 0 0 0 20 14.2z"/></symbol>
     <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2"/><path d="M15.5 5.6A2 2 0 0 0 13.6 4H6a2 2 0 0 0-2 2v7.6a2 2 0 0 0 1.6 1.9"/></symbol>
@@ -776,7 +861,7 @@
         <p class="verdict"><span id="verdict">Connecting</span></p>
         <p class="verdict__detail"><i class="beat" id="beat" hidden></i><span id="verdict-detail">Waiting for the first reading</span></p>
       </div>
-      <button type="button" class="button" id="retry" hidden><svg class="icon" aria-hidden="true"><use href="#icon-retry"></use></svg><span id="retry-label">Retry now</span></button>
+      <button type="button" class="button" id="retry" hidden><svg class="icon" aria-hidden="true"><use id="retry-icon" href="#icon-retry"></use></svg><span id="retry-label">Retry now</span></button>
     </div>
     <div class="roof__controls">
       <button type="button" class="button" id="pause"><svg class="icon" aria-hidden="true"><use id="pause-icon" href="#icon-pause"></use></svg><span id="pause-label">Pause</span></button>
@@ -788,7 +873,7 @@
     <noscript><p class="noscript">The charts need JavaScript. Without it, request this address with the header <code>Accept: application/json</code> to read the same data.</p></noscript>
 
     <div class="work">
-      <div class="lanes" id="lanes">
+      <div class="lanes" id="lanes" style="--lanes: {{if .RecordsHTTP}}8{{else}}5{{end}}">
         <div class="ruler" id="ruler">
           <div class="ruler__head">
             <fieldset class="windows">
@@ -799,19 +884,21 @@
             </fieldset>
             <button type="button" class="button button--small" id="download" title="Save every reading of this page as JSON" disabled>Save history</button>
           </div>
-          <div class="ruler__track" id="track">
-            <div class="ruler__ticks" aria-hidden="true"><div id="ticks"></div></div>
-            <div class="ruler__strip" aria-hidden="true">
-              <svg id="strip" viewBox="0 0 1000 12" preserveAspectRatio="none">
-                <path class="strip--ok" id="strip-ok"/>
-                <path class="strip--warning" id="strip-warning"/>
-                <path class="strip--critical" id="strip-critical"/>
-              </svg>
+          <div class="ruler__bar">
+            <div class="ruler__track" id="track">
+              <div class="ruler__ticks" aria-hidden="true"><div id="ticks"></div></div>
+              <div class="ruler__strip" aria-hidden="true">
+                <svg id="strip" viewBox="0 0 1000 12" preserveAspectRatio="none">
+                  <path class="strip--ok" id="strip-ok"/>
+                  <path class="strip--warning" id="strip-warning"/>
+                  <path class="strip--critical" id="strip-critical"/>
+                </svg>
+              </div>
+              <input type="range" id="playhead" class="playhead" min="0" max="1000" step="1" value="1000" aria-label="Moment to inspect" aria-describedby="details-hint" hidden>
+              <span class="ruler__time" id="cursor-time" aria-hidden="true" hidden></span>
             </div>
-            <input type="range" id="playhead" class="playhead" min="0" max="1000" step="1" value="1000" aria-label="Moment to inspect" aria-describedby="details-hint" hidden>
-            <span class="ruler__time" id="cursor-time" aria-hidden="true" hidden></span>
+            <button type="button" class="ruler__now" id="now" title="Back to the newest reading" disabled hidden>Now</button>
           </div>
-          <button type="button" class="ruler__now" id="now" title="Back to the newest reading" disabled hidden>Now</button>
         </div>
 
         <div class="tape" aria-hidden="true"><div id="tape"></div></div>
@@ -819,8 +906,10 @@
         {{- if .RecordsHTTP}}
         <section class="lane" id="lane-requests">
           <div class="lane__head">
-            <h2>Requests</h2>
-            <p>per second</p>
+            <div class="lane__title">
+              <h2>Requests</h2>
+              <p>per second</p>
+            </div>
             <dl class="readings">
               <div><dt><i class="key s-primary"></i>Rate</dt><dd id="now-rps"></dd></div>
               <div><dt>In flight</dt><dd id="now-in-flight"></dd></div>
@@ -832,8 +921,10 @@
 
         <section class="lane" id="lane-errors">
           <div class="lane__head">
-            <h2>Errors</h2>
-            <p>share of responses</p>
+            <div class="lane__title">
+              <h2>Errors</h2>
+              <p>share of responses</p>
+            </div>
             <dl class="readings">
               <div><dt><i class="key s-critical"></i>5xx</dt><dd id="now-5xx"></dd></div>
               <div><dt><i class="key s-context"></i>4xx</dt><dd id="now-4xx"></dd></div>
@@ -845,8 +936,10 @@
 
         <section class="lane" id="lane-latency">
           <div class="lane__head">
-            <h2>Latency</h2>
-            <p title="Durations are counted in buckets, so each value is the upper bound of one"><span class="lane__wide">upper bounds, </span>log scale</p>
+            <div class="lane__title">
+              <h2>Latency</h2>
+              <p title="Durations are counted in buckets, so each value is the upper bound of one"><span class="lane__wide">upper bounds, </span>log scale</p>
+            </div>
             <dl class="readings">
               <div><dt><i class="key s-primary"></i>P50</dt><dd id="now-p50"></dd></div>
               <div><dt><i class="key s-middle"></i>P95</dt><dd id="now-p95"></dd></div>
@@ -860,8 +953,10 @@
 
         <section class="lane" id="lane-cpu">
           <div class="lane__head">
-            <h2>CPU</h2>
-            <p>share of all cores</p>
+            <div class="lane__title">
+              <h2>CPU</h2>
+              <p>share of all cores</p>
+            </div>
             <dl class="readings">
               <div><dt><i class="key s-primary"></i>Process</dt><dd id="now-process-cpu"></dd></div>
               <div><dt><i class="key s-context"></i>Host</dt><dd id="now-host-cpu"></dd></div>
@@ -873,8 +968,10 @@
 
         <section class="lane" id="lane-memory">
           <div class="lane__head">
-            <h2>Memory</h2>
-            <p>this process</p>
+            <div class="lane__title">
+              <h2>Memory</h2>
+              <p>this process</p>
+            </div>
             <dl class="readings">
               <div><dt><i class="key s-deep"></i>RSS</dt><dd id="now-rss"></dd></div>
               <div><dt><i class="key s-primary"></i>Heap</dt><dd id="now-heap"></dd></div>
@@ -886,8 +983,10 @@
 
         <section class="lane" id="lane-goroutines">
           <div class="lane__head">
-            <h2>Goroutines</h2>
-            <p>this process</p>
+            <div class="lane__title">
+              <h2>Goroutines</h2>
+              <p>this process</p>
+            </div>
             <dl class="readings">
               <div><dt><i class="key s-primary"></i>Goroutines</dt><dd id="now-goroutines"></dd></div>
               <div><dt>OS threads</dt><dd id="now-threads"></dd></div>
@@ -899,8 +998,10 @@
 
         <section class="lane" id="lane-gc">
           <div class="lane__head">
-            <h2>GC</h2>
-            <p>per refresh</p>
+            <div class="lane__title">
+              <h2>GC</h2>
+              <p>per refresh</p>
+            </div>
             <dl class="readings">
               {{- if .GCPauses}}
               <div><dt><i class="key key--bar s-primary"></i>Pause</dt><dd id="now-gc-pause"></dd></div>
@@ -916,8 +1017,10 @@
 
         <section class="lane" id="lane-network">
           <div class="lane__head">
-            <h2>Network</h2>
-            <p>per second, whole host</p>
+            <div class="lane__title">
+              <h2>Network</h2>
+              <p>per second, whole host</p>
+            </div>
             <dl class="readings">
               <div><dt><i class="key s-primary"></i>Received</dt><dd id="now-received"></dd></div>
               <div><dt><i class="key s-deep"></i>Sent</dt><dd id="now-sent"></dd></div>
@@ -961,12 +1064,12 @@
       <div class="details__body">
         <section>
           <h3 id="checks-title">Checks</h3>
-          <ul class="checks" id="checks"></ul>
+          <ul class="checks" id="checks" role="list"></ul>
         </section>
 
         {{- if .RecordsHTTP}}
         <section>
-          <h3>Responses</h3>
+          <h3>Responses since start</h3>
           <div class="mix" id="mix" role="img" aria-label="Responses by status class">
             <i class="s-deep"></i><i class="s-primary"></i><i class="s-middle"></i><i class="s-context"></i><i class="s-critical"></i>
           </div>
@@ -976,7 +1079,7 @@
             <div class="row--share"><dt><i class="key key--bar s-middle"></i>3xx</dt><dd id="detail-share-3xx"></dd><dd id="detail-status-3xx"></dd></div>
             <div class="row--share"><dt><i class="key key--bar s-context"></i>4xx</dt><dd id="detail-share-4xx"></dd><dd id="detail-status-4xx"></dd></div>
             <div class="row--share"><dt><i class="key key--bar s-critical"></i>5xx</dt><dd id="detail-share-5xx"></dd><dd id="detail-status-5xx"></dd></div>
-            <div><dt>Requests since start</dt><dd id="detail-requests"></dd></div>
+            <div><dt>Requests</dt><dd id="detail-requests"></dd></div>
           </dl>
         </section>
         {{- end}}
@@ -1043,7 +1146,7 @@
             <div><dt>Round trip</dt><dd id="detail-response-time"></dd></div>
             <div><dt>Readings kept</dt><dd id="detail-history-kept"></dd></div>
           </dl>
-          <p class="details__note">Readings start when the page opens and stay in this tab.</p>
+          <p class="details__note">Readings start when the page opens and stay in this tab.{{if .RecordsHTTP}} Latency values are upper bounds, because durations are counted in buckets.{{end}}</p>
         </section>
       </div>
     </aside>
@@ -1061,6 +1164,8 @@
     const GC_PAUSES = {{.GCPauses}};
     const PID = {{.PID}};
     const REQUEST_TIMEOUT_MS = Math.max(REFRESH_MS, 10000);
+    const LATE_MS = Math.min(REQUEST_TIMEOUT_MS / 2, 2 * REFRESH_MS);
+    const RETRY_MS = 600;
 
     const MINUTE = 60000;
     const DAY = 1440 * MINUTE;
@@ -1090,12 +1195,15 @@
     let held = null; // The sample that a click or the slider holds in view.
     let peekX = null; // Where the pointer is on the time axis.
     let paused = false;
-    let failure = null; // The current run of failed polls: { count, title, advice, cause, signedOut }.
+    let failure = null; // The current run of failed polls: { count, title, advice, cause, every, signedOut }.
     let windowMS = 0;
     let span = 1; // The milliseconds that the plots show right now.
     let plotWidth = 1; // The width of the plots in pixels. Reading it again would force a layout.
     let pollTimer = 0;
-    let pollInFlight = false;
+    let pending = null; // The controller of the request that waits for an answer.
+    let late = false; // It has waited for longer than an answer should take.
+    let outdated = false; // The page goes on after a pause, and its readings are from before it.
+    let retry = null; // The last press of the retry button, until its answer has been seen.
     let lastPollStarted = -Infinity;
 
     /* ---------- Text ---------- */
@@ -1397,6 +1505,7 @@
     const SPAN_MS = Math.max(MINUTE, 2 * REFRESH_MS);
     const REACH_MS = SPAN_MS + REFRESH_MS / 2;
     const LAST_SPAN = "last " + (SPAN_MS === MINUTE ? "minute" : formatSpan(SPAN_MS));
+    const isRecent = (time, now) => Math.abs(now - time) <= REACH_MS;
 
     const ERROR_LIMITS = [1, 5];
     const shareOfErrors = errorShare("5xx");
@@ -1449,9 +1558,8 @@
       limit does not flip the header with every reading.
     */
     function recentErrors(sample) {
-      const recent = (time) => Math.abs(sample.time - time) <= REACH_MS;
-      const known = samples.filter((other) => other.covers && recent(other.time));
-      const inside = known.filter((other) => recent(other.covers.start));
+      const known = samples.filter((other) => other.covers && isRecent(other.time, sample.time));
+      const inside = known.filter((other) => isRecent(other.covers.start, sample.time));
       // Each of many processes is read so rarely that its rates reach further back.
       const counted = inside.length || !severalProcesses() ? inside : known;
       if (!counted.length) return { value: null, level: 0, back: 1, known: false, pending: true };
@@ -1473,7 +1581,8 @@
     }
 
     const RESTART_LIMITS = [3, Infinity];
-    const recently = (flag, sample) => samples.filter((other) => other[flag] && Math.abs(sample.time - other.time) <= REACH_MS);
+    const OUTAGE_LIMITS = [2, Infinity];
+    const recently = (flag, sample) => samples.filter((other) => other[flag] && isRecent(other.time, sample.time));
 
     /*
       One restart is a deployment, but a process that cannot stay up is a problem.
@@ -1492,7 +1601,26 @@
       };
     }
 
-    // A quiet check is only listed while it warns.
+    // The polls that failed lately, as { time, first }. The first of an outage follows an answer.
+    let misses = [];
+
+    /*
+      One outage is an event, but a service that drops out again and again is a
+      problem. One of several processes can be dead, and the others hide it.
+      Failures around restarts are explained by them.
+    */
+    function failedReadings(sample) {
+      const now = sample.clocks[1];
+      misses = misses.filter(({ time }) => isRecent(time, now));
+      const outages = misses.filter((miss, index) => miss.first || !index).length;
+      const total = misses.length + samples.filter(({ clocks }) => isRecent(clocks[1], now)).length;
+      const level = recentRestarts(sample).level ? 0 : levelOf(outages, OUTAGE_LIMITS);
+      return { value: misses.length, total, level };
+    }
+
+    const failuresOf = ({ value, total }) => value + " of the last " + total + " readings failed";
+
+    // `aside` is what stands beside the value. A quiet check is only listed while it warns.
     const CHECKS = [
       {
         name: "5xx", limits: ERROR_LIMITS, streak: 1, read: ({ covers }) => covers && covers.share, judge: recentErrors,
@@ -1500,8 +1628,13 @@
       },
       {
         name: "Restarts", limits: RESTART_LIMITS, streak: 1, read: () => null, judge: recentRestarts, quiet: true,
-        format: formatCount, bound: (limit) => formatCount(limit - 1), // Three is over two.
+        format: formatCount, aside: () => "over " + formatCount(RESTART_LIMITS[0] - 1),
         problem: ({ value, label }) => "Restarted " + value + " times in the " + label
+      },
+      {
+        name: "Failed readings", limits: OUTAGE_LIMITS, streak: 1, read: () => null, judge: failedReadings, quiet: true,
+        format: formatCount, aside: ({ total }) => "of " + formatCount(total),
+        problem: failuresOf
       },
       {
         name: "Host CPU", limits: [90, Infinity], streak: 5,
@@ -1516,6 +1649,7 @@
         read: path("system.disk_used_percent"), problem: ({ value }) => "Disk " + formatPercent(value) + " full"
       }
     ].slice(RECORDS_HTTP ? 0 : 1);
+    const resultOf = (sample, judge) => sample.checks[CHECKS.findIndex((check) => check.judge === judge)];
 
     /*
       `own` is the level of the reading alone, `level` is the one the check gives
@@ -1695,7 +1829,7 @@
       const index = samples.findIndex((sample) => sample.x >= x);
       const after = samples[index];
       if (index === 0 && after.x - x > edge) return null;
-      if (index > 0 && after.gap && after.x - x > edge && x - samples[index - 1].x > edge) return { x, sample: null, gap: after.gap };
+      if (index > 0 && after.gap && x < Math.min(startOf(after), after.x - edge) && x - samples[index - 1].x > edge) return { x, sample: null, gap: after.gap };
       const sample = nearestSample(x);
       return sample && { x: sample.x, sample, gap: null };
     }
@@ -1835,13 +1969,25 @@
       lane.note.hidden = !lane.empty || visible.length < 3 || values.some((entry) => entry.length);
 
       const summary = lane.series.map((series, index) => (lane.series.length > 1 ? series.name + " " : "") + (values[index].length ?
-        "now " + (maybe(series.read(samples.at(-1)), lane.format) || "no data") +
+        "latest " + (maybe(series.read(samples.at(-1)), lane.format) || "no data") +
         ", lowest " + lane.format(Math.min(...values[index])) + ", highest " + lane.format(Math.max(...values[index])) : "no data"));
-      lane.plot.setAttribute("aria-label", lane.title + " over the last " + formatSpan(span) + ": " + summary.join("; ") + ".");
+      lane.summary = " the last " + formatSpan(span) + ": " + summary.join("; ") + ".";
+    }
+
+    // The text alternative of a chart has the values that its label shows.
+    function describe(lane) {
+      const values = held && lane.series.concat(lane.extras).map((entry) => {
+        const value = entry.read(held);
+        return (maybe(value, entry.format || lane.format) || "no data") + " " + (value === 1 && entry.one || entry.name);
+      });
+      lane.plot.setAttribute("aria-label", lane.title + (held ? " at " + formatTime(held.time) + ": " + values.join(", ") + ". Over" : " over") + lane.summary);
     }
 
     const TICK_STEPS = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800]
       .map((seconds) => seconds * 1000);
+
+    // Browsers can be set to larger text, which leaves less room on the time axis.
+    const textScale = () => parseFloat(window.getComputedStyle(page).fontSize) / 16;
 
     // Ticks sit on round clock times, so they travel with the data.
     function drawTicks(visible, width) {
@@ -1891,6 +2037,7 @@
       const marks = [];
       const names = [];
       let free = -Infinity; // Where the next change of the process has room for its name.
+      let named = null; // The last interruption with a name: { cause, left }.
       const add = (list, className, left, size, content) => {
         const node = element("div", className);
         node.style.left = left / 10 + "%";
@@ -1904,10 +2051,13 @@
       visible.forEach((sample, index) => {
         if (sample.gap && index) {
           const left = Math.max(0, visible[index - 1].x);
-          const size = sample.x - left;
+          const size = Math.max(0, startOf(sample) - left);
           const room = size / PLOT_WIDTH * width;
           add(marks, "break break--gap", left, size, "");
-          if (room >= 18) {
+          // One name is enough for a row of short interruptions.
+          const repeated = named && named.cause === sample.gap.cause && (left - named.left) / PLOT_WIDTH * width < 72;
+          if (room >= 18 && !repeated) {
+            named = { cause: sample.gap.cause, left };
             // Upright text, with the length in a second line. Phones have no room for a second cause.
             const [cause, more] = sample.gap.cause.split(/(?= and )/);
             const text = element("span");
@@ -1972,8 +2122,8 @@
       plotWidth = track.clientWidth;
       place();
       const visible = visibleSamples();
-      drawTicks(visible, plotWidth);
-      drawBreaks(visible, plotWidth);
+      drawTicks(visible, plotWidth / textScale());
+      drawBreaks(visible, plotWidth / textScale());
       drawStrip(visible);
       // Points shrink with the space between them.
       lanesRoot.style.setProperty("--point", Math.max(3.5, Math.min(6, REFRESH_MS / span * plotWidth)) + "px");
@@ -1988,8 +2138,8 @@
     function drawForPaper() {
       if (!samples.length) return;
       const visible = visibleSamples();
-      drawTicks(visible, PAPER_WIDTH);
-      drawBreaks(visible, PAPER_WIDTH);
+      drawTicks(visible, PAPER_WIDTH / textScale());
+      drawBreaks(visible, PAPER_WIDTH / textScale());
       renderCursor(PAPER_WIDTH);
     }
 
@@ -2069,6 +2219,7 @@
         }));
       }
       playhead.setAttribute("aria-valuetext", facts.join(", "));
+      lanes.forEach(describe);
     }
 
     function hold(sample) {
@@ -2085,6 +2236,13 @@
       renderPlayhead();
       renderCursor();
       renderDetails();
+    }
+
+    // The browser takes a gesture back when it turns out to be a scroll or a
+    // pinch. The moment is then the one from before the gesture.
+    function restore(sample) {
+      if (sample) hold(sample);
+      else release();
     }
 
     // Moves by readings, not by distance, so that no reading is skipped.
@@ -2113,18 +2271,22 @@
       }
     }
 
-    let press = null; // A pressed pointer: { id, x, dragged }.
+    let press = null; // A pressed pointer: { id, x, y, dragged, before }.
     let pointer = ""; // Safari calls the click of a tap a mouse click, so the press before it decides.
+    let tapTimer = 0;
     lanesRoot.addEventListener("pointerdown", (event) => {
       pointer = event.pointerType;
-      if (event.button === 0 && event.target.closest(".lane__plot")) press = { id: event.pointerId, x: event.clientX, dragged: false };
+      if (event.isPrimary && event.button === 0 && event.target.closest(".lane__plot")) {
+        press = { id: event.pointerId, x: event.clientX, y: event.clientY, dragged: false, before: held };
+      }
     });
 
     lanesRoot.addEventListener("pointermove", (event) => {
       // A press can end outside of the lanes, where nothing here hears of it.
       if (!event.buttons) press = null;
       if (press && press.id === event.pointerId) {
-        if (!press.dragged && Math.abs(event.clientX - press.x) > 5) {
+        const aside = Math.abs(event.clientX - press.x);
+        if (!press.dragged && aside > 5 && aside > Math.abs(event.clientY - press.y)) {
           press.dragged = true;
           lanesRoot.setPointerCapture(event.pointerId);
         }
@@ -2138,10 +2300,16 @@
       peek(event.target.closest(".lane__plot, .playhead") ? pointerX(event) : null);
     });
 
-    ["pointerup", "pointercancel"].forEach((type) => lanesRoot.addEventListener(type, () => {
+    lanesRoot.addEventListener("pointerup", (event) => {
+      if (!press || press.id !== event.pointerId) return;
       // The click that ends a drag arrives after this and must not release the moment.
       window.setTimeout(() => { press = null; });
-    }));
+    });
+    lanesRoot.addEventListener("pointercancel", (event) => {
+      if (!press || press.id !== event.pointerId) return;
+      if (press.dragged) restore(press.before);
+      press = null;
+    });
     lanesRoot.addEventListener("pointerleave", () => peek(null));
 
     lanesRoot.addEventListener("click", (event) => {
@@ -2152,15 +2320,20 @@
       const moment = momentAt(hovered ? peekX : clicked);
       // A touch has no hover, so a tap on an interruption names it for a while.
       peek(moment && moment.gap ? clicked : null);
-      if (moment && moment.gap && pointer === "touch") window.setTimeout(() => peek(null), 5000);
+      window.clearTimeout(tapTimer);
+      if (moment && moment.gap && pointer === "touch") tapTimer = window.setTimeout(() => peek(null), 5000);
       if (!moment || !moment.sample) return;
       if (moment.sample === held) release();
       else hold(moment.sample);
     });
 
-    let scrubbing = false;
-    playhead.addEventListener("pointerdown", () => { scrubbing = true; });
-    ["pointerup", "pointercancel"].forEach((type) => window.addEventListener(type, () => { scrubbing = false; }));
+    let scrub = null; // A press on the slider: { before }, with the moment that was held then.
+    playhead.addEventListener("pointerdown", () => { scrub = scrub || { before: held }; });
+    window.addEventListener("pointerup", () => { scrub = null; });
+    window.addEventListener("pointercancel", () => {
+      if (scrub) restore(scrub.before);
+      scrub = null;
+    });
 
     playhead.addEventListener("input", () => {
       const from = held ? held.x : PLOT_WIDTH;
@@ -2168,7 +2341,7 @@
       if (!target) return;
       if (target === (held || samples.at(-1))) {
         // Assistive technology nudges the value by less than one reading.
-        if (!scrubbing) step(Math.sign(Number(playhead.value) - Math.round(from)));
+        if (!scrub) step(Math.sign(Number(playhead.value) - Math.round(from)));
         renderPlayhead();
       } else if (target === samples.at(-1)) {
         release();
@@ -2290,10 +2463,9 @@
         use.setAttribute("href", "#icon-" + (known || result.known || result.pending ? level : "unknown"));
         setText(name, check.name + (result.label ? ", " + result.label : ""));
         setText(count, result.pending ? "needs an earlier reading" : result.total ? countOf(result) : result.total === 0 ? "no responses" : "");
-        const { format = formatPercent, bound = formatRound } = check;
-        show(value, maybe(result.value, format));
-        const crossed = bound(check.limits[Math.max(0, result.level - 1)]);
-        setText(limit, !known ? "" : result.level ? "over " + crossed :
+        show(value, maybe(result.value, check.format || formatPercent));
+        const crossed = formatRound(check.limits[Math.max(0, result.level - 1)]);
+        setText(limit, !known ? "" : check.aside ? check.aside(result) : result.level ? "over " + crossed :
           result.streak && !check.judge ? result.streak + " of " + check.streak + " over " + crossed : "limit " + crossed);
       });
     }
@@ -2317,7 +2489,7 @@
     function renderDetails() {
       const newest = samples.at(-1);
       const sample = held || newest;
-      const live = !newest || (!paused && !failure);
+      const live = !newest || isLive();
       setText(byId("details-title"), held ? formatTime(held.time) : live ? "Now" : "Last reading");
       setText(byId("checks-title"), held || live ? "Checks" : "Checks at the last reading");
       setText(byId("details-when"), held ? formatSpan(newest.time - held.time) + (live ? " ago" : " before the last reading") :
@@ -2363,7 +2535,16 @@
     const spokenProblems = (sample) => listFormat.format(sample.checks.flatMap((result, index) =>
       result.level ? [CHECKS[index].name + (result.peak > 1 ? " critical" : " over the limit")] : []));
 
+    // Whether the service answered again and again lately, but not every time.
+    const dropsOut = () => samples.length > 0 && isRecent(samples.at(-1).clocks[1], Date.now()) &&
+      [recentRestarts, failedReadings].some((judge) => resultOf(samples.at(-1), judge).level);
+
+    // The next failure is nothing new then. Only three in a row are an outage.
+    const isExpected = () => Boolean(failure) && !failure.signedOut && failure.count < 3 && dropsOut();
+    const isLive = () => !paused && !outdated && (!failure || isExpected());
+
     let lastState = "";
+    let lastCalm = true; // Whether that was no news or good news.
     function renderState() {
       const newest = samples.at(-1);
       const every = "every " + formatInterval(REFRESH_MS);
@@ -2373,25 +2554,31 @@
           level: "idle", icon: "paused", title: "Paused", live: false, spoken: "Paused",
           detail: newest ? "Last reading at " + formatTime(newest.time) + ": " + lowerFirst(verdictOf(newest)) : "No readings yet"
         };
+      } else if (isExpected()) {
+        const level = LEVELS[problemsOf(newest)[0].level];
+        state = { level, icon: level, title: verdictOf(newest), detail: failure.title + ", trying again", live: false, spoken: spokenProblems(newest) };
       } else if (failure) {
         // A session that has ended says nothing about the service.
         const level = !failure.signedOut && (failure.count > 2 || !newest) ? "critical" : "warning";
         state = {
           level, icon: level, title: failure.title, live: false, spoken: failure.title,
-          detail: [failure.advice, newest ? "Charts stop at " + formatTime(newest.time) + "." : "", "Trying again " + every + "."].filter(Boolean).join(" ")
+          detail: [failure.advice, newest ? "Charts stop at " + formatTime(newest.time) + "." : "", failure.signedOut ? "" : "Trying again every " + formatInterval(failure.every) + "."].filter(Boolean).join(" ")
         };
       } else if (newest) {
         const problems = problemsOf(newest);
         const errors = errorsOf(newest);
-        const responding = RECORDS_HTTP ? newest.checks[0] : null;
+        const responding = resultOf(newest, recentErrors) || null;
         const unread = problems.length ? [] : hostChecks(newest).filter((result) => !result.known);
         const waiting = unread.some((result) => result.pending);
         const level = unread.length ? "idle" : LEVELS[problems.length ? problems[0].level : 0];
         const restarts = recently("restarted", newest);
         const repeats = recently("fresh", newest).length;
-        const notes = [waiting ? "Rates need a second reading" : "Live, " + every];
-        if (problems.some(({ check }) => check.judge === recentRestarts)) notes.push("last restart at " + formatTime(bootOf(restarts.at(-1))));
+        const failures = resultOf(newest, failedReadings);
+        const unanswered = late || outdated;
+        const notes = [unanswered ? "Waiting for an answer" : waiting ? "Rates need a second reading" : "Live, " + every];
+        if (resultOf(newest, recentRestarts).level) notes.push("last restart at " + formatTime(bootOf(restarts.at(-1))));
         else if (restarts.length) notes.push("restarted " + (repeats > 1 ? repeats + " times in the " + LAST_SPAN : "at " + formatTime(bootOf(restarts.at(-1)))));
+        else if (failures.value && !failures.level) notes.push(failuresOf(failures));
         if (!RECORDS_HTTP) notes.push("HTTP traffic is not recorded");
         else if (responding.pending && !waiting) notes.push("the 5xx check needs another reading");
         else if (responding.total === 0) notes.push("no responses in the " + responding.label);
@@ -2399,10 +2586,13 @@
         if (errors.length) notes.push("no data for " + listFormat.format(errors.map((name) => COLLECTORS[name] || name)));
         if (severalProcesses()) notes.push("several processes answer in turn, so readings switch between them");
         state = {
-          level, icon: unread.length && !waiting ? "unknown" : level, live: true, detail: notes.join("; "),
+          level, icon: unread.length && !waiting ? "unknown" : level, live: !unanswered, detail: notes.join("; "),
           title: waiting ? "Collecting" : verdictOf(newest),
-          // One reading later, the check has something to say.
-          spoken: problems.length ? spokenProblems(newest) : waiting ? "" : responding && responding.pending ? lastState : verdictOf(newest)
+          // Nothing is news before an answer has arrived, and one reading later the
+          // 5xx check has something to say too.
+          spoken: unanswered ? lastState : problems.length ? spokenProblems(newest) : waiting ? "" :
+            responding && responding.pending && lastCalm ? lastState : verdictOf(newest),
+          calm: unanswered ? lastCalm : !problems.length
         };
       }
 
@@ -2410,15 +2600,19 @@
         roof.dataset.level = state.level;
         tintBrowser();
       }
-      page.dataset.stale = String(!state.live && Boolean(newest));
+      page.dataset.stale = String(!isLive() && Boolean(newest));
       byId("verdict-icon").setAttribute("href", "#icon-" + state.icon);
       setText(byId("verdict"), state.title);
       setText(byId("verdict-detail"), state.detail);
       byId("beat").hidden = !state.live;
-      setText(byId("retry-label"), failure && failure.signedOut ? "Reload page" : "Retry now");
-      withdraw(byId("retry"), "hidden", paused || !failure, byId("pause"));
+      const signedOut = Boolean(failure) && Boolean(failure.signedOut);
+      setText(byId("retry-label"), signedOut ? "Open in new tab" : retry ? "Trying\u2026" : "Retry now");
+      byId("retry-icon").setAttribute("href", signedOut ? "#icon-open" : "#icon-retry");
+      // Enter would pause the page if the focus went on to the next button.
+      withdraw(byId("retry"), "hidden", paused || !(failure || dropsOut()), playhead);
       byId("pause-icon").setAttribute("href", paused ? "#icon-resume" : "#icon-pause");
       setText(byId("pause-label"), paused ? "Resume" : "Pause");
+      lastCalm = newest ? Boolean(state.calm) : true;
       if (state.spoken !== lastState) {
         lastState = state.spoken;
         announce(state.spoken);
@@ -2452,14 +2646,17 @@
 
     async function poll() {
       pollTimer = 0;
-      if (pollInFlight) return;
-      pollInFlight = true;
+      if (pending) return;
       const started = performance.now();
       const asked = Date.now();
       lastPollStarted = started;
       // A hung request must not freeze the page in its last state.
-      const controller = new AbortController();
-      const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      const controller = pending = new AbortController();
+      const slow = window.setTimeout(() => {
+        late = true;
+        renderState();
+      }, LATE_MS);
+      const timeout = window.setTimeout(() => controller.abort("timeout"), REQUEST_TIMEOUT_MS);
       let snapshot = null;
       let time = NaN;
       let problem = null;
@@ -2478,15 +2675,21 @@
           problem = describeAnswer(response);
         }
       } catch (error) {
-        problem = describeError(error, controller.signal.aborted);
+        problem = describeError(error, controller.signal.reason === "timeout");
       } finally {
+        window.clearTimeout(slow);
         window.clearTimeout(timeout);
-        pollInFlight = false;
-        schedulePoll(REFRESH_MS);
       }
+      // A retry has replaced this request.
+      if (pending !== controller) return;
+      pending = null;
+      late = false;
+      outdated = false;
+      schedulePoll(REFRESH_MS);
 
       if (problem) {
-        failure = { ...problem, count: failure ? failure.count + 1 : 1 };
+        failure = { ...problem, count: failure ? failure.count + 1 : 1, every: problem.every || REFRESH_MS };
+        misses = misses.filter(({ time }) => isRecent(time, Date.now())).concat({ time: Date.now(), first: failure.count === 1 });
         if (!stoppedBy()) stopFor(problem.cause, stop ? Date.now() : asked);
         renderState();
         renderDetails();
@@ -2507,61 +2710,74 @@
       beat();
     }
 
+    // Polling goes on, so this tab recovers with its history. A reload would lose that.
+    const SIGN_IN = "Sign in again in a new tab, and this page goes on by itself.";
+
     function describeAnswer({ type, status }) {
       if (type === "opaqueredirect") {
-        return { title: "Redirected to another address", advice: "Your session may have ended. Reload the page to sign in again.", cause: "redirected", signedOut: true };
+        return { title: "Redirected to another address", advice: "Your session may have ended. " + SIGN_IN, cause: "redirected", signedOut: true };
       }
       if (status === 401 || status === 403) {
-        return { title: "Access denied", advice: "The server answered HTTP " + status + ". Reload the page to sign in again.", cause: "access denied", signedOut: true };
+        return { title: "Access denied", advice: "The server answered HTTP " + status + ". " + SIGN_IN, cause: "access denied", signedOut: true };
       }
       return { title: "The server answered HTTP " + status, advice: "", cause: "HTTP " + status };
     }
 
     function describeError(error, timedOut) {
-      if (timedOut) return { title: "No answer within " + formatInterval(REQUEST_TIMEOUT_MS), advice: "", cause: "no answer" };
+      if (timedOut) return { title: "No answer within " + formatInterval(REQUEST_TIMEOUT_MS), advice: "", cause: "no answer", every: REQUEST_TIMEOUT_MS + REFRESH_MS };
       if (error instanceof TypeError) return { title: "Could not connect", advice: "", cause: "no answer" };
-      return { title: "The answer was not a snapshot", advice: "This address may lead to a sign-in page now. Reload the page to check.", cause: "no snapshot", signedOut: true };
+      return { title: "The answer was not a snapshot", advice: "This address may lead to a sign-in page now. " + SIGN_IN, cause: "no snapshot", signedOut: true };
     }
 
     // One short pulse per reading shows that the page is alive.
     function beat() {
       if (reducedMotion.matches) return;
-      byId("beat").animate([{ boxShadow: "0 0 0 0 currentColor", opacity: 1 }, { boxShadow: "0 0 0 .375rem transparent", opacity: 1 }],
-        { duration: 700, easing: EASE });
+      byId("beat").animate([{ transform: "none", opacity: .7 }, { transform: "scale(2.7)", opacity: 0 }],
+        { duration: 700, easing: EASE, pseudoElement: "::after" });
     }
 
-    function handleVisibilityChange() {
+    // Polling stops while the page is paused or hidden. When it goes on after
+    // more than a refresh, the header waits for the next answer.
+    function stopOrGoOn() {
       stopFor(stoppedBy());
-      if (document.hidden) {
+      if (paused || document.hidden) {
         window.clearTimeout(pollTimer);
         pollTimer = 0;
-      } else if (!pollInFlight) {
-        schedulePoll(lastPollStarted + REFRESH_MS - performance.now());
+      } else if (!pending) {
+        const due = lastPollStarted + REFRESH_MS - performance.now();
+        outdated = due <= 0;
+        schedulePoll(due);
       }
+      renderState();
+      renderDetails();
     }
 
-    byId("retry").addEventListener("click", (event) => {
+    byId("retry").addEventListener("click", async (event) => {
       if (failure && failure.signedOut) {
-        window.location.reload();
+        window.open(window.location.href, "_blank", "noopener");
         return;
       }
-      schedulePoll(0);
-      // A retry that fails again changes nothing else on the page.
-      if (reducedMotion.matches) return;
-      event.currentTarget.firstElementChild.animate([{ transform: "none" }, { transform: "rotate(1turn)" }], { duration: 600, easing: EASE });
+      // A request that hangs would keep the next one waiting.
+      if (pending) pending.abort();
+      pending = null;
+      late = false;
+      window.clearTimeout(pollTimer);
+      if (!reducedMotion.matches) {
+        event.currentTarget.firstElementChild.animate([{ transform: "none" }, { transform: "rotate(1turn)" }], { duration: RETRY_MS, easing: EASE });
+      }
+      const attempt = retry = {};
+      renderState();
+      // An answer can be too fast to see, and the same failure changes nothing else on the page.
+      await Promise.all([poll(), new Promise((done) => window.setTimeout(done, RETRY_MS))]);
+      if (retry !== attempt) return;
+      retry = null;
+      if (failure && !paused) announce(failure.title);
+      renderState();
     });
 
     byId("pause").addEventListener("click", () => {
       paused = !paused;
-      stopFor(stoppedBy());
-      if (paused) {
-        window.clearTimeout(pollTimer);
-        pollTimer = 0;
-      } else if (!pollInFlight) {
-        schedulePoll(lastPollStarted + REFRESH_MS - performance.now());
-      }
-      renderState();
-      renderDetails();
+      stopOrGoOn();
     });
 
     /* ---------- Preferences, copy and download ---------- */
@@ -2680,7 +2896,7 @@
     renderState();
     new ResizeObserver(draw).observe(track);
     new ResizeObserver(updateTabStop).observe(byId("details"));
-    document.addEventListener("visibilitychange", handleVisibilityChange);
+    document.addEventListener("visibilitychange", stopOrGoOn);
     window.addEventListener("beforeprint", drawForPaper);
     window.addEventListener("afterprint", draw);
     schedulePoll(0);
