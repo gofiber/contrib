@@ -24,11 +24,11 @@ func New(config Config) fiber.Handler {
 	outer, inner := executors(&cfg)
 
 	return func(c fiber.Ctx) error {
-		if (cfg.Next != nil && cfg.Next(c)) || unreadable(c) {
-			return c.Next()
-		}
 		if c.Locals(refusedKey{}) != nil {
 			c.Locals(refusedKey{}, nil) // from an earlier run of a request that is retried
+		}
+		if (cfg.Next != nil && cfg.Next(c)) || unreadable(c) {
+			return c.Next()
 		}
 
 		ctx := c.Context()

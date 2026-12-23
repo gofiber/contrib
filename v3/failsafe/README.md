@@ -248,6 +248,15 @@ Give a limit that you only try out a `failsafe` of its own, and add it before th
 
 Those for which `Next` returns true, and those that Fiber's server couldn't read. Fiber still runs `Use` middleware for the second kind, with an error status already set.
 
+They also skip one more kind behind `adaptor.FiberApp`: a request without a route, if an earlier middleware set an error status.
+
+## When to use something else
+
+- **A limit per client.** `RateLimiter` is one bucket for everyone, so a single client can use it up. Core's [`limiter`](https://docs.gofiber.io/middleware/limiter) counts per IP or per key.
+- **Only a circuit breaker.** [`circuitbreaker`](../circuitbreaker/README.md) needs no further dependency.
+- **Refusing by CPU load.** That is [`loadshed`](../loadshed/README.md).
+- **Retries and hedges.** They are left out on purpose, as they would run a handler more than once for one request. For outgoing requests, use the retries of Fiber's client.
+
 ## Limits
 
 - **Streams and WebSockets.** A request stops counting when its handler returns, which is before a stream or a WebSocket ends. With a bulkhead of 1, five streams ran at once, and so did five hijacked connections, which is how WebSockets work.
@@ -257,7 +266,8 @@ Those for which `Next` returns true, and those that Fiber's server couldn't read
 - **Errors that the app answers with a 4xx.** "Not found" errors and a validator's own errors count as failures, because the app's `ErrorHandler` only runs after `failsafe`. Exclude them with `IsFailure`.
 - **Mixed routes.** An adaptive limiter learns one normal response time. Routes with very different speeds need a limiter each.
 - **Defaults of the builders.** `adaptivelimiter.NewWithDefaults` starts at 20 requests at once and stops at 200. In a test, a healthy app that needed 100 at once refused half its requests in the first minute. Quiet traffic also shrinks the limit, down to 5 when requests come one at a time, so set all three with `WithLimits(min, max, initial)`. `circuitbreaker.NewWithDefaults` opens after a single failure and stays open for a minute.
-- **Waiting.** Once queueing is on, requests wait as long as it takes unless `WithMaxWaitTime` is set, even after the client has left. Prioritized limiters always queue.
+- **Waiting.** Once queueing is on, requests wait as long as it takes unless `WithMaxWaitTime` is set, even after the client has left. Prioritized limiters always queue. Keep the wait below a `timeout` in front of `failsafe`: the rate limiter doesn't take back the permit of a wait that was cut short.
+- **Adaptive limiter and deadlines.** Requests that time out teach it nothing. If an overload shows only as timeouts, the limit stays where it is, even after the handler has recovered. Pick a maximum at which requests still finish before the deadline.
 - **Priorities need `ScheduleCalibrations`.** Without it they do nothing, and limiters that share a prioritizer refuse nothing at all. In a test, 56% of high-priority and 55% of low-priority requests got through, against 98% and 12% with it.
 - **Priorities need tuning.** With failsafe-go's default queue, 38% of high-priority and 30% of low-priority requests got through. With `WithQueueing(2, 10)` it was 100% and 41%, and p99 rose from 128 to about 230 ms. Both were calibrated every 50 ms.
 - **Cost.** One or two policies add about 0.6 to 1.5 µs and 20 to 39 allocations per request.

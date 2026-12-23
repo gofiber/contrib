@@ -369,6 +369,28 @@ func TestARefusalIsForgottenWhenTheRequestRunsAgain(t *testing.T) {
 	require.NotZero(t, outer.Metrics().Failures(), "the retry reached the handler, which failed")
 }
 
+func TestARefusalIsForgottenWhenTheNextRunIsSkipped(t *testing.T) {
+	t.Parallel()
+	outer := newBreaker(100)
+	app := fiber.New()
+	app.Use(failsafe.New(failsafe.Config{
+		CircuitBreaker: outer,
+		Next:           func(c fiber.Ctx) bool { return c.Path() == "/fallback" },
+	}))
+	app.Use("/main", func(c fiber.Ctx) error {
+		if err := c.Next(); err == nil {
+			return nil
+		}
+		c.Path("/fallback")
+		return c.RestartRouting()
+	})
+	app.Get("/main", failsafe.New(failsafe.Config{CircuitBreaker: openBreaker()}), ok)
+	app.Get("/fallback", func(fiber.Ctx) error { return io.ErrUnexpectedEOF })
+	status, _ := get(t, app, "/main")
+	require.Equal(t, fiber.StatusInternalServerError, status)
+	require.Equal(t, uint(1), outer.Metrics().Failures(), "the fallback failed")
+}
+
 func TestAdaptiveLimiterLearnsOnlyFromSuccesses(t *testing.T) {
 	t.Parallel()
 	nested := failsafe.New(failsafe.Config{Bulkhead: fullBulkhead()})
