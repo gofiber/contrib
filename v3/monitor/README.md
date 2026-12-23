@@ -23,7 +23,11 @@ Prometheus, OpenTelemetry, or an APM.
 
 ## Preview
 
-![Monitor dashboard preview](https://raw.githubusercontent.com/gofurry/images/refs/heads/main/github/stats/dark.png)
+![Monitor dashboard with a past incident selected](https://raw.githubusercontent.com/gofiber/contrib/main/v3/monitor/screenshots/dashboard-light.png)
+
+![Monitor dashboard in the dark theme during an incident](https://raw.githubusercontent.com/gofiber/contrib/main/v3/monitor/screenshots/dashboard-dark.png)
+
+Both images show sample data.
 
 ## Install
 
@@ -48,7 +52,8 @@ app.Get("/metrics", monitor.New())
 
 Request the same endpoint with `Accept: application/json` to receive the raw
 snapshot. A route-only mount does not see application traffic, so its HTTP
-request metrics remain empty.
+request metrics remain empty. The dashboard then leaves the HTTP charts out and
+shows the setup that records them.
 
 To collect HTTP metrics for the whole application, mount one monitor instance
 app-wide and use `Next` to pass non-monitor requests downstream:
@@ -143,11 +148,12 @@ app.Use(monitor.New(monitor.Config{
 | `EnableGCPauseMetrics` | `bool`                 | `false`             | Enables exact last/window/total GC pause metrics through `runtime.ReadMemStats`, which briefly stops the Go runtime. |
 | `CustomHead`           | `string`               | Deprecated          | Retained for source compatibility and ignored by the embedded dashboard. |
 | `FontURL`              | `string`               | Deprecated          | Retained for source compatibility; no external font is loaded. |
-| `ChartJSURL`           | `string`               | Deprecated          | Retained for source compatibility; charts use the built-in Canvas implementation. |
+| `ChartJSURL`           | `string`               | Deprecated          | Retained for source compatibility; the dashboard draws its own charts. |
 
 Default runtime metrics use `runtime/metrics` and avoid the explicit
-stop-the-world snapshot performed by `runtime.ReadMemStats`. Applications that
-need exact GC pause totals and the GC Pause trend can opt in:
+stop-the-world snapshot performed by `runtime.ReadMemStats`. The dashboard then
+charts the number of garbage collections. Applications that need exact GC pause
+times and their chart can opt in:
 
 ```go
 app.Use(monitor.New(monitor.Config{
@@ -155,6 +161,76 @@ app.Use(monitor.New(monitor.Config{
     EnableGCPauseMetrics: true,
 }))
 ```
+
+## Dashboard
+
+The dashboard reads from top to bottom. The header says whether the service is
+fine, the charts below it share one time axis, and the details column lists
+every other value of the snapshot.
+
+### Checks
+
+The header follows these checks, and the history strip above the charts marks
+the readings that caused a problem:
+
+| Check                 | Warning                       | Critical |
+| --------------------- | ----------------------------- | -------- |
+| 5xx, last minute      | 1% of responses               | 5% of responses and at least 5 failures |
+| Restarts, last minute | 3 restarts                    | |
+| Host CPU              | 90% for 5 readings in a row   | |
+| Host memory           | 90%                           | 95% |
+| Disk                  | 90%                           | 95% |
+
+A reading that is critical for 5xx by itself changes the header at once. The
+check then covers the time since that reading instead of the whole minute, so an
+incident stays in the header while it lasts and fades after it ends. The page
+names the time that a check covers, such as `5xx, last 24 s`. With a `Refresh`
+above 30 seconds, the two checks of the last minute cover two refresh intervals
+instead.
+
+The restart check is listed only while it warns. One or two restarts are just a
+note in the header. The check is off while several processes answer in turn,
+because a rolling deployment brings one new process after the other.
+
+The first reading after the page opens can cover any length of time since the last
+visit, so the 5xx check usually waits for the second one. Counts that say `about`
+are estimates: another open page has read a snapshot in between, and this page
+cannot be certain what it held. A route-only mount has no 5xx check.
+
+The limits are fixed. They guide a person who looks at the page and do not
+replace alerting.
+
+### Charts
+
+- Up to eight charts cover requests, errors, latency, CPU, memory, goroutines,
+  garbage collection, and network traffic.
+- The time window is 1, 5, or 15 minutes, and longer when `Refresh` is above 3
+  seconds. The browser remembers the choice.
+- Pointing at one chart shows the values of that moment in all of them. A click,
+  a tap, a drag, or the slider above the charts holds the moment, and the
+  details column then shows its complete snapshot. `Esc` or **Back to now**
+  returns to the newest reading.
+- Lines are never drawn across missing data. A band on the time axis names what
+  interrupted the readings: the page was paused, its tab was hidden, or the
+  server did not answer. A dashed line marks a restart, or a reading from another
+  process.
+- Latency percentiles are upper bounds, because durations are counted in
+  buckets. `≤25 ms` means that the percentile is 25 ms or less.
+- **Save history**, beside the time windows, downloads every reading that the page
+  has kept. **Copy JSON**, above the details, copies the snapshot of the moment in
+  view.
+
+Readings start when the page opens, stay in its browser tab, and are gone after a
+reload.
+
+With several processes behind one address, such as Fiber's prefork mode or a
+load balancer, each poll can reach another process, and every process counts on
+its own. The dashboard notices this, says so in its header, and shows the
+readings as points instead of joining them into one line. The 5xx check compares
+each reading with an earlier one of the same process, and adds up the results.
+
+When a session ends and the monitor redirects to a sign-in page or answers 401 or
+403, the header says so and offers to reload the page.
 
 ## JSON
 
@@ -227,28 +303,18 @@ windows. Their first snapshot is `null`.
 
 Exact GC pause metrics are `null` unless `EnableGCPauseMetrics` is true; when
 enabled, the first window pause is also `null` while its baseline is
-established. While they are disabled, the GC Pause trend explains how to
-enable them.
+established.
 
 Snapshots are collected only when JSON is requested and are shared within the
-configured refresh TTL, which starts when a collection finishes. The dashboard
-keeps at most 90 trend samples in browser memory and displays 60 by default.
-The 30/60/90 selector changes only the visible browser history and remembers
-the choice in local storage.
+configured refresh TTL, which starts when a collection finishes.
 
-The dashboard stops polling while its browser tab is hidden and refreshes as
-soon as the tab is visible again, so a forgotten tab does not keep triggering
-collections. A snapshot request that takes longer than the refresh interval, or
-10 seconds if that is longer, is aborted and the dashboard reports its data as
-stale. While the data is partial, stale, or unavailable, a note below the
-header explains why; a `PARTIAL` note lists the metric groups that could not be
-collected.
-
-The eight trend panels cover CPU, memory, network, goroutines, requests per
-second, HTTP latency, HTTP error rates, and GC pauses. Heap, GC,
-application-filesystem, and HTTP status-code buttons open detailed views without
-triggering extra collection. Disk details never expose the filesystem path,
-mountpoint, or device name.
+The dashboard stops polling while it is paused or its browser tab is hidden, and
+polls again as soon as it is used again, so a forgotten tab does not keep
+triggering collections. A snapshot request that takes longer than the refresh
+interval, or 10 seconds if that is longer, is aborted. While the server does not
+answer, the header says why and the last readings are dimmed. When a snapshot is
+partial, the header names the metric groups that could not be collected. Disk
+details never expose the filesystem path, mountpoint, or device name.
 
 ## Performance
 
@@ -284,11 +350,11 @@ filesystem paths, or device names.
   and runtime collection is not performed there.
 - The embedded dashboard has no external JavaScript, CSS, font, or chart
   dependency.
-- It initially follows the browser color scheme and provides a persisted
-  Light/Dark toggle.
-- Detail views are native modal dialogs, charts expose their latest values to
-  assistive technologies, and on touch screens a tap or horizontal drag on a
-  chart shows its values.
+- It follows the browser color scheme until the other theme is chosen on the
+  page, and remembers that choice. Switching back follows the browser again.
+- It works with a keyboard and with assistive technologies: arrow keys move the
+  slider from reading to reading, every chart describes its latest, lowest, and
+  highest values, and changes of the checks are announced.
 - Linux, macOS, and Windows are supported with graceful degradation when a
   metric is unavailable. Load averages are intentionally unsupported on Windows
   because gopsutil's Windows implementation starts a background sampler.
