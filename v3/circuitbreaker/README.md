@@ -143,7 +143,7 @@ This guide explains how to use a Circuit Breaker in a Fiber application at diffe
 
 A **global** Circuit Breaker protects all routes.
 
-> **Warning:** every route behind a breaker goes offline when it opens, and any client that can make one of these routes fail, for example with an input that ends in a `500`, can open it. While the circuit is half-open, a single failed probe opens it again. Prefer one breaker per dependency, on the routes that use it (see [section 8](#8-advanced-multiple-circuit-breakers-for-different-services)), and answer bad input with a `4xx`, which does not count as a failure.
+> **Warning:** every route behind a breaker goes offline when it opens, and any client that can make one of these routes fail, for example with an input that ends in a `500`, can open it. While the circuit is half-open, a single failed probe opens it again. Prefer one breaker per dependency, on the routes that use it (see [section 8](#8-advanced-multiple-circuit-breakers-for-different-services)), and answer bad input with a `4xx`, which does not count as a failure. Without an `Interval`, a success on any of these routes also starts the count over, so a healthy route can keep the circuit closed while another one fails.
 
 **Example: Applying Circuit Breaker to All Routes**
 
