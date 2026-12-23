@@ -57,8 +57,9 @@ type Config struct {
 
 	// IsFailure reports whether a request failed, for AdaptiveThrottler and
 	// CircuitBreaker. It gets the handler's own error, before the app's ErrorHandler.
-	// If core's timeout answered, err is always fiber.ErrServiceUnavailable. The handler
-	// may still be using c then, so read c only if err is nil.
+	// If core's timeout gave up on a handler, err is always fiber.ErrServiceUnavailable.
+	// The handler may still be using c then, so read c only if err is nil. If the handler
+	// returned a timeout error in time, IsFailure gets what OnTimeout made of it.
 	//
 	// Optional. Default: ConfigDefault.IsFailure, which counts a 5xx status and any
 	// error except a *fiber.Error below 500 and a *fiber.BindError.

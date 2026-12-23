@@ -228,7 +228,8 @@ Only the throttler and the breaker care whether a request failed. Everything tha
 
 - `IsFailure` gets the handler's own error, before the app's `ErrorHandler` answers it. A middleware in between that answers errors itself, such as core's `logger`, leaves it only the status.
 - Set your own rules there, not on a policy's builder. The policy decides after `IsFailure`, so `HandleErrors` can only narrow it. `HandleIf` and `HandleResult` also see every success, as a nil result and a nil error.
-- For a request that core's `timeout` answered, it always gets `fiber.ErrServiceUnavailable`, even if `OnTimeout` picked another status. The handler may still be running then, so read `c` only when there is no error.
+- For a handler that core's `timeout` gave up on, it always gets `fiber.ErrServiceUnavailable`, even if `OnTimeout` picked another status. The handler may still be running then, so read `c` only when there is no error.
+- A handler can also return a timeout error itself, for example when its own shorter deadline ends. `IsFailure` then gets only what `OnTimeout` made of it, so a 408 is not a failure. Answer with a 5xx in `OnTimeout`, count the 408 in `IsFailure`, or add `timeout` before `failsafe`.
 - A panic frees every slot that the request held. It is a failure only if `recover` runs between `failsafe` and the handler.
 
 ### What happens to refused requests
@@ -251,6 +252,7 @@ Those for which `Next` returns true, and those that Fiber's server couldn't read
 
 - **Streams and WebSockets.** A request stops counting when its handler returns, which is before a stream or a WebSocket ends. With a bulkhead of 1, five streams ran at once, and so did five hijacked connections, which is how WebSockets work.
 - **Core's `timeout`.** A handler that it gave up on stops counting too, even while it keeps running. With a bulkhead of 1, three of them ran at once. Add `timeout` before `failsafe` to hold the slot until the handler is really done.
+- **`c.RestartRouting`.** It runs the middleware again while the first run still holds its slot. The request then needs a second slot, and with queueing on it can end up waiting for itself. Restart the routing in a middleware before `failsafe`, or skip the second run with `Next`.
 - **`loadshed`.** Add it before `failsafe`. After it, the throttler or breaker counts `loadshed`'s 503s as failures.
 - **Errors that the app answers with a 4xx.** "Not found" errors and a validator's own errors count as failures, because the app's `ErrorHandler` only runs after `failsafe`. Exclude them with `IsFailure`.
 - **Mixed routes.** An adaptive limiter learns one normal response time. Routes with very different speeds need a limiter each.
