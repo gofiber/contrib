@@ -28,19 +28,31 @@ func New(config Config) fiber.Handler {
 		}
 
 		ctx := c.Context()
-		ran := false
+		var ran, succeeded bool
 		var handlerErr, refusal error
 
-		err := run(ctx, outer, func() (any, error) {
+		outerCtx, forget := ctx, func() {}
+		if cfg.AdaptiveLimiter != nil {
+			outerCtx, forget = context.WithCancel(ctx)
+			defer forget()
+		}
+		err := run(outerCtx, outer, func() (any, error) {
 			refusal = run(ctx, inner, func() (any, error) {
 				ran = true
 				handlerErr = c.Next()
 				err, refused := outcome(c, handlerErr)
-				if refused || !cfg.IsFailure(c, err) {
+				if refused {
+					return nil, nil
+				}
+				succeeded = err == nil && c.Response().StatusCode() < fiber.StatusBadRequest
+				if !cfg.IsFailure(c, err) {
 					return nil, nil
 				}
 				return nil, cmp.Or(err, errServerStatus)
 			})
+			if !succeeded {
+				forget() // the adaptive limiter drops the timing of a cancelled request
+			}
 			return nil, nil
 		})
 		if ran {

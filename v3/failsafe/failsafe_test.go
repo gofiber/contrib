@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/failsafe-go/failsafe-go/ratelimiter"
 	"github.com/gofiber/contrib/v3/failsafe"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -66,6 +69,12 @@ func openBreaker() circuitbreaker.CircuitBreaker[any] {
 
 func newBreaker(failures uint) circuitbreaker.CircuitBreaker[any] {
 	return circuitbreaker.NewBuilder[any]().WithFailureThreshold(failures).WithDelay(time.Hour).Build()
+}
+
+// quickLearner starts at 100 and moves after every request it learns from.
+func quickLearner() adaptivelimiter.AdaptiveLimiter[any] {
+	return adaptivelimiter.NewBuilder[any]().WithLimits(1, 200, 100).
+		WithRecentWindow(time.Microsecond, time.Microsecond, 1).Build()
 }
 
 // fieldErrors is a slice, like the validator package's errors, so Go cannot compare it.
@@ -316,6 +325,59 @@ func TestRefusalsAreNotFailures(t *testing.T) {
 	}
 }
 
+func TestAdaptiveLimiterLearnsOnlyFromSuccesses(t *testing.T) {
+	t.Parallel()
+	nested := failsafe.New(failsafe.Config{Bulkhead: fullBulkhead()})
+	cached := failsafe.New(failsafe.Config{
+		Bulkhead: fullBulkhead(),
+		OnReject: func(c fiber.Ctx, _ error) error { return c.SendString("cached") },
+	})
+	for name, tc := range map[string]struct {
+		breaker  circuitbreaker.CircuitBreaker[any]
+		handlers []any
+		learns   bool
+	}{
+		"success":                     {handlers: []any{ok}, learns: true},
+		"breaker open":                {breaker: openBreaker(), handlers: []any{ok}},
+		"nested refusal":              {handlers: []any{nested, ok}},
+		"nested refusal answered 200": {handlers: []any{cached, ok}},
+		"error":                       {handlers: []any{func(fiber.Ctx) error { return io.ErrUnexpectedEOF }}},
+		"500":                         {handlers: []any{func(c fiber.Ctx) error { return c.SendStatus(500) }}},
+		"401":                         {handlers: []any{func(c fiber.Ctx) error { return c.SendStatus(401) }}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			limiter := quickLearner()
+			config := failsafe.Config{AdaptiveLimiter: limiter, CircuitBreaker: tc.breaker}
+			app := fiber.New()
+			app.Get("/", failsafe.New(config), tc.handlers...)
+			for range 50 {
+				get(t, app, "/")
+			}
+			require.Equal(t, tc.learns, limiter.Limit() != 100, "limit is %d", limiter.Limit())
+			require.Zero(t, limiter.Inflight())
+		})
+	}
+}
+
+func TestAPanicFreesEverySlot(t *testing.T) {
+	t.Parallel()
+	full := bulkhead.New[any](1)
+	limiter := adaptivelimiter.NewBuilder[any]().WithLimits(1, 1, 1).Build()
+	breaker := newBreaker(1)
+	breaker.HalfOpen()
+	app := fiber.New()
+	app.Use(recover.New(), failsafe.New(failsafe.Config{
+		Bulkhead: full, AdaptiveLimiter: limiter, CircuitBreaker: breaker,
+	}))
+	app.Get("/", func(fiber.Ctx) error { panic("boom") })
+	status, _ := get(t, app, "/")
+	require.Equal(t, fiber.StatusInternalServerError, status)
+	require.True(t, full.TryAcquirePermit(), "bulkhead slot")
+	require.Zero(t, limiter.Inflight(), "limiter slot")
+	require.True(t, breaker.TryAcquirePermit(), "half-open probe")
+}
+
 // Letting refused requests through and only logging them is a way to try limits out.
 func TestOnRejectCanLetTheRequestThrough(t *testing.T) {
 	t.Parallel()
@@ -355,4 +417,41 @@ func TestARequestWhoseContextEndsWhileItWaitsIsRefused(t *testing.T) {
 	require.ErrorIs(t, refusal, context.Canceled)
 	full.ReleasePermit()
 	require.True(t, full.TryAcquirePermit(), "the wait took no slot")
+}
+
+func TestManyRequestsAtOnce(t *testing.T) {
+	t.Parallel()
+	slots := bulkhead.New[any](4)
+	limiter := adaptivelimiter.NewBuilder[any]().WithLimits(1, 4, 4).Build()
+	breaker := newBreaker(1000)
+	var ran, refused atomic.Int32
+	app := fiber.New()
+	app.Use(failsafe.New(failsafe.Config{
+		Bulkhead: slots, AdaptiveLimiter: limiter, CircuitBreaker: breaker,
+		OnReject: func(c fiber.Ctx, err error) error {
+			refused.Add(1)
+			return failsafe.ConfigDefault.OnReject(c, err)
+		},
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		if ran.Add(1)%2 == 0 {
+			return io.ErrUnexpectedEOF
+		}
+		return c.SendString("ok")
+	})
+	app.Handler()
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			for range 20 {
+				_, _ = app.Test(httptest.NewRequest(fiber.MethodGet, "/", nil), fiber.TestConfig{Timeout: 10 * time.Second})
+			}
+		})
+	}
+	wg.Wait()
+	require.Equal(t, int32(400), ran.Load()+refused.Load())
+	require.Zero(t, limiter.Inflight())
+	for range 4 {
+		require.True(t, slots.TryAcquirePermit())
+	}
 }
