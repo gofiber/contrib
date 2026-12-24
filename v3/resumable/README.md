@@ -185,7 +185,7 @@ Check the path for every method, as the example does, because tus clients may se
 
 ### Interruptions
 
-Data goes straight to the store, and what has arrived stays there when the connection drops. During a 2 GiB request, the whole process used 12 MiB of memory.
+Data goes straight to the store, and what has arrived stays there when the connection drops. During a 2 GiB request, the whole process used less than 20 MiB of memory.
 
 A client often notices a dropped connection before the server does. When it comes back, the old request ends and makes way. A shutdown ends running uploads as well, and clients can continue them when the app is back.
 
