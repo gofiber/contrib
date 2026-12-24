@@ -66,6 +66,10 @@ func newMiddleware(config Config, tus handler.Config) fiber.Handler {
 				return handler.HTTPResponse{}, nil
 			}
 			x := exchangeOf(event.Context)
+			if x.finished { // tusd finishes an upload twice if it joins empty parts
+				return handler.HTTPResponse{}, nil
+			}
+			x.finished = true
 			x.err = cfg.OnFinish(x.c, event.Upload)
 			return handler.HTTPResponse{}, x.err
 		}
@@ -101,8 +105,12 @@ func isDownload(c fiber.Ctx) bool {
 }
 
 // splitPath splits the path of the request into the path the middleware is
-// mounted on, with a slash at the end, and the ID of the upload.
+// mounted on, with a slash at the end, and the ID of the upload. The base is
+// spelled as in a URL, even if UnescapePath has decoded the path.
 func splitPath(c fiber.Ctx) (base, id string) {
+	if c.App().Config().UnescapePath {
+		defer func() { base = (&url.URL{Path: base}).EscapedPath() }()
+	}
 	n := strings.Count(strings.TrimRight(c.Route().Path, "/*+"), "/") + 1
 	parts := strings.SplitN(c.Path(), "/", n+1)
 	if len(parts) <= n {
@@ -123,7 +131,8 @@ func serve(c fiber.Ctx, tusd http.Handler, base, id string) error {
 	if err != nil {
 		return err
 	}
-	body, err := newRequestBody(c.Request())
+	shutdown := c.App().ShutdownSignal()
+	body, err := newRequestBody(c.Request(), shutdown)
 	if err != nil {
 		return err
 	}
@@ -134,7 +143,6 @@ func serve(c fiber.Ctx, tusd http.Handler, base, id string) error {
 	defer x.end()
 	ctx, cancel := context.WithCancelCause(context.WithValue(c.Context(), exchangeKey{}, x))
 	defer cancel(nil)
-	shutdown := c.App().ShutdownSignal()
 	go func() {
 		select {
 		case <-shutdown:
@@ -191,20 +199,22 @@ func requestHeader(c fiber.Ctx, base string) (http.Header, error) {
 
 // requestBody is the body of a request until it is closed.
 type requestBody struct {
+	shutdown <-chan struct{}
+
 	mu     sync.Mutex
 	reader io.Reader
 }
 
-func newRequestBody(req *fasthttp.Request) (*requestBody, error) {
+func newRequestBody(req *fasthttp.Request, shutdown <-chan struct{}) (*requestBody, error) {
 	if req.IsBodyStream() {
-		return &requestBody{reader: req.BodyStream()}, nil
+		return &requestBody{shutdown: shutdown, reader: req.BodyStream()}, nil
 	}
 	// If a handler in front could not read all of the body, fasthttp puts the text of the error in its place.
 	body := req.Body()
 	if len(body) > 0 && len(body) != req.Header.ContentLength() {
 		return nil, errBodyRead
 	}
-	return &requestBody{reader: bytes.NewReader(body)}, nil
+	return &requestBody{shutdown: shutdown, reader: bytes.NewReader(body)}, nil
 }
 
 func (b *requestBody) Read(p []byte) (int, error) {
@@ -212,6 +222,12 @@ func (b *requestBody) Read(p []byte) (int, error) {
 	defer b.mu.Unlock()
 	if b.reader == nil {
 		return 0, http.ErrBodyReadAfterClose
+	}
+	// tusd 2.10.4 interrupts a body only if it is already reading it when the shutdown starts.
+	select {
+	case <-b.shutdown:
+		return 0, handler.ErrServerShutdown
+	default:
 	}
 	return b.reader.Read(p)
 }
@@ -226,11 +242,12 @@ func (b *requestBody) Close() error {
 
 // exchange is a request on its way through tusd, and the http.ResponseWriter for the answer.
 type exchange struct {
-	c      fiber.Ctx
-	err    error // what a hook returned, or why the store failed
-	header http.Header
-	body   bytes.Buffer
-	status int
+	c        fiber.Ctx
+	err      error // what a hook returned, or why the store failed
+	finished bool  // OnFinish has run
+	header   http.Header
+	body     bytes.Buffer
+	status   int
 
 	mu   sync.Mutex
 	conn *fasthttp.RequestCtx

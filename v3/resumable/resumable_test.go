@@ -231,6 +231,22 @@ func TestMountedAnywhere(t *testing.T) {
 	}
 }
 
+// With UnescapePath the path arrives decoded, but clients need URLs.
+func TestUnescapePath(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{StreamRequestBody: true, UnescapePath: true})
+	app.Use("/:team/files", New(Config{Store: filestore.New(t.TempDir())}))
+	s := listen(t, app)
+
+	res, text := s.do(fiber.MethodPost, "/my%20team/files", "hello", "Upload-Length", "5", "Upload-Concat", "partial", "Content-Type", chunkType)
+	require.Equal(t, fiber.StatusCreated, res.StatusCode, text)
+	url := res.Header.Get("Location")
+	require.Equal(t, "/my%20team/files/"+id(url), url)
+	require.Equal(t, 5, s.offset(url))
+	res, text = s.do(fiber.MethodPost, "/my%20team/files", "", "Upload-Concat", "final;"+url)
+	require.Equal(t, fiber.StatusCreated, res.StatusCode, text)
+}
+
 // An app may check who an upload belongs to by its path or its ID, so no other spelling may lead to it.
 func TestUploadHasOneSpelling(t *testing.T) {
 	t.Parallel()
@@ -514,6 +530,24 @@ func TestOnFinish(t *testing.T) {
 	require.Equal(t, []string{"bob " + id(res.Header.Get("Location")) + " hello world"}, finished)
 }
 
+// tusd finishes an upload without content once for being joined and once for being empty.
+func TestOnFinishRunsOnceForEmptyParts(t *testing.T) {
+	t.Parallel()
+	var finished []string
+	app := newApp()
+	app.Use("/files", New(Config{Store: filestore.New(t.TempDir()), OnFinish: func(_ fiber.Ctx, upload Upload) error {
+		finished = append(finished, upload.ID)
+		return nil
+	}}))
+	s := listen(t, app)
+
+	res, text := s.do(fiber.MethodPost, "/files", "", "Upload-Length", "0", "Upload-Concat", "partial")
+	require.Equal(t, fiber.StatusCreated, res.StatusCode, text)
+	res, text = s.do(fiber.MethodPost, "/files", "", "Upload-Concat", "final;"+res.Header.Get("Location"))
+	require.Equal(t, fiber.StatusCreated, res.StatusCode, text)
+	require.Equal(t, []string{id(res.Header.Get("Location"))}, finished)
+}
+
 // tusd puts the reason for a failure in the response. In Fiber, that is up to the app's ErrorHandler.
 func TestErrorsGoToTheErrorHandler(t *testing.T) {
 	t.Parallel()
@@ -704,6 +738,32 @@ func TestShutdownInterruptsUploads(t *testing.T) {
 	app.Use("/files", New(Config{Store: filestore.New(dir)}))
 	s = listen(t, app)
 	require.Equal(t, stalled, s.offset("/files/"+id(url)))
+}
+
+// A shutdown may start before tusd reads the body, such as during OnCreate. Another handler stands in for tusd,
+// because 2.10.4 has a data race when it interrupts a request that early: https://github.com/tus/tusd/issues/1407
+func TestShutdownBeforeTheBodyIsRead(t *testing.T) {
+	t.Parallel()
+	running := make(chan struct{})
+	app := newApp()
+	app.Patch("/files/1", func(c fiber.Ctx) error {
+		return serve(c, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(running)
+			<-r.Context().Done()
+			n, err := r.Body.Read(make([]byte, 1))
+			_, _ = fmt.Fprint(w, n, err)
+		}), "/files/", "1")
+	})
+	s := listen(t, app)
+	conn := s.open("/files/1", 0, 2*stalled, make([]byte, stalled))
+	<-running
+	require.NoError(t, app.ShutdownWithTimeout(5*time.Second))
+
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	text, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprint(0, handler.ErrServerShutdown), string(text))
 }
 
 // Fiber runs middleware again for a request the server refused, and then answers it with the error.
