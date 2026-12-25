@@ -44,7 +44,7 @@ Set `StreamRequestBody: true` in the app's `fiber.Config`. Without it, every upl
 | OnCreate | `func(fiber.Ctx, *resumable.Upload) error` | Runs before an upload is created, and can change its `ID`, `MetaData` and `Storage`. An error refuses the upload. | `nil` |
 | OnFinish | `func(fiber.Ctx, resumable.Upload) error` | Runs once an upload is stored in full, before the client is told. | `nil` |
 
-`resumable.Upload` is tusd's [`handler.FileInfo`](https://pkg.go.dev/github.com/tus/tusd/v2/pkg/handler#FileInfo). The app's `ErrorHandler` gets the errors that the hooks return and failures of the store. tusd itself answers the errors that the protocol defines, such as a wrong offset.
+`resumable.Upload` is tusd's [`handler.FileInfo`](https://pkg.go.dev/github.com/tus/tusd/v2/pkg/handler#FileInfo). The app's `ErrorHandler` gets the errors that the hooks return and failures of the store. tusd itself answers the errors that the protocol defines, such as a wrong offset, and those that a store returns as a `handler.Error`.
 
 ## Examples
 
@@ -194,7 +194,7 @@ A client often notices a dropped connection before the server does. When it come
 ### OnCreate
 
 - `MetaData` is whatever the client sent. Don't use a file name from it as an ID or a path.
-- An `ID` that you set must be unique, because `filestore` overwrites an upload that has the same one. Use only ASCII letters, digits and `-._~/` in it.
+- An `ID` that you set must be unique, because `filestore` overwrites an upload that has the same one. Use only ASCII letters, digits and `-._~/` in it, and don't end it in `.info`, which the stores use for files of their own.
 - If the client doesn't know the size yet, `Size` is 0 and `SizeIsDeferred` is true. `MaxSize` still applies.
 - For a parallel upload, the hook runs for every part and again for the upload that joins them.
 
