@@ -205,6 +205,7 @@ func testMounts(t *testing.T, config fiber.Config) {
 		"plus":             {func(app *fiber.App, h fiber.Handler) { app.Post("/files", h).All("/files/+", h) }, "/files", "/files/"},
 		"group":            {func(app *fiber.App, h fiber.Handler) { app.Group("/api").Use("/files", h) }, "/api/files", "/api/files/"},
 		"parameter":        {func(app *fiber.App, h fiber.Handler) { app.Use("/:team/files", h) }, "/my%20team/files", "/my%20team/files/"},
+		"optional":         {func(app *fiber.App, h fiber.Handler) { app.Use("/files/:team?", h) }, "/files/red", "/files/red/"},
 		"sub-app": {func(app *fiber.App, h fiber.Handler) {
 			sub := fiber.New()
 			sub.Use("/files", h)
@@ -234,6 +235,17 @@ func testMounts(t *testing.T, config fiber.Config) {
 			require.Equal(t, "final;"+parts[0]+" "+parts[1], strings.TrimSpace(header.Get("Upload-Concat")))
 		})
 	}
+}
+
+// At /files/<id>, the ID would pass for a team, and nobody could continue the upload.
+func TestOptionalParameterIsNeeded(t *testing.T) {
+	t.Parallel()
+	app := newApp()
+	app.Use("/files/:team?", New(Config{Store: filestore.New(t.TempDir())}))
+	s := listen(t, app)
+
+	_, text := s.do(fiber.StatusInternalServerError, fiber.MethodPost, "/files", "", "Upload-Length", "5")
+	require.Contains(t, text, "optional")
 }
 
 // An app may check who an upload belongs to by its path or its ID, so no other spelling may lead to it.

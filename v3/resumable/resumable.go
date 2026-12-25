@@ -28,6 +28,7 @@ const tusdURL = "http://tusd/"
 var (
 	errNotStreaming = errors.New("resumable: StreamRequestBody must be true in fiber.Config")
 	errBodyRead     = errors.New("resumable: a handler in front has read the body, and may not have got all of it")
+	errParamMissing = errors.New("resumable: uploads need every parameter in the path, optional ones too")
 )
 
 // New returns a middleware that takes resumable uploads.
@@ -90,7 +91,10 @@ func newMiddleware(config Config, tus handler.Config) fiber.Handler {
 		if c.Response().StatusCode() >= fiber.StatusBadRequest {
 			return nil
 		}
-		base, id := splitPath(c)
+		base, id, err := splitPath(c)
+		if err != nil {
+			return err
+		}
 		if !isCanonical(id) {
 			return fiber.ErrNotFound
 		}
@@ -107,16 +111,19 @@ func isDownload(c fiber.Ctx) bool {
 // splitPath splits the path of the request into the path the middleware is
 // mounted on, with a slash at the end, and the ID of the upload. The base is
 // spelled as in a URL, even if UnescapePath has decoded the path.
-func splitPath(c fiber.Ctx) (base, id string) {
+func splitPath(c fiber.Ctx) (base, id string, err error) {
 	if c.App().Config().UnescapePath {
 		defer func() { base = (&url.URL{Path: base}).EscapedPath() }()
 	}
 	n := strings.Count(strings.TrimRight(c.Route().Path, "/*+"), "/") + 1
 	parts := strings.SplitN(c.Path(), "/", n+1)
-	if len(parts) <= n {
-		return c.Path() + "/", ""
+	if len(parts) < n {
+		return "", "", errParamMissing
 	}
-	return strings.Join(parts[:n], "/") + "/", parts[n]
+	if len(parts) == n {
+		return c.Path() + "/", "", nil
+	}
+	return strings.Join(parts[:n], "/") + "/", parts[n], nil
 }
 
 // isCanonical reports whether id is spelled the one way that is accepted. A store may find the same
