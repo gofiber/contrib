@@ -1595,9 +1595,10 @@
       Checks the last minute. If a single reading is critical, this checks the time
       since that reading instead, for up to a minute. Incidents then show at once
       and fade out after they end, and a share close to a limit does not flip the
-      header with every reading.
+      header with every reading. For the same reason a level clears only when the
+      share is a fifth below its limit.
     */
-    function recentErrors(sample) {
+    function recentErrors(sample, last) {
       const known = samples.filter((other) => other.covers && isRecent(other.time, sample.time));
       const inside = known.filter((other) => isRecent(other.covers.start, sample.time));
       // With many processes each one is read rarely, so its rates reach further back.
@@ -1610,6 +1611,7 @@
         const since = sumOf(counted.slice(sudden));
         if (since.level && since.level >= result.level) result = since;
       }
+      if (last && !sample.gap) result.level = Math.max(result.level, Math.min(last.level, errorLevel(result.value / .8, result.failed)));
       const covered = Math.abs(sample.time - result.start);
       const full = covered >= .9 * SPAN_MS && covered <= REACH_MS;
       return { ...result, label: full ? LAST_SPAN : "last " + formatSpan(Math.max(1000, covered)) };
@@ -1713,7 +1715,7 @@
           missed: 0, known: value !== null, pending: false
         };
         if (check.judge) {
-          Object.assign(result, { known: true }, check.judge(sample));
+          Object.assign(result, { known: true }, check.judge(sample, last));
         } else if (value === null) {
           // Checks that need several readings in a row tolerate a missing value.
           if (last && last.known && last.missed + 1 < check.streak && !sample.gap) result = { ...last, own: 0, missed: last.missed + 1 };
@@ -2535,7 +2537,7 @@
         show(value, maybe(result.value, check.format || formatPercent));
         const crossed = formatRound(check.limits[Math.max(0, result.level - 1)]);
         setText(limit, !known ? "" : check.aside ? check.aside(result) :
-          result.level && (check.judge || result.own >= result.level) ? "over " + crossed :
+          result.level && result.value >= check.limits[result.level - 1] ? "over " + crossed :
           result.streak && !result.level && !check.judge ? result.streak + " of " + check.streak + " over " + crossed : "limit " + crossed);
       });
     }

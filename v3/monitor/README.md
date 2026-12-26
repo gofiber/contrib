@@ -186,10 +186,10 @@ check covers the time since that reading instead of the whole minute. The
 incident stays in the header while it lasts and fades out after it ends. The
 page shows how much time a check covers, for example `5xx, last 24 s`.
 
-A warning about the host clears once the value has stayed below its limit for a
-minute, so a value that hovers around the limit does not flip the header. With a
-`Refresh` above 30 seconds, all checks use two refresh intervals instead of a
-minute.
+Values that hover around a limit do not flip the header. A 5xx warning clears
+when the share is a fifth below its limit, and a warning about the host when the
+value has stayed below its limit for a minute. With a `Refresh` above 30
+seconds, all checks use two refresh intervals instead of a minute.
 
 Restarts and failed readings are only listed while they warn:
 
