@@ -677,10 +677,10 @@ func TestStrictComplianceNamesTheServiceInEveryError(t *testing.T) {
 	require.Empty(t, realm)
 }
 
-// These failures are the service's own, and the client can send the same request again. By
-// default the client learns nothing more. With StrictCompliance it gets a KRB_ERROR: "If an
-// error occurs while processing the application request, the KRB_ERROR message will be sent in
-// response", RFC 4120 section 5.5.3.
+// These failures are the service's own. By default the client learns nothing more. With
+// StrictCompliance it gets a KRB_ERROR: "If an error occurs while processing the application
+// request, the KRB_ERROR message will be sent in response", RFC 4120 section 5.5.3. After a
+// failed key lookup the same request can be sent again, because it has not been read yet.
 func TestAFailureOfTheServiceIsNotTheClients(t *testing.T) {
 	kdc, down, asked := newTestKDC(t, testEtype), errors.New("out of order"), 0
 	granting, own := ownTicket(t, testEtype)

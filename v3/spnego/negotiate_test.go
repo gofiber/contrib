@@ -658,6 +658,13 @@ func TestForgetsAnUnfinishedNegotiation(t *testing.T) {
 		}
 		require.Equal(t, forgotten, errors.Is(begun.reason, errForgotten))
 	}
+
+	// A ticket that expires in the meantime no longer lets its client in.
+	request := kdc.forge(t, ntlmFirst, askMutual, func(f *forgery) { f.enc.EndTime = now.Add(time.Second - defaultClockSkew) })
+	kdc.judgeAt(t, acceptor, now, request.opening(t))
+	reply := negTokenRespIn(t, kdc.judgeAt(t, acceptor, now, request.follow(t)).header)
+	last := kdc.judgeAt(t, acceptor, now.Add(pendingTimeout/2), request.lastLeg(t, reply))
+	requireCode(t, errorcode.KRB_AP_ERR_TKT_EXPIRED, last.reason, "an expired ticket")
 }
 
 // Clients that negotiate at the same time do not displace each other. An opening costs its

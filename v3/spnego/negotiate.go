@@ -362,6 +362,9 @@ func (a attempt) finish(client unsigned, mic []byte) (verdict, *fault) {
 		err = a.checkChannel(x.channel)
 	}
 	if err == nil {
+		err = a.checkValidity(x)
+	}
+	if err == nil {
 		// The key may have been replaced since then, for example because it was stolen.
 		err = a.checkKey(x)
 	}

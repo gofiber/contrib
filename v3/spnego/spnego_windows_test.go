@@ -150,11 +150,15 @@ func asAlice(t *testing.T, command string) (exit uint32) {
 		uintptr(unsafe.Pointer(user)), uintptr(unsafe.Pointer(realm)), uintptr(unsafe.Pointer(password)), networkOnly,
 		0, uintptr(unsafe.Pointer(line)), withoutWindow, 0, 0, uintptr(unsafe.Pointer(&startup)), uintptr(unsafe.Pointer(&process)))
 	require.NotZero(t, started, "%s: %v", command, err)
+	defer func() {
+		_ = syscall.TerminateProcess(process.Process, 1) // it may have run out of time
+		_, _ = syscall.WaitForSingleObject(process.Process, 5_000)
+		_ = errors.Join(syscall.CloseHandle(process.Thread), syscall.CloseHandle(process.Process))
+	}()
 	running, err := syscall.WaitForSingleObject(process.Process, 60_000)
 	require.NoError(t, err)
 	require.Zero(t, running, "%s does not end", command)
 	require.NoError(t, syscall.GetExitCodeProcess(process.Process, &exit))
-	require.NoError(t, errors.Join(syscall.CloseHandle(process.Thread), syscall.CloseHandle(process.Process)))
 	return exit
 }
 
@@ -244,9 +248,9 @@ func TestWindowsSignsIn(t *testing.T) {
 		// The client asks for mutual authentication and accepts any initial sequence number.
 		`powershell -NoProfile -Command $ErrorActionPreference = 'Stop'; foreach ($i in 1..20) { $request = [Net.WebRequest]::Create('URL'); ` +
 			`$request.UseDefaultCredentials = $true; $request.AuthenticationLevel = 'MutualAuthRequired'; $request.GetResponse().Close() }`: usual,
-		`"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --user-data-dir=DIR\edge` + chromium:                                   usual,
-		`"C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir=DIR\chrome` + chromium:                                        usual,
-		`"C:\Program Files\Mozilla Firefox\firefox.exe" --headless --wait-for-browser --no-remote --profile DIR --screenshot DIR\seen.png URL`: usual,
+		`"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --user-data-dir="DIR\edge"` + chromium:                                     usual,
+		`"C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="DIR\chrome"` + chromium:                                          usual,
+		`"C:\Program Files\Mozilla Firefox\firefox.exe" --headless --wait-for-browser --no-remote --profile "DIR" --screenshot "DIR\seen.png" URL`: usual,
 	} {
 		for i, url := range urls {
 			last.Store(0)
