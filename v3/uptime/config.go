@@ -78,7 +78,8 @@ type Config struct {
 	// 106750 days so its expiry backstop fits in time.Duration. Custom Storage
 	// backends are not subject to this Redis-specific limit.
 	RetentionDays int
-	// DaysToShow controls how many days are returned by the API and dashboard.
+	// DaysToShow controls how many days are returned by the API and dashboard, at
+	// most RetentionDays.
 	DaysToShow int
 	// Timezone is used to compute day boundaries. It defaults to time.Local.
 	Timezone *time.Location
@@ -146,6 +147,26 @@ type EndpointConfig struct {
 	Timeout time.Duration
 }
 
+// Layout is one of the built-in dashboard designs.
+type Layout string
+
+const (
+	// LayoutLines shows each service as a row with its history as a line. The
+	// line drops on days with downtime, and further on worse days.
+	LayoutLines Layout = "lines"
+	// LayoutBars shows one bar per day for each service, across the full page
+	// width.
+	LayoutBars Layout = "bars"
+	// LayoutCalendar shows a card for each service with a dated month calendar.
+	LayoutCalendar Layout = "calendar"
+	// LayoutTable shows a compact table, with the headline and filters in a side
+	// panel. It suits a long list of services.
+	LayoutTable Layout = "table"
+	// LayoutClassic is the original design of the dashboard: a framed card for
+	// each service, with its days as a row of squares.
+	LayoutClassic Layout = "classic"
+)
+
 // UIConfig controls the built-in status page.
 type UIConfig struct {
 	// Title is used for the dashboard heading and document title.
@@ -160,6 +181,13 @@ type UIConfig struct {
 	// It must be a root-relative path or an absolute HTTP(S) URL.
 	// Empty uses the built-in favicon.
 	FaviconURL string
+
+	// Layout is the dashboard layout that opens first. It must be one of the
+	// Layout constants; empty uses LayoutLines.
+	Layout Layout
+	// DisableLayoutSwitch hides the switch that lets visitors choose another
+	// layout for themselves. Everyone then sees Layout.
+	DisableLayoutSwitch bool
 
 	// GreenThreshold is the minimum uptime ratio for a green day.
 	// Configurable values must be in (0, 1]; zero uses the default.
@@ -181,6 +209,7 @@ var ConfigDefault = Config{
 		Path:            defaultUIPath,
 		Description:     defaultUIDescription,
 		Footer:          defaultUIFooter,
+		Layout:          LayoutLines,
 		GreenThreshold:  defaultGreenThreshold,
 		YellowThreshold: defaultYellowThreshold,
 	},
@@ -248,6 +277,13 @@ func (c Config) normalized() (Config, error) {
 		return Config{}, err
 	}
 	c.UI.FaviconURL = faviconURL
+	switch c.UI.Layout {
+	case "":
+		c.UI.Layout = LayoutLines
+	case LayoutLines, LayoutBars, LayoutCalendar, LayoutTable, LayoutClassic:
+	default:
+		return Config{}, errors.New(`uptime: ui layout must be "lines", "bars", "calendar", "table", or "classic"`)
+	}
 	if c.UI.GreenThreshold == 0 {
 		c.UI.GreenThreshold = defaultGreenThreshold
 	}
