@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"runtime"
 	"testing"
 	"time"
 
@@ -29,6 +30,14 @@ const (
 // Distinct from any OS error, so the assertion cannot pass by coincidence.
 var errCloseFailed = errors.New("close refused")
 
+// skipWithoutModes skips tests of a file's mode on Windows, where the mode says nothing.
+func skipWithoutModes(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows keeps permissions elsewhere")
+	}
+}
+
 // failingCloser writes through to the file and then refuses to close.
 type failingCloser struct{ *os.File }
 
@@ -42,7 +51,11 @@ func (m mockFileOperator) OpenFile(filename string, flag int, perm os.FileMode) 
 		return nil, os.ErrPermission
 	}
 	if m.flag&readOnlyFileOperator != 0 {
-		flag = os.O_RDONLY | os.O_CREATE
+		// The creator of a file on Windows can always write to it.
+		if err := os.WriteFile(filename, nil, perm); err != nil {
+			return nil, err
+		}
+		flag = os.O_RDONLY
 	}
 	file, err := os.OpenFile(filename, flag, perm)
 	if err != nil {
@@ -204,6 +217,7 @@ func TestNewMockKeytab(t *testing.T) {
 		require.NoFileExists(t, filename)
 	})
 	t.Run("the keytab file is readable only by its owner", func(t *testing.T) {
+		skipWithoutModes(t)
 		// Keytabs hold long-term keys, and nothing else in the suite looks at the mode.
 		filename := path.Join(t.TempDir(), "temp.keytab")
 		_, clean, err := NewMockKeytab(
@@ -327,8 +341,10 @@ func TestNewMockKeytabRejectsUnrepresentableVersion(t *testing.T) {
 
 // os.OpenFile applies perm only on create, so an existing 0644 path leaks the key.
 func TestNewMockKeytabResetsPermissionsOfAnExistingFile(t *testing.T) {
+	skipWithoutModes(t)
 	filename := path.Join(t.TempDir(), "temp.keytab")
 	require.NoError(t, os.WriteFile(filename, []byte("previous occupant"), 0o644))
+	require.NoError(t, os.Chmod(filename, 0o644), "whatever the umask")
 
 	info, err := os.Stat(filename)
 	require.NoError(t, err)

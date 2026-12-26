@@ -24,8 +24,9 @@ func main() {
 	defer func() { _ = os.RemoveAll(tempDir) }()
 	keytabPath := filepath.Join(tempDir, "temp-sso.keytab")
 	_, clean, err := utils.NewMockKeytab(
-		// The SPN must match the host clients contact below, or the client's
-		// service ticket will not match any entry in the keytab.
+		// A client asks its KDC for a ticket for the host that it contacts below. That ticket
+		// is good here if the KDC has the same key for the host. The key is no secret: anybody
+		// can make such tickets.
 		utils.WithPrincipal("HTTP/sso.example.local"),
 		utils.WithRealm("EXAMPLE.LOCAL"),
 		utils.WithFilename(keytabPath),

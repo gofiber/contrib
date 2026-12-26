@@ -31,8 +31,9 @@ const DefaultSystemKeytabPath = "/etc/krb5.keytab"
 // handles, unauthenticated ones included, so cache and refresh out of band.
 type KeytabLookupFunc func() (*keytab.Keytab, error)
 
-// UnauthorizedHandler replaces SPNEGO's response when a ticket is rejected, but
-// not for the challenge legs. Removing WWW-Authenticate breaks negotiation.
+// UnauthorizedHandler is the type of Config.Unauthorized. It must not remove the
+// WWW-Authenticate header, which breaks negotiation, or call Next, which runs the protected
+// handler for a client that was refused.
 type UnauthorizedHandler func(ctx fiber.Ctx) error
 
 // Config holds the configuration for the SPNEGO middleware
@@ -41,44 +42,67 @@ type Config struct {
 	// Next, when it returns true, skips this middleware for that request, for
 	// exempting health probes or CORS preflights from authentication.
 	Next func(ctx fiber.Ctx) bool
-	// KeytabLookup retrieves the keytab. Whatever error it returns is logged and
-	// passed to OnError, so it must not carry gokrb5's parse error — that
-	// interpolates the buffer, which is the key. See the README for the safe form.
+	// KeytabLookup retrieves the keytab. It is required unless FallbackToSystemKeytab or
+	// UserToUserKeys is set. Whatever error it returns is logged and passed to OnError, so it
+	// must not carry gokrb5's parse error — that interpolates the buffer, which is the key.
+	// See the README for the safe form.
 	KeytabLookup KeytabLookupFunc
-	// Log receives gokrb5's diagnostics, which carry no level of their own and
-	// run to a line per request carrying a Negotiate token. Leaving it nil keeps
-	// all of that off the log.
+	// Log receives a line for every request whose Negotiate credentials were accepted or
+	// refused, with the client's name or the reason. The lines have no level. If Log is nil,
+	// they are not written.
 	Log *log.Logger
-	// UseFiberLogger sends gokrb5's diagnostics to Fiber's default logger when
-	// Log is nil, if that logger is backed by a *log.Logger. Resolved once in
-	// New, so register yours first; it bypasses Fiber's log level.
+	// UseFiberLogger sends those lines to Fiber's default logger when Log is nil, if that
+	// logger is backed by a *log.Logger. New looks it up once, so register yours first.
+	// Fiber's log level has no effect on the lines.
 	UseFiberLogger bool
-	// Unauthorized customizes the response sent when a ticket is rejected. It
-	// does not run for the opening challenge or a continuation token, which
-	// clients act on only when they arrive untouched.
+	// Unauthorized customizes the response to a client that is refused. That is a 401 if
+	// authentication has failed, mostly because the ticket was rejected, and a 403 if
+	// AllowedRealms, RequirePAC or CheckTicket turns the client away. It does not run for the
+	// opening challenge or a continuation token, which clients act on only when they arrive
+	// untouched.
 	//
 	// Optional. Default: nil (SPNEGO's own response is returned unmodified).
 	Unauthorized UnauthorizedHandler
 	// FallbackToSystemKeytab loads the host's system keytab when KeytabLookup is
 	// nil, instead of rejecting the configuration. See NewSystemKeytabLookupFunc.
 	FallbackToSystemKeytab bool
-	// KeytabPrincipal selects which principal's key decrypts an incoming ticket.
-	// gokrb5 otherwise infers it from the ticket, so a keytab merged from several
-	// services accepts a ticket for any of them. New rejects an "@REALM" suffix.
+	// KeytabPrincipal selects which principal's key decrypts an incoming ticket. Without it,
+	// the key of any HTTP service in the keytab can, or any key at all if there is no HTTP
+	// service. A keytab merged from several services then accepts a ticket for any of them,
+	// and one that somebody has made with the key of any. "*" stands for every principal in
+	// the keytab, even if there is an HTTP service. New rejects an "@REALM" suffix.
 	//
-	// Optional. Default: "" (inferred from the ticket).
+	// It has no effect on user-to-user tickets. Without a keytab, StrictCompliance uses it to
+	// name the service in the error about a request that does not decode.
+	//
+	// Optional. Default: "" (any HTTP service in the keytab. If there is none, any principal,
+	// except with StrictCompliance).
 	KeytabPrincipal string
-	// MaxClockSkew is how far a ticket's issue time may sit from this host's
-	// clock; drift is the usual cause of a service rejecting every ticket. Must
-	// not be negative, which New rejects rather than silently ignoring.
+	// UserToUserKeys is for a service that runs on a user's account and has no keytab, RFC
+	// 4120 section 3.7. It returns the session keys of the service's ticket-granting tickets.
+	// Keep returning a key for as long as clients may have tickets that the KDC has encrypted
+	// with it. The README has an example. As with a keytab, anybody who has one of the keys
+	// can make tickets for the service in any name.
 	//
-	// Optional. Default: 0, which leaves gokrb5's own default of 5 minutes.
+	// It is called for requests that nobody has authenticated yet, and by several at once, so
+	// have the keys ready. An error counts as a failure of the service, like one from
+	// KeytabLookup. That one is optional if this is set. If both are set, tickets of both
+	// kinds are accepted, but none while KeytabLookup fails.
+	//
+	// Optional. Default: nil (user-to-user authentication is refused).
+	UserToUserKeys func() ([]UserToUserKey, error)
+	// MaxClockSkew is how far a client's clock may be from this host's. Drift is the usual
+	// cause of a service rejecting every ticket. New rejects a negative value.
+	//
+	// Optional. Default: 0, for the 5 minutes that RFC 4120 recommends.
 	MaxClockSkew time.Duration
-	// DisablePACDecoding turns off decoding of the Privilege Attribute Certificate
-	// Active Directory embeds in a ticket. Spelled negatively so the zero value
-	// keeps gokrb5's default, which populates the SIDs behind Identity.Authorized.
+	// DisablePACDecoding leaves the Privilege Attribute Certificate that Active Directory
+	// embeds in a ticket unread and unverified. The name is negative so that the zero value
+	// populates the SIDs behind Identity.Authorized. If set, UserName returns the name in the
+	// ticket, which can mislead: see RequirePAC. A ticket that requires its PAC to be
+	// understood is then refused. Active Directory's do not require that.
 	//
-	// Optional. Default: false (PAC decoded when present).
+	// Optional. Default: false (PAC verified and decoded when present).
 	DisablePACDecoding bool
 	// RequireHostAddress rejects a ticket carrying no host addresses. Note the
 	// address checked is the connection's peer, which behind a reverse proxy is
@@ -86,32 +110,124 @@ type Config struct {
 	//
 	// Optional. Default: false.
 	RequireHostAddress bool
-	// SessionManager lets gokrb5 serve later requests from a session instead of
-	// revalidating the ticket. That makes the session a credential in its own
-	// right, so what is stored must be unguessable and bound to the client.
+	// SessionManager stores the authenticated identity, so that later requests need no ticket
+	// until the first one would have expired. This makes the session a credential in its own
+	// right, so its identifier must be unguessable and bound to the client.
 	//
-	// The README documents what the request it is handed carries, which parts of
-	// its response are replayed, and why a failed New fails the request while a
-	// failed Get degrades silently to full validation.
+	// The README documents what the request it is handed carries, which parts of its response
+	// are replayed, why a failed New fails the request while a failed Get degrades silently to
+	// full validation, and what happens to credentials that come with a session.
 	//
 	// Optional. Default: nil (every request is validated in full).
 	SessionManager service.SessionMgr
-	// OnSuccess runs once per authenticated request, after the identity is in
+	// OnSuccess runs once per request that gets in, after the identity is in
 	// the Fiber context and before the next handler. For metrics and audit; it
-	// cannot change the outcome.
+	// cannot turn the request away.
 	//
 	// Optional. Default: nil.
 	OnSuccess func(ctx fiber.Ctx, identity goidentity.Identity)
-	// OnError runs when the middleware itself fails, just before the request is
-	// answered with 500 — not for authentication outcomes, which are
-	// Unauthorized's business.
+	// ChannelBindings returns the channel bindings that a ticket may have: the application
+	// data of RFC 5929, such as TLSServerEndPoint computes from a certificate. A ticket bound
+	// to anything else was obtained for another TLS endpoint and relayed here, and is refused.
+	// Return more than one while a certificate is being replaced. If it returns none, for
+	// example for a request that came without TLS, a relayed ticket cannot be told from an
+	// honest one, and every ticket is refused.
 	//
-	// Match on ErrLookupKeytabFailed or ErrSPNEGOHandlerFailed rather than on
-	// text, and treat what arrives as internal diagnostics: it names keytab
-	// paths, OS errors, and whatever a session manager wrote.
+	// Windows and the browsers on it bind to the TLS channel by themselves. Many other clients
+	// do not and are refused: see OptionalChannelBinding.
+	//
+	// Optional. Default: nil (channel bindings are ignored).
+	ChannelBindings func(ctx fiber.Ctx) [][]byte
+	// OptionalChannelBinding accepts tickets without a binding, except from a client that says
+	// it supports bindings while ChannelBindings returns some. A ticket that is bound to
+	// something else is still refused. StrictCompliance overrides this.
+	//
+	// Optional. Default: false.
+	OptionalChannelBinding bool
+	// AllowedRealms lists the realms whose clients may sign in, in the case that their KDC
+	// uses. Without it, clients of every realm that this one trusts may sign in, and an
+	// application that only looks at UserName takes alice@PARTNER.COM for alice@EXAMPLE.COM.
+	//
+	// Optional. Default: nil (no restriction). An empty list lets no one in.
+	AllowedRealms []string
+	// TransitedRealms lists realms that a ticket from another realm may have come through,
+	// besides those between the client's realm and this one in the hierarchy of their names.
+	// It only matters if the KDC has not checked the path itself. Active Directory never does,
+	// so there, list the forest root if it is in a different tree than the two realms.
+	//
+	// Optional. Default: nil.
+	TransitedRealms []string
+	// RequireAES refuses tickets that are encrypted with RC4 or triple DES, or that come with
+	// a session key or subkey for them. RFC 8429 advises against accepting those.
+	//
+	// Optional. Default: false (whatever the keytab has a key for).
+	RequireAES bool
+	// RequirePAC refuses tickets without an Active Directory PAC that names the client's
+	// account. With such a PAC, UserName returns that name. Otherwise it returns the name that
+	// the client signed in with, which in Active Directory can mislead. The README has
+	// examples. A client can ask for a ticket without a PAC.
+	//
+	// Optional. Default: false, since other KDCs leave accounts out of their PACs.
+	RequirePAC bool
+	// CheckTicket refuses a ticket by a rule of the application's own. The error that it
+	// returns goes to OnReject and the log. The client does not get it. CheckTicket is called
+	// last, for every request that a ticket would let in, and the ticket is decrypted again
+	// for it. The README has examples and says what happens to a ticket that comes with a
+	// session.
+	//
+	// Optional. Default: nil.
+	CheckTicket func(ctx fiber.Ctx, ticket Ticket) error
+	// OnReject is called with the reason when a request's Negotiate credentials are refused,
+	// just before the response. It is for metrics and audit, like OnSuccess. Unlike
+	// Unauthorized it also runs for tokens that cannot be used, such as the NTLM of a client
+	// without a Kerberos ticket, even though the client may then try another. It does not run
+	// for a request that is served from a session, whatever came with it.
+	//
+	// Kerberos errors arrive as a messages.KRBError. The ErrorCode is one of RFC 4120 section
+	// 7.5.9 or RFC 6111 section 3, and the text is for the operator, not the client.
+	//
+	// Optional. Default: nil.
+	OnReject func(ctx fiber.Ctx, err error)
+	// OnError runs when the middleware itself fails, just before the request is answered with
+	// 500. Authentication outcomes go to OnReject and Unauthorized.
+	//
+	// Match on ErrLookupKeytabFailed, ErrUserToUserKeysFailed, ErrReplayCacheFailed or
+	// ErrSPNEGOHandlerFailed rather than on text, and treat what arrives as internal
+	// diagnostics: it names keytab paths, OS errors, and whatever a session manager or replay
+	// cache reported.
 	//
 	// Optional. Default: nil.
 	OnError func(ctx fiber.Ctx, err error)
+	// ReplayCache remembers used authenticators, so that a captured request cannot be sent
+	// again. The default keeps them in this process and refuses those made before the process
+	// started. Several processes with the same service key need a cache that they share, RFC
+	// 4120 section 3.2.3. Examples are replicas behind a load balancer, Fiber's Prefork, and
+	// services of one Active Directory account. The README shows one for Redis. A process
+	// always refuses what it has just accepted itself, whatever the cache says.
+	//
+	// A cache that can lose records should be a ReplayHistory, so that a request is refused if
+	// its record may have been lost.
+	//
+	// Optional. Default: nil (remembered in this process).
+	ReplayCache ReplayCache
+	// StrictReplayProtection refuses every request for MaxClockSkew after a start that knows
+	// nothing of earlier ones, as RFC 4120 section 3.2.3 requires. A client whose clock is
+	// slow is refused for that much longer. Without a ReplayCache, every start of the process
+	// is such a start. With one, the wait is twice as long. It begins at the time that a
+	// ReplayHistory returns, or else at each start of the process. The README says what this
+	// relies on.
+	//
+	// Optional. Default: false, which refuses only what was made before that start. The last
+	// requests of a client whose clock was ahead can then be sent again.
+	StrictReplayProtection bool
+	// StrictCompliance follows the RFCs to the letter where the middleware otherwise makes
+	// allowances for existing clients or for availability, as other implementations do. The
+	// README lists what it changes and which clients cannot cope with it. It implies
+	// RequireAES and StrictReplayProtection, overrides OptionalChannelBinding, and requires a
+	// ReplayCache. New cannot tell whether all servers with the same key share that cache.
+	//
+	// Optional. Default: false.
+	StrictCompliance bool
 }
 
 // ConfigDefault is the zero Config. New reads the fields rather than this, so

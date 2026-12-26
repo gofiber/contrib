@@ -52,11 +52,12 @@ jobs:
       # job runs on Linux only. windows/amd64 covers the Windows variant and
       # js/wasm the !unix && !windows fallback; darwin is unix, but its
       # syscall.Stat_t field types differ from Linux's, so it needs its own
-      # target even though it compiles the same file.
+      # target even though it compiles the same file. linux/386 is for the
+      # decoders, which convert between integer sizes: its int has 32 bits.
       - name: Vet other platforms
         working-directory: ./v3/spnego
         run: |
-          for target in windows/amd64 darwin/arm64 js/wasm; do
+          for target in windows/amd64 darwin/arm64 js/wasm linux/386; do
             GOOS="${target%/*}" GOARCH="${target#*/}" go vet ./...
           done
       - name: Run Test
@@ -82,7 +83,39 @@ jobs:
           go test -count=1 -covermode=atomic -coverprofile=cover.out ${packages}
           total=$(go tool cover -func=cover.out | awk '/^total:/ {print $3}' | tr -d '%')
           echo "total statement coverage: ${total}%"
-          if ! awk -v t="${total}" 'BEGIN { exit !(t + 0 >= 85) }'; then
-            echo "::error::coverage ${total}% is below the 85% floor"
+          if ! awk -v t="${total}" 'BEGIN { exit !(t + 0 >= 90) }'; then
+            echo "::error::coverage ${total}% is below the 90% floor"
             exit 1
           fi
+
+  # The keytab cache compares file times and file numbers, which differ between systems.
+  # Vet does not test that, and the job above only runs on Linux. macOS is only used for
+  # runs started by hand, because GitHub often has no such machine available and the run
+  # then fails after 15 minutes.
+  Other-Systems:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["windows-latest", "macos-latest"]' || '["windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      GOWORK: off
+    steps:
+      - name: Fetch Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.27.x
+          cache-dependency-path: v3/spnego/go.sum
+      - name: Run Test
+        working-directory: ./v3/spnego
+        run: go test -count=1 ./...
+      # This test registers its own KDC on the machine and installs a certificate as trusted.
+      - name: Try the clients of Windows
+        if: runner.os == 'Windows'
+        working-directory: ./v3/spnego
+        env:
+          SPNEGO_WINDOWS_CLIENT: '1'
+        run: go test -count=1 -v -run '^TestWindowsSignsIn$' .

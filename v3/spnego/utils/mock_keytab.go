@@ -99,8 +99,11 @@ func (m myFileOperator) Remove(filename string) error {
 
 var defaultFileOperator fileOperator = myFileOperator{}
 
-// NewMockKeytab builds a test keytab, optionally writing it to WithFilename,
-// and returns a cleanup that removes it. Cleanup is nil on error.
+// NewMockKeytab builds a test keytab, optionally writing it to WithFilename, and returns a
+// cleanup that removes it. Cleanup is nil on error.
+//
+// The keys come from the password "abcdef" unless WithPassword sets another, so anybody can
+// make tickets for them. Never use it for a service that others can reach.
 func NewMockKeytab(opts ...MockOption) (*keytab.Keytab, func(), error) {
 	opt := newDefaultMockOptions()
 	opt.apply(opts...)
