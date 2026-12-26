@@ -144,14 +144,14 @@ func TestDashboardRefreshKeepsFocusAndReports(t *testing.T) {
 	var visit struct{ Title, Focused, Failed, Trying, Worked, After string }
 	visitDashboard(t, func(w http.ResponseWriter, status StatusResponse) {
 		status.Services = slices.Clone(status.Services)
-		status.Services[2].CurrentStatus = statusDown
+		status.Services[2].Name, status.Services[2].CurrentStatus = "Checkout", statusDown
 		answerEveryPoll(w, status)
 	}, `
-// A second service goes down, and the headline is redrawn.
+// A second service with the same name goes down, and the headline is redrawn.
 document.querySelector("#answer-title a").focus();
 await refresh();
 const title = text("#answer-title");
-const focused = document.activeElement.textContent;
+const focused = document.activeElement.hash;
 
 const fetchNow = window.fetch;
 window.fetch = () => Promise.reject(new Error("offline"));
@@ -168,13 +168,13 @@ document.querySelector("#refresh").click();
 await wait(2000);
 return { title, focused, failed, trying, after, worked: text("#announcer").replace(/ at [0-9:]+/, "") };`, &visit)
 
-	requireEqual(t, "Search and Checkout are down", visit.Title)
-	requireEqual(t, "Checkout", visit.Focused)
-	requireContains(t, visit.Failed, "Not updating. Search and Checkout were down ")
+	requireEqual(t, "Checkout and Checkout are down", visit.Title)
+	requireEqual(t, "#service=Checkout", visit.Focused)
+	requireContains(t, visit.Failed, "Not updating. Checkout and Checkout were down ")
 	requireEqual(t, "Updating, Trying now", visit.Trying)
 	// The notice is gone. The Refresh button, which does the same, has the focus now.
 	requireEqual(t, "refresh", visit.After)
-	requireEqual(t, "Updated. Search and Checkout are down.", visit.Worked)
+	requireEqual(t, "Updated. Checkout and Checkout are down.", visit.Worked)
 }
 
 func TestDashboardTellsStatesApartWithoutColor(t *testing.T) {
@@ -575,6 +575,9 @@ func TestDashboardSaysWhenToSignIn(t *testing.T) {
 		func(w http.ResponseWriter) { _, _ = fmt.Fprint(w, "<!doctype html><title>Sign in</title>") },
 		func(w http.ResponseWriter) { _, _ = fmt.Fprint(w, `{"services": [`) },
 		func(w http.ResponseWriter) { _, _ = fmt.Fprint(w, `{"error": "busy"}`) },
+		func(w http.ResponseWriter) {
+			_, _ = fmt.Fprint(w, `{"generated_at": "2026-12-26T03:00:00Z", "storage": {"status": "ok"}, "services": [{}]}`)
+		},
 		// After the redirect fails, the page sends a second request to find out why.
 		elsewhere, elsewhere,
 	}
@@ -584,14 +587,14 @@ func TestDashboardSaysWhenToSignIn(t *testing.T) {
 		answers[min(int(next.Add(1)), len(answers))-1](w)
 	}, `
 const notices = [];
-for (let visit = 0; visit < 6; visit++) {
+for (let visit = 0; visit < 7; visit++) {
   await refresh();
   notices.push(text(".notice p").replace(/ These results .*[.]/, "").replace(/ +/g, " "));
 }
 return notices;`, &notices)
 
 	requireEqual(t, strings.Join([]string{
-		refused + " Reload the page", failed + " Try now", refused + " Reload the page", failed + " Try now", failed + " Try now", refused + " Reload the page",
+		refused + " Reload the page", failed + " Try now", refused + " Reload the page", failed + " Try now", failed + " Try now", failed + " Try now", refused + " Reload the page",
 	}, "\n"), strings.Join(notices, "\n"))
 }
 
@@ -722,7 +725,10 @@ func visitDashboard(t *testing.T, answer func(http.ResponseWriter, StatusRespons
 		t.Skip("no Chrome or Chromium to open the dashboard with")
 	}
 
-	now := time.Now().UTC()
+	// Noon on the clocks of the server and the browser, so that the results of the last
+	// hours are always from today.
+	year, month, day := time.Now().Date()
+	now := time.Date(year, month, day, 12, 0, 0, 0, time.Local)
 	status := StatusResponse{GeneratedAt: now, SampleIntervalSeconds: 10, Days: 30, Storage: StorageResponse{Driver: "test", Status: "ok"}}
 	for _, name := range []string{"Checkout", "Public API", "Search"} {
 		service := ServiceStatus{
@@ -743,6 +749,13 @@ func visitDashboard(t *testing.T, answer func(http.ResponseWriter, StatusRespons
 	page, err := renderDashboardHTML(ConfigDefault, status, "/api/status")
 	requireNoError(t, err)
 	page = strings.Replace(page, "<head>", `<head><script>
+{
+  const RealDate = Date, ahead = `+fmt.Sprint(now.UnixMilli())+` - Date.now();
+  window.Date = class extends RealDate {
+    constructor(...value) { super(...(value.length ? value : [RealDate.now() + ahead])); }
+    static now() { return RealDate.now() + ahead; }
+  };
+}
 const pageErrors = [];
 addEventListener("error", (event) => pageErrors.push(event.message));
 addEventListener("unhandledrejection", (event) => pageErrors.push(String(event.reason)));

@@ -302,6 +302,10 @@ func TestDashboardPollingLifecycle(t *testing.T) {
 		`const controller = new AbortController();`,
 		`window.setTimeout(() => controller.abort(), Math.min(pollMS, 30000))`,
 		`signal: controller.signal`,
+		// Also ends an answer of which the body was not read.
+		"window.clearTimeout(timeoutID);\n    controller.abort();",
+		// The page can arrive long after its first results were generated.
+		`let lastSuccessAt = initialStatus ? Math.min(Date.now(), Date.parse(initialStatus.generated_at)) : 0;`,
 		// A refresh started by the visitor replaces the pending poll. Otherwise every
 		// click would add another series of polls, which would go on in a hidden page.
 		"  window.clearTimeout(refreshTimer);\n  refreshTimer = 0;\n  if (refreshInFlight) return;",

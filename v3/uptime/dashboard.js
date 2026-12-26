@@ -16,7 +16,8 @@ const pollMS = Math.max(Number(refreshMS) || 10000, 10000);
 let currentStatus = "live";
 let currentDetail = "";
 let lastStatus = initialStatus;
-let lastSuccessAt = initialStatus ? Date.now() : 0;
+// The page can arrive long after its first results were generated.
+let lastSuccessAt = initialStatus ? Math.min(Date.now(), Date.parse(initialStatus.generated_at)) : 0;
 let refreshInFlight = false;
 let refreshTimer = 0;
 let updating = false; // A refresh started by the visitor is running.
@@ -79,15 +80,16 @@ function setText(node, value) {
 }
 
 // Rebuilds a part of the page only if its content has changed. If the keyboard focus was
-// inside, it is restored.
+// inside, it is restored. Links are told apart by their target, because services can
+// share a name.
 function redraw(node, signature, build) {
   if (drawn.get(node) === signature) return;
   drawn.set(node, signature);
   const focused = Array.from(node.querySelectorAll("a, button")).find((item) => item === document.activeElement);
   node.replaceChildren(...build().filter((child) => child !== null && child !== ""));
   if (!focused) return;
-  const label = focused.textContent;
-  const again = Array.from(node.querySelectorAll("a, button")).find((item) => item.textContent === label);
+  const isSame = (item) => focused.href ? item.href === focused.href : item.textContent === focused.textContent;
+  const again = Array.from(node.querySelectorAll("a, button")).find(isSame);
   (again || $("refresh")).focus({ preventScroll: true });
 }
 
@@ -1652,7 +1654,8 @@ async function refresh() {
     const body = await res.text();
     refused = body.trimStart().startsWith("<"); // HTML instead of JSON is most likely a sign-in page.
     const data = JSON.parse(body);
-    if (!data || !data.storage || !data.generated_at) throw new Error("not a status");
+    const isNamed = (service) => typeof service.name === "string";
+    if (!data || !data.storage || !data.generated_at || !(data.services || []).every(isNamed)) throw new Error("not a status");
     showResponseTime(performance.now() - started);
     renderStatus(data);
     lastSuccessAt = Date.now();
@@ -1666,6 +1669,7 @@ async function refresh() {
     else setStatus("stale", t("failedDetail"));
   } finally {
     window.clearTimeout(timeoutID);
+    controller.abort(); // Ends an answer of which the body was not read.
     refreshInFlight = false;
     scheduleRefresh(pollMS);
   }
