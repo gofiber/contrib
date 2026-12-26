@@ -313,6 +313,8 @@ func TestDashboardVerdictStaysWithinTheData(t *testing.T) {
 		`"stale data"`,
 		// A held moment can be older than the time window.
 		`"before this window"`,
+		// A value that hovers around a limit does not flip the header.
+		`Math.min(last.level, Math.max(own, ...recent))`,
 		// A failed poll does not lower the level of an incident.
 		`Math.max(own, ...problems.map((problem) => problem.level))`,
 		// The page says how much history it keeps.

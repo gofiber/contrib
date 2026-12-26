@@ -184,9 +184,12 @@ marks the readings that caused a problem.
 If a single reading is critical for 5xx, the header changes at once, and the
 check covers the time since that reading instead of the whole minute. The
 incident stays in the header while it lasts and fades out after it ends. The
-page shows how much time a check covers, for example `5xx, last 24 s`. With a
-`Refresh` above 30 seconds, the first three checks cover two refresh intervals
-instead of a minute.
+page shows how much time a check covers, for example `5xx, last 24 s`.
+
+A warning about the host clears once the value has stayed below its limit for a
+minute, so a value that hovers around the limit does not flip the header. With a
+`Refresh` above 30 seconds, all checks use two refresh intervals instead of a
+minute.
 
 Restarts and failed readings are only listed while they warn:
 

@@ -332,13 +332,15 @@
       position: absolute;
       inset: 0;
       z-index: 2;
-      width: max-content;
-      height: max-content;
+      width: fit-content;
+      height: fit-content;
       margin: auto;
       padding: .125rem .5rem;
       background: var(--surface);
       color: var(--ink-3);
       font-size: var(--text-label);
+      text-align: center;
+      text-wrap: balance;
       pointer-events: none;
     }
 
@@ -1223,6 +1225,7 @@
     const peekLine = byId("peek-line");
     const darkScheme = window.matchMedia("(prefers-color-scheme: dark)");
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const phone = window.matchMedia("(max-width: 45rem)");
 
     /*
       A sample is a snapshot plus the values derived from it once: its time, its
@@ -1701,8 +1704,12 @@
         const value = check.read(sample);
         const own = levelOf(value, check.limits);
         const streak = own ? (last && !sample.gap ? last.streak : 0) + 1 : 0;
+        // A value that hovers around a limit would flip the header with every
+        // reading, so a level lasts until the value has stayed below it for a while.
+        const recent = samples.filter((other) => other.checks && isRecent(other.time, sample.time)).map((other) => other.checks[index].own);
+        const kept = last && value !== null ? Math.min(last.level, Math.max(own, ...recent)) : 0;
         let result = {
-          value, own, streak, level: streak >= check.streak ? own : 0, back: check.streak, rest: 0,
+          value, own, streak, level: Math.max(streak >= check.streak ? own : 0, kept), back: check.streak, rest: 0,
           missed: 0, known: value !== null, pending: false
         };
         if (check.judge) {
@@ -2262,8 +2269,14 @@
       page.dataset.held = held && held.x < 0 ? "outside" : String(Boolean(held));
       playhead.value = String(held ? Math.max(0, Math.round(held.x)) : PLOT_WIDTH);
       withdraw(byId("now"), "disabled", !held, playhead);
+      describePlayhead();
+      lanes.forEach(describe);
+    }
+
+    function describePlayhead() {
       // Screen readers announce every change of this text, so "Now" has no readings.
-      const facts = held ? [formatTime(held.time), ...(held.x < 0 ? [OUTSIDE] : []), verdictOf(held)] : ["Now"];
+      const facts = held ? [formatTime(held.time), ...(held.x < 0 ? [OUTSIDE] : []), verdictOf(held)] :
+        [!samples.length || isLive() ? "Now" : "Last reading"];
       if (held) {
         if (held.gap) facts.push("after an interruption: " + lowerFirst(describeGap(held.gap)));
         if (held.change) facts.push(lowerFirst(held.change));
@@ -2273,7 +2286,6 @@
         }));
       }
       playhead.setAttribute("aria-valuetext", facts.join(", "));
-      lanes.forEach(describe);
     }
 
     function hold(sample) {
@@ -2347,7 +2359,9 @@
         }
         if (press.dragged) {
           peek(null);
-          hold(nearestSample(pointerX(event)));
+          const sample = nearestSample(pointerX(event));
+          if (sample === samples.at(-1)) release();
+          else hold(sample);
           return;
         }
       }
@@ -2520,8 +2534,9 @@
         setText(count, result.pending ? "needs an earlier reading" : result.total ? countOf(result) : result.total === 0 ? "no responses" : "");
         show(value, maybe(result.value, check.format || formatPercent));
         const crossed = formatRound(check.limits[Math.max(0, result.level - 1)]);
-        setText(limit, !known ? "" : check.aside ? check.aside(result) : result.level ? "over " + crossed :
-          result.streak && !check.judge ? result.streak + " of " + check.streak + " over " + crossed : "limit " + crossed);
+        setText(limit, !known ? "" : check.aside ? check.aside(result) :
+          result.level && (check.judge || result.own >= result.level) ? "over " + crossed :
+          result.streak && !result.level && !check.judge ? result.streak + " of " + check.streak + " over " + crossed : "limit " + crossed);
       });
     }
 
@@ -2556,6 +2571,7 @@
       withdraw(byId("release"), "hidden", !held, playhead);
       byId("details-hint").hidden = Boolean(held) || !newest;
       setText(byId("now"), live ? "Now" : "Last");
+      if (!held) describePlayhead();
       renderChecks(sample);
       renderResponses(sample);
       Object.entries(DETAILS).forEach(([id, [read, format]]) => {
@@ -2601,6 +2617,25 @@
     const isExpected = () => Boolean(failure) && !failure.signedOut && !failure.repeated && failure.count < 3 && dropsOut();
     const isLive = () => !paused && !outdated && (!failure || isExpected());
 
+    // On a phone the retry button has a row of its own and moves the page. It
+    // waits for a second failure if the next poll is close, and stays for a second
+    // after a recovery, so that a tap already on its way does not hit the slider.
+    let retryLeaves = 0; // When the button goes away. Infinity while it is needed.
+    function showsRetry() {
+      if (paused) return false;
+      const now = performance.now();
+      if (failure || dropsOut()) {
+        const early = phone.matches && samples.length && !dropsOut() && !failure.signedOut && failure.count < 2 && failure.every <= 10000;
+        if (!early) retryLeaves = Infinity;
+        return !early;
+      }
+      if (retryLeaves === Infinity) {
+        retryLeaves = phone.matches && !retry ? now + 1000 : 0;
+        window.setTimeout(renderState, 1050);
+      }
+      return retryLeaves > now;
+    }
+
     let lastState = "";
     let lastCalm = true; // Whether that state had no problems.
     function renderState() {
@@ -2624,7 +2659,8 @@
         const last = !newest ? "" : problems.length ? "Last reading at " + formatTime(newest.time) + ": " + lowerFirst(verdictOf(newest)) + "." :
           "Charts stop at " + formatTime(newest.time) + ".";
         state = {
-          level, icon: level, title: failure.title, live: false, spoken: failure.title,
+          level, icon: level, title: failure.title, live: false,
+          spoken: failure.title + (!failure.signedOut && failure.count > 2 ? ", still failing" : ""),
           detail: [failure.advice, last, failure.signedOut ? "" : "Trying again every " + formatInterval(failure.every) + "."].filter(Boolean).join(" ")
         };
       } else if (newest) {
@@ -2672,7 +2708,7 @@
       setText(byId("retry-label"), signedOut ? "Open in new tab" : retry ? "Trying\u2026" : "Retry now");
       byId("retry-icon").setAttribute("href", signedOut ? "#icon-open" : "#icon-retry");
       // If the next button got the focus, another Enter would pause the page.
-      withdraw(byId("retry"), "hidden", paused || !(failure || dropsOut()), playhead);
+      withdraw(byId("retry"), "hidden", !showsRetry(), playhead);
       byId("pause-icon").setAttribute("href", paused ? "#icon-resume" : "#icon-pause");
       setText(byId("pause-label"), paused ? "Resume" : "Pause");
       lastCalm = newest ? Boolean(state.calm) : true;
@@ -2787,7 +2823,7 @@
       if (status === 401 || status === 403) {
         return { title: "Access denied", advice: "The server answered HTTP " + status + ". " + SIGN_IN, cause: "access denied", signedOut: true };
       }
-      return { title: "The server answered HTTP " + status, advice: "", cause: "HTTP " + status };
+      return { title: "Server sent HTTP " + status, advice: "", cause: "HTTP " + status };
     }
 
     function describeError(error, timedOut) {
