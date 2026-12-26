@@ -271,6 +271,19 @@ func TestNew(t *testing.T) {
 }
 
 func TestNewWithFileContent(t *testing.T) {
+	t.Run("YAML with the default spec path", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{FileContent: swaggerYAML}))
+
+		resp := performRequest("GET", "/swagger.json", app)
+		defer func() { require.NoError(t, resp.Body.Close()) }()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "application/yaml", resp.Header.Get("Content-Type"))
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, swaggerYAML, body)
+	})
+
 	t.Run("Endpoint check with only custom path", func(t *testing.T) {
 		app := fiber.New()
 
