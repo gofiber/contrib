@@ -6,13 +6,9 @@ import (
 	"errors"
 	"io"
 	"sync"
-	"time"
 
 	"github.com/gofiber/utils/v2"
 )
-
-// readLimitCloseWait bounds the 1009 close frame, as the library bounds its own.
-const readLimitCloseWait = time.Second
 
 const (
 	frameBufferInitial  = 512
@@ -26,8 +22,7 @@ type frameReader struct {
 	probe [1]byte
 }
 
-// SetReadLimit sets the maximum message size. The library counts wire bytes;
-// ReadMessage and ReadJSON also count what a compressed message inflates to.
+// SetReadLimit sets the maximum message size, counted after decompression.
 func (conn *Conn) SetReadLimit(limit int64) {
 	conn.readLimit = limit
 	conn.Conn.SetReadLimit(limit)
@@ -40,6 +35,9 @@ func (conn *Conn) SetReadLimit(limit int64) {
 // ReadMessage grows its own. Bound message size with SetReadLimit. On error p
 // is nil.
 func (conn *Conn) ReadMessage() (messageType int, p []byte, err error) {
+	if conn.readLimit <= 0 {
+		return conn.Conn.ReadMessage() // reads it whole, already an exact-size copy
+	}
 	messageType, r, err := conn.NextReader()
 	if err != nil {
 		return messageType, nil, err
@@ -47,22 +45,7 @@ func (conn *Conn) ReadMessage() (messageType int, p []byte, err error) {
 	fr := framePool.Get().(*frameReader)
 	p, err = fr.readAll(r, conn.readLimit)
 	fr.release()
-	if errors.Is(err, ErrReadLimit) {
-		// Sticky like the library's: nothing is handed out after the 1009 close.
-		conn.readErr = err
-		_ = conn.WriteControl(CloseMessage, FormatCloseMessage(CloseMessageTooBig, ""), time.Now().Add(readLimitCloseWait))
-		return messageType, nil, err
-	}
 	return messageType, p, err
-}
-
-// NextReader is the library's NextReader; it also returns the ErrReadLimit
-// ReadMessage hit, keeping read errors permanent across both.
-func (conn *Conn) NextReader() (messageType int, r io.Reader, err error) {
-	if conn.readErr != nil {
-		return -1, nil, conn.readErr // the library's noFrame
-	}
-	return conn.Conn.NextReader()
 }
 
 // ReadJSON is the library's ReadJSON, read through ReadMessage so SetReadLimit

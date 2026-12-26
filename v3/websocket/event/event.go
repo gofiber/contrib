@@ -753,10 +753,10 @@ func (kws *Websocket) writeClose(code int, reason string) {
 
 // sanitizeCloseCode replaces a status code the peer would reject with a normal
 // closure. RFC 6455 section 7.4.1 forbids sending 1005, 1006 and 1015 and
-// leaves 1004 reserved, and this library accepts only 1000-1003, 1007-1013 and
-// 3000-4999 on receive, so anything else fails the connection with a protocol
-// error. 1005 passes through: FormatCloseMessage renders it as the empty
-// payload, which is how "no status" is expressed.
+// leaves 1004 reserved, and gorilla-based peers accept only 1000-1003,
+// 1007-1013 and 3000-4999, so anything else fails the connection with a
+// protocol error. 1005 passes through: FormatCloseMessage renders it as the empty
+// payload, which the connection sends as a normal closure.
 func sanitizeCloseCode(code int) int {
 	switch code {
 	case websocket.CloseNoStatusReceived:

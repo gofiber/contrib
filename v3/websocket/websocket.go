@@ -6,19 +6,24 @@ package websocket
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"reflect"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
-	"github.com/fasthttp/websocket"
+	"github.com/gofiber/contrib/v3/websocket/internal/wsconn"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/websocket"
+	"golang.org/x/net/http/httpguts"
 )
 
 // Config ...
@@ -35,7 +40,8 @@ type Config struct {
 
 	// Subprotocols lists the subprotocols the server supports in order of
 	// preference. The first one the client also offers is negotiated; with no
-	// match none is (RFC 6455 section 4.2.2).
+	// match none is (RFC 6455 section 4.2.2). Empty and repeated entries are
+	// ignored; New panics on one that is not an HTTP token.
 	Subprotocols []string
 
 	// Allowed Origin's based on the Origin header, this validate the request origin to
@@ -49,26 +55,17 @@ type Config struct {
 	// Optional. Default: false
 	AllowEmptyOrigin bool
 
-	// ReadBufferSize and WriteBufferSize specify I/O buffer sizes in bytes. If a buffer
-	// size is zero, then a useful default size is used. The I/O buffer sizes
-	// do not limit the size of the messages that can be sent or received.
+	// Deprecated: ReadBufferSize and WriteBufferSize have no effect; the
+	// connection sizes its own buffers.
 	ReadBufferSize, WriteBufferSize int
 
-	// WriteBufferPool is a pool of buffers for write operations. If the value
-	// is not set, then write buffers are allocated to the connection for the
-	// lifetime of the connection.
-	//
-	// A pool is most useful when the application has a modest volume of writes
-	// across a large number of connections.
-	//
-	// Applications should use a single pool for each unique value of
-	// WriteBufferSize.
-	WriteBufferPool websocket.BufferPool
+	// Deprecated: WriteBufferPool has no effect; write buffers are pooled by
+	// the connection.
+	WriteBufferPool BufferPool
 
-	// EnableCompression specifies if the client should attempt to negotiate
-	// per message compression (RFC 7692). Setting this value to true does not
-	// guarantee that compression will be supported. Currently only "no context
-	// takeover" modes are supported.
+	// EnableCompression negotiates per-message compression (RFC 7692) in its
+	// "no context takeover" mode when the client offers it. Messages below
+	// 512 bytes are sent uncompressed.
 	EnableCompression bool
 
 	// RecoverHandler is a panic handler function that recovers from panics
@@ -131,12 +128,6 @@ func New(handler func(*Conn), config ...Config) fiber.Handler {
 	if len(config) > 0 {
 		cfg = config[0]
 	}
-	if cfg.ReadBufferSize == 0 {
-		cfg.ReadBufferSize = 1024
-	}
-	if cfg.WriteBufferSize == 0 {
-		cfg.WriteBufferSize = 1024
-	}
 	if cfg.RecoverHandler == nil {
 		cfg.RecoverHandler = defaultRecover
 	}
@@ -161,7 +152,23 @@ func New(handler func(*Conn), config ...Config) fiber.Handler {
 		return false
 	}
 
-	upgrader := newUpgrader(&cfg, originAllowed)
+	opts := websocket.AcceptOptions{
+		CheckOrigin: func(fctx *fasthttp.RequestCtx) bool {
+			// Peek misses another spelling of the name with DisableHeaderNormalizing, which Accept reads.
+			for name, value := range fctx.Request.Header.All() {
+				if utils.EqualFold(string(name), fiber.HeaderOrigin) {
+					return originAllowed(string(value))
+				}
+			}
+			return originAllowed("")
+		},
+		Subprotocols: subprotocols(cfg.Subprotocols),
+		// SetReadLimit bounds messages, as gorilla's default is no limit.
+		MaxMessageSize: math.MaxInt,
+	}
+	if cfg.EnableCompression {
+		opts.CompressionMode = websocket.CompressionNoContextTakeover
+	}
 
 	return func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {
@@ -188,11 +195,11 @@ func New(handler func(*Conn), config ...Config) fiber.Handler {
 		// callback runs only after it has unwound.
 		conn.capture(fctx)
 
-		return upgrade(c, &upgrader, conn, &cfg, handler)
+		return upgrade(c, &opts, conn, &cfg, handler)
 	}
 }
 
-func runHandler(conn *Conn, fconn *websocket.Conn, recoverHandler, handler func(*Conn)) {
+func runHandler(conn *Conn, fconn *wsconn.Conn, recoverHandler, handler func(*Conn)) {
 	conn.Conn = fconn
 
 	returned := false
@@ -217,9 +224,9 @@ func runHandler(conn *Conn, fconn *websocket.Conn, recoverHandler, handler func(
 // Fiber's default does, builds the response a bare *fiber.Error gets, and the
 // reason reaches only code that asks for it.
 type UpgradeError struct {
-	// Err is why the handshake was refused: the HandshakeError from
-	// github.com/fasthttp/websocket's Upgrader, or this middleware's own reason
-	// for a refusal it makes before the upgrader runs.
+	// Err is why the handshake was refused: the error from
+	// github.com/valyala/fasthttp/websocket's Accept, or this middleware's own
+	// reason for a refusal it makes before Accept runs.
 	Err error
 
 	status *fiber.Error
@@ -282,9 +289,11 @@ func rejectHandshake(c fiber.Ctx, status int, reason error) error {
 	return NewUpgradeError(status, reason)
 }
 
-// Conn https://godoc.org/github.com/gorilla/websocket#pkg-index
+// Conn is a WebSocket connection with the methods of gorilla's
+// https://pkg.go.dev/github.com/gorilla/websocket#Conn, except
+// WritePreparedMessage.
 type Conn struct {
-	*websocket.Conn
+	*wsconn.Conn
 	locals  map[any]any
 	params  map[string]string
 	cookies map[string]string
@@ -293,7 +302,6 @@ type Conn struct {
 	ip      string
 	// Read goroutine state, like the library's own read limit.
 	readLimit int64
-	readErr   error
 }
 
 // A Conn is allocated per upgrade and never reused: the event helper reads
@@ -446,14 +454,11 @@ func (conn *Conn) IP() string {
 	return conn.ip
 }
 
-// Constants are taken from https://github.com/fasthttp/websocket/blob/master/conn.go#L43
-
 // Close codes 1000-1011 and 1015 are defined in RFC 6455 section 11.7; 1012
-// and 1013 come from the IANA registry. 1014 is not exported because the
-// underlying library rejects it in both directions. Not every code may be
-// sent: section 7.4.1 forbids 1005, 1006 and 1015, and the library accepts
-// only 1000-1003, 1007-1013 and 3000-4999 on receive; the event package's
-// sanitizeCloseCode applies that rule.
+// and 1013 come from the IANA registry. 1014 is not exported because
+// gorilla-based peers reject it. Not every code may be sent: section 7.4.1
+// forbids 1005, 1006 and 1015, and gorilla-based peers accept only 1000-1003,
+// 1007-1013 and 3000-4999; the event package's sanitizeCloseCode applies that rule.
 const (
 	CloseNormalClosure           = 1000
 	CloseGoingAway               = 1001
@@ -495,33 +500,39 @@ const (
 )
 
 var (
-	// ErrBadHandshake is returned when the server response to opening handshake is
-	// invalid.
-	ErrBadHandshake = websocket.ErrBadHandshake
+	// ErrBadHandshake is kept for compatibility; the server never returns it.
+	ErrBadHandshake = wsconn.ErrBadHandshake
 	// ErrCloseSent is returned when the application writes a message to the
-	// connection after sending a close message.
-	ErrCloseSent = websocket.ErrCloseSent
+	// connection after a close message was sent or received.
+	ErrCloseSent = wsconn.ErrCloseSent
 	// ErrReadLimit is returned when reading a message that is larger than the
 	// read limit set for the connection.
-	ErrReadLimit = websocket.ErrReadLimit
+	ErrReadLimit = wsconn.ErrReadLimit
 )
+
+// BufferPool is the pool type of Config.WriteBufferPool.
+type BufferPool interface {
+	Get() any
+	Put(any)
+}
 
 // FormatCloseMessage formats closeCode and text as a WebSocket close message.
 // An empty message is returned for code CloseNoStatusReceived.
 func FormatCloseMessage(closeCode int, text string) []byte {
-	return websocket.FormatCloseMessage(closeCode, text)
+	return wsconn.FormatCloseMessage(closeCode, text)
 }
 
-// IsCloseError returns boolean indicating whether the error is a *CloseError
-// with one of the specified codes.
+// IsCloseError reports whether err is a close error with one of the codes.
 func IsCloseError(err error, codes ...int) bool {
-	return websocket.IsCloseError(err, codes...)
+	code, ok := wsconn.CloseCode(err)
+	return ok && slices.Contains(codes, code)
 }
 
-// IsUnexpectedCloseError returns boolean indicating whether the error is a
-// *CloseError with a code not in the list of expected codes.
+// IsUnexpectedCloseError reports whether err is a close error with a code not
+// in expectedCodes.
 func IsUnexpectedCloseError(err error, expectedCodes ...int) bool {
-	return websocket.IsUnexpectedCloseError(err, expectedCodes...)
+	code, ok := wsconn.CloseCode(err)
+	return ok && !slices.Contains(expectedCodes, code)
 }
 
 // asksToUpgrade reports whether the request carries any upgrade signal: an
@@ -539,13 +550,141 @@ func IsWebSocketUpgrade(c fiber.Ctx) bool {
 	if !asksToUpgrade(fctx) {
 		return false
 	}
-	// Tokens on later field lines need the same copy New upgrades from.
-	return websocket.FastHTTPIsWebSocketUpgrade(fctx) || websocket.IsWebSocketUpgrade(upgradeRequest(fctx))
+	h := &fctx.Request.Header
+	return hasToken(h.PeekAll(fiber.HeaderConnection), upgradeToken) && hasToken(h.PeekAll(fiber.HeaderUpgrade), websocketToken)
+}
+
+var (
+	upgradeToken   = []byte("upgrade")
+	websocketToken = []byte("websocket")
+)
+
+// hasToken reports whether any of the comma-separated lists holds token.
+func hasToken(lists [][]byte, token []byte) bool {
+	for _, list := range lists {
+		for t := range bytes.SplitSeq(list, []byte(",")) {
+			if bytes.EqualFold(bytes.TrimSpace(t), token) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // JoinMessages concatenates received messages to create a single io.Reader.
 // The string term is appended to each message. The returned reader does not
 // support concurrent calls to the Read method.
-func JoinMessages(c *websocket.Conn, term string) io.Reader {
-	return websocket.JoinMessages(c, term)
+func JoinMessages(c interface {
+	NextReader() (messageType int, r io.Reader, err error)
+}, term string,
+) io.Reader {
+	return &joinReader{c: c, term: term}
+}
+
+type joinReader struct {
+	c interface {
+		NextReader() (messageType int, r io.Reader, err error)
+	}
+	r    io.Reader
+	term string
+}
+
+func (r *joinReader) Read(p []byte) (int, error) {
+	if r.r == nil {
+		_, mr, err := r.c.NextReader()
+		if err != nil {
+			return 0, err
+		}
+		r.r = mr
+		if r.term != "" {
+			r.r = io.MultiReader(mr, bytes.NewReader([]byte(r.term)))
+		}
+	}
+	n, err := r.r.Read(p)
+	if errors.Is(err, io.EOF) {
+		err = nil
+		r.r = nil
+	}
+	return n, err
+}
+
+// headerPool holds the response headers kept across Accept, whose refusal
+// resets the response.
+var headerPool = sync.Pool{New: func() any { return new(fasthttp.ResponseHeader) }}
+
+// errApplicationExtensions is the reason for the one refusal made before
+// Accept runs.
+var errApplicationExtensions = errors.New("websocket: application specific 'Sec-WebSocket-Extensions' headers are unsupported")
+
+func upgrade(c fiber.Ctx, base *websocket.AcceptOptions, conn *Conn, cfg *Config, handler func(*Conn)) error {
+	fctx := c.RequestCtx()
+	if len(fctx.Response.Header.Peek(fiber.HeaderSecWebSocketExtensions)) > 0 {
+		// Accept would replace them; refuse them, as the gorilla upgrader did.
+		fctx.SetStatusCode(fiber.StatusInternalServerError)
+		return rejectHandshake(c, fiber.StatusInternalServerError, errApplicationExtensions)
+	}
+	opts := *base
+	if opts.Subprotocols == nil {
+		// One set by earlier middleware stands, if the client offered it.
+		if p := fctx.Response.Header.Peek(fiber.HeaderSecWebSocketProtocol); len(p) > 0 {
+			opts.Subprotocols = []string{string(p)}
+		}
+	}
+	netConn := fctx.Conn()
+	wc := wsconn.New(netConn)
+	kept := headerPool.Get().(*fasthttp.ResponseHeader)
+	defer func() {
+		kept.Reset()
+		headerPool.Put(kept)
+	}()
+	fctx.Response.Header.CopyTo(kept)
+	err := websocket.Accept(fctx, wsconn.Options(wc, opts), func(ws *websocket.Conn) {
+		wsconn.Attach(wc, ws)
+		runHandler(conn, wc, cfg.RecoverHandler, handler)
+		// A handler that returns normally leaves the connection open until it is
+		// closed or no longer referenced, as before; Accept would close it on return.
+		wait := wsconn.Detach(wc)
+		conn, wc = nil, nil
+		wait()
+	})
+	if err != nil {
+		status := fctx.Response.StatusCode()
+		if status == fiber.StatusUpgradeRequired { // an unsupported version: 400, as documented
+			status = fiber.StatusBadRequest
+		}
+		// Accept's refusal reset the response and wrote its reason as the body;
+		// earlier middleware's headers stay, the body is the ErrorHandler's.
+		kept.CopyTo(&fctx.Response.Header)
+		fctx.Response.ResetBody()
+		if status == fiber.StatusMethodNotAllowed {
+			fctx.Response.Header.Set(fiber.HeaderAllow, fiber.MethodGet)
+		}
+		fctx.SetStatusCode(status)
+		return rejectHandshake(c, status, err)
+	}
+	if netConn != nil && cfg.HandshakeTimeout > 0 {
+		// Bounds fasthttp's write of the 101; fasthttp clears it before the
+		// hijack, and replaces it with its own when the server has a WriteTimeout.
+		_ = netConn.SetWriteDeadline(time.Now().Add(cfg.HandshakeTimeout))
+	}
+	return nil
+}
+
+// subprotocols copies list without empty and repeated names, which the library
+// refuses on every handshake but which never changed the negotiation.
+func subprotocols(list []string) []string {
+	if list == nil {
+		return nil
+	}
+	out := make([]string, 0, len(list))
+	for _, name := range list {
+		if name == "" || slices.Contains(out, name) {
+			continue
+		}
+		if !httpguts.ValidHeaderFieldName(name) {
+			panic("websocket: Config.Subprotocols entry " + strconv.Quote(name) + " is not an HTTP token")
+		}
+		out = append(out, name)
+	}
+	return out
 }

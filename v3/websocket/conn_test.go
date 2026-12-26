@@ -1,0 +1,669 @@
+package websocket
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"net/http/httptest"
+	"os"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gorilla/websocket"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// dialTestApp dials the app setupTestApp serves with a gorilla client.
+func dialTestApp(t *testing.T) *websocket.Conn {
+	t.Helper()
+	conn, _, err := websocket.DefaultDialer.Dial("ws://localhost:3000/ws/message", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing within five seconds")
+	}
+	var zero T
+	return zero
+}
+
+// A deadline moved while a read waits applies to that read, as on a net.Conn.
+func TestReadDeadlineExtendedDuringRead(t *testing.T) {
+	got := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		require.NoError(t, c.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		}()
+		_, _, err := c.ReadMessage()
+		got <- err
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	time.Sleep(200 * time.Millisecond)
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("late")))
+	require.NoError(t, receive(t, got))
+}
+
+// A deadline that passes between reads only fails a read started before it is moved.
+func TestReadDeadlinePassedBetweenReads(t *testing.T) {
+	got := make(chan error, 2)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		require.NoError(t, c.SetReadDeadline(time.Now().Add(20*time.Millisecond)))
+		time.Sleep(50 * time.Millisecond)
+		require.NoError(t, c.SetReadDeadline(time.Now().Add(5*time.Second)))
+		_, _, err := c.ReadMessage()
+		got <- err
+		require.NoError(t, c.SetReadDeadline(time.Now().Add(-time.Second)))
+		_, _, err = c.ReadMessage()
+		got <- err
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("in time")))
+	require.NoError(t, receive(t, got))
+	err := receive(t, got)
+	var ne interface{ Timeout() bool }
+	require.ErrorAs(t, err, &ne)
+	assert.True(t, ne.Timeout())
+}
+
+// A deadline that passes while a read waits fails it with a timeout, and the
+// writes after it report that timeout rather than a closed connection.
+func TestReadDeadlineInterruptsRead(t *testing.T) {
+	got := make(chan error, 3)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		require.NoError(t, c.SetReadDeadline(time.Now().Add(50*time.Millisecond)))
+		_, _, err := c.ReadMessage()
+		got <- err
+		got <- c.WriteMessage(TextMessage, []byte("late"))
+		got <- c.WriteControl(PingMessage, nil, time.Now().Add(time.Second))
+	})
+	defer app.Shutdown()
+
+	dialTestApp(t)
+	err := receive(t, got)
+	var ne interface{ Timeout() bool }
+	require.ErrorAs(t, err, &ne)
+	assert.True(t, ne.Timeout())
+	require.ErrorIs(t, receive(t, got), os.ErrDeadlineExceeded)
+	require.ErrorIs(t, receive(t, got), os.ErrDeadlineExceeded)
+}
+
+// The error a ping or pong handler returns is what the read returns.
+func TestControlHandlerErrorEndsRead(t *testing.T) {
+	for name, send := range map[string]func(*websocket.Conn) error{
+		"ping": func(c *websocket.Conn) error {
+			return c.WriteControl(websocket.PingMessage, []byte("p"), time.Now().Add(time.Second))
+		},
+		"pong": func(c *websocket.Conn) error {
+			return c.WriteControl(websocket.PongMessage, []byte("p"), time.Now().Add(time.Second))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			errHandler := errors.New("handler refused")
+			got := make(chan error, 1)
+			data := make(chan string, 1)
+			app := setupTestApp(Config{}, func(c *Conn) {
+				h := func(appData string) error {
+					data <- appData
+					return errHandler
+				}
+				c.SetPingHandler(h)
+				c.SetPongHandler(h)
+				_, _, err := c.ReadMessage()
+				got <- err
+			})
+			defer app.Shutdown()
+
+			conn := dialTestApp(t)
+			require.NoError(t, send(conn))
+			assert.Equal(t, "p", receive(t, data))
+			require.ErrorIs(t, receive(t, got), errHandler)
+		})
+	}
+}
+
+// The close handler runs once with the peer's code and text, and its error is
+// what this and every later read returns.
+func TestCloseHandlerSeesPeerClose(t *testing.T) {
+	errHandler := errors.New("handler saw close")
+	type closed struct {
+		text string
+		code int
+	}
+	seen := make(chan closed, 2)
+	got := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		c.SetCloseHandler(func(code int, text string) error {
+			seen <- closed{code: code, text: text}
+			return errHandler
+		})
+		_, _, err := c.ReadMessage()
+		_, _, again := c.ReadMessage()
+		got <- errors.Join(err, again)
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4000, "bye"), time.Now().Add(time.Second)))
+	assert.Equal(t, closed{code: 4000, text: "bye"}, receive(t, seen))
+	err := receive(t, got)
+	require.ErrorIs(t, err, errHandler)
+	assert.Equal(t, errHandler.Error()+"\n"+errHandler.Error(), err.Error())
+	assert.Empty(t, seen)
+}
+
+// SetReadLimit bounds NextReader too, with a 1009 Close frame to the peer.
+func TestReadLimitBoundsNextReader(t *testing.T) {
+	got := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		c.SetReadLimit(10)
+		_, r, err := c.NextReader()
+		if err == nil {
+			_, err = io.ReadAll(r)
+		}
+		got <- err
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, bytes.Repeat([]byte("a"), 100)))
+	require.ErrorIs(t, receive(t, got), ErrReadLimit)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, _, err := conn.ReadMessage()
+	assert.True(t, websocket.IsCloseError(err, websocket.CloseMessageTooBig), "expected a 1009 close, got %v", err)
+}
+
+// Without SetReadLimit a message has no bound, as before, past the library's 4 MiB default.
+func TestMessageAboveLibraryDefaultLimit(t *testing.T) {
+	got := make(chan int, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		_, p, err := c.ReadMessage()
+		assert.NoError(t, err)
+		got <- len(p)
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, make([]byte, 5<<20)))
+	assert.Equal(t, 5<<20, receive(t, got))
+}
+
+// A reader replaced by the next NextReader reports EOF instead of reading the next message.
+func TestStaleReaderReturnsEOF(t *testing.T) {
+	got := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		_, first, err := c.NextReader()
+		require.NoError(t, err)
+		_, second, err := c.NextReader()
+		require.NoError(t, err)
+		n, err := first.Read(make([]byte, 8))
+		assert.Zero(t, n)
+		assert.ErrorIs(t, err, io.EOF)
+		p, err := io.ReadAll(second)
+		assert.Equal(t, "second", string(p))
+		got <- err
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("first")))
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("second")))
+	require.NoError(t, receive(t, got))
+}
+
+// Close right after WriteControl of a Close frame does not cut the frame off.
+func TestCloseAfterWriteControlSendsTheFrame(t *testing.T) {
+	sent := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		sent <- c.WriteControl(CloseMessage, FormatCloseMessage(4001, "done"), time.Now().Add(time.Second))
+		_ = c.Close()
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, receive(t, sent))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, _, err := conn.ReadMessage()
+	assert.True(t, websocket.IsCloseError(err, 4001), "expected a 4001 close, got %v", err)
+}
+
+// Writes after a Close frame was sent fail with ErrCloseSent, as in gorilla.
+func TestWriteAfterCloseSent(t *testing.T) {
+	got := make(chan [3]error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		first := c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Now().Add(time.Second))
+		again := c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Now().Add(time.Second))
+		_, _, _ = c.ReadMessage() // the reply
+		got <- [3]error{first, again, c.WriteMessage(TextMessage, []byte("late"))}
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	_, _, err := conn.ReadMessage()
+	require.True(t, websocket.IsCloseError(err, websocket.CloseNormalClosure), "got %v", err)
+	errs := receive(t, got)
+	require.NoError(t, errs[0])
+	require.ErrorIs(t, errs[1], ErrCloseSent)
+	require.ErrorIs(t, errs[2], ErrCloseSent)
+}
+
+// A Pong is only sent in reply to a ping; asked for elsewhere, WriteControl says so.
+func TestUnsolicitedPongIsRefused(t *testing.T) {
+	got := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		got <- c.WriteControl(PongMessage, nil, time.Now().Add(time.Second))
+	})
+	defer app.Shutdown()
+
+	dialTestApp(t)
+	require.Error(t, receive(t, got))
+}
+
+// A ping handler's WriteControl of the Pong is a no-op; the peer still gets one Pong.
+func TestPingHandlerPongIsSentOnce(t *testing.T) {
+	handled := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		c.SetPingHandler(func(appData string) error {
+			err := c.WriteControl(PongMessage, []byte(appData), time.Now().Add(time.Second))
+			handled <- err
+			return err
+		})
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	pongs := make(chan string, 2)
+	conn.SetPongHandler(func(appData string) error {
+		pongs <- appData
+		return nil
+	})
+	go func() {
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+	require.NoError(t, conn.WriteControl(websocket.PingMessage, []byte("hi"), time.Now().Add(time.Second)))
+	require.NoError(t, receive(t, handled))
+	assert.Equal(t, "hi", receive(t, pongs))
+	select {
+	case p := <-pongs:
+		t.Fatalf("a second pong %q", p)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// A refused GET-only handshake names the method it allows.
+func TestRefusedMethodNamesAllow(t *testing.T) {
+	app := fiber.New()
+	app.All("/ws", New(func(*Conn) {}))
+	req := httptest.NewRequest(fiber.MethodPost, "/ws", nil)
+	for _, h := range handshakeRequestHeaders() {
+		req.Header.Set(h[0], h[1])
+	}
+	resp, err := app.Test(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, fiber.StatusMethodNotAllowed, resp.StatusCode)
+	assert.Equal(t, fiber.MethodGet, resp.Header.Get(fiber.HeaderAllow))
+}
+
+// NetConn returns the connection's socket.
+func TestNetConnIsTheSocket(t *testing.T) {
+	got := make(chan string, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		got <- c.NetConn().RemoteAddr().String()
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	assert.Equal(t, conn.LocalAddr().String(), receive(t, got))
+}
+
+// WriteMessage of a Ping is bounded by the write deadline, as in gorilla, so a
+// handler that never reads still sends one per tick once the last one's
+// deadline has passed.
+func TestPingWithoutReaderIsBoundedByWriteDeadline(t *testing.T) {
+	app := setupTestApp(Config{}, func(c *Conn) {
+		for range 3 {
+			_ = c.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+			if err := c.WriteMessage(PingMessage, nil); err != nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		time.Sleep(time.Second)
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	pings := make(chan struct{}, 3)
+	conn.SetPingHandler(func(string) error {
+		pings <- struct{}{}
+		return nil
+	})
+	go func() {
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+	for range 3 {
+		receive(t, pings)
+	}
+}
+
+func isTimeout(err error) bool {
+	var te interface{ Timeout() bool }
+	return errors.As(err, &te) && te.Timeout()
+}
+
+// A NextWriter left open is closed by the next write, as in gorilla.
+func TestUnclosedWriterIsClosedByNextWrite(t *testing.T) {
+	got := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		w, err := c.NextWriter(TextMessage)
+		require.NoError(t, err)
+		_, err = w.Write([]byte("a"))
+		require.NoError(t, err)
+		got <- c.WriteMessage(TextMessage, []byte("b"))
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, receive(t, got))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	for _, want := range []string{"a", "b"} {
+		_, p, err := conn.ReadMessage()
+		require.NoError(t, err)
+		assert.Equal(t, want, string(p))
+	}
+}
+
+// A write deadline that passes while a NextWriter is open fails the
+// connection; no later write waits for that writer.
+func TestWriteDeadlinePassedWithWriterOpen(t *testing.T) {
+	got := make(chan [3]error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		require.NoError(t, c.SetWriteDeadline(time.Now().Add(20*time.Millisecond)))
+		w, err := c.NextWriter(TextMessage)
+		require.NoError(t, err)
+		time.Sleep(50 * time.Millisecond)
+		_, werr := w.Write([]byte("a"))
+		cerr := w.Close()
+		require.NoError(t, c.SetWriteDeadline(time.Time{}))
+		got <- [3]error{werr, cerr, c.WriteMessage(TextMessage, []byte("b"))}
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	errs := receive(t, got)
+	for _, err := range errs {
+		assert.True(t, isTimeout(err), "expected a timeout, got %v", err)
+	}
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, _, err := conn.ReadMessage()
+	require.Error(t, err)
+}
+
+// A read that the closing of a timed-out write ends reports the timeout.
+func TestReadAfterWriteTimeoutReportsTheTimeout(t *testing.T) {
+	read := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		go func() {
+			_, _, err := c.ReadMessage()
+			read <- err
+		}()
+		require.NoError(t, c.SetWriteDeadline(time.Now().Add(100*time.Millisecond)))
+		for c.WriteMessage(BinaryMessage, make([]byte, 1<<20)) == nil {
+		}
+		<-time.After(time.Second)
+	})
+	defer app.Shutdown()
+
+	dialTestApp(t) // never reads, so the writes back up
+	err := receive(t, read)
+	assert.True(t, isTimeout(err), "expected a timeout, got %v", err)
+}
+
+// A Close frame the library cannot send is refused without marking the close
+// as sent, so a valid one still goes out.
+func TestInvalidCloseFrameIsRefused(t *testing.T) {
+	for name, tc := range map[string]struct {
+		payload  []byte
+		deadline time.Duration
+	}{
+		"code 1006":   {FormatCloseMessage(CloseAbnormalClosure, ""), time.Second},
+		"code 5000":   {FormatCloseMessage(5000, ""), time.Second},
+		"long reason": {FormatCloseMessage(CloseNormalClosure, strings.Repeat("x", 124)), time.Second},
+		"past":        {FormatCloseMessage(CloseNormalClosure, ""), -time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := make(chan [2]error, 1)
+			app := setupTestApp(Config{}, func(c *Conn) {
+				first := c.WriteControl(CloseMessage, tc.payload, time.Now().Add(tc.deadline))
+				second := c.WriteControl(CloseMessage, FormatCloseMessage(4002, ""), time.Now().Add(time.Second))
+				got <- [2]error{first, second}
+				_, _, _ = c.ReadMessage()
+			})
+			defer app.Shutdown()
+
+			conn := dialTestApp(t)
+			errs := receive(t, got)
+			require.Error(t, errs[0])
+			require.NoError(t, errs[1])
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, _, err := conn.ReadMessage()
+			assert.True(t, websocket.IsCloseError(err, 4002), "expected a 4002 close, got %v", err)
+		})
+	}
+}
+
+// A write right after WriteControl of a Close frame fails with ErrCloseSent.
+func TestWriteRightAfterCloseControl(t *testing.T) {
+	got := make(chan [2]error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		require.NoError(t, c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Now().Add(time.Second)))
+		_, werr := c.NextWriter(TextMessage)
+		got <- [2]error{c.WriteMessage(TextMessage, []byte("after")), werr}
+	})
+	defer app.Shutdown()
+
+	dialTestApp(t)
+	errs := receive(t, got)
+	require.ErrorIs(t, errs[0], ErrCloseSent)
+	require.ErrorIs(t, errs[1], ErrCloseSent)
+}
+
+// A peer that drops the connection without a Close frame neither runs the
+// close handler nor makes writes report ErrCloseSent.
+func TestPeerDropIsNotAClose(t *testing.T) {
+	handled := make(chan struct{}, 1)
+	got := make(chan [2]error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		c.SetCloseHandler(func(int, string) error {
+			handled <- struct{}{}
+			return nil
+		})
+		_, _, rerr := c.ReadMessage()
+		got <- [2]error{rerr, c.WriteMessage(TextMessage, []byte("x"))}
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, conn.UnderlyingConn().Close())
+	errs := receive(t, got)
+	require.Error(t, errs[0])
+	require.Error(t, errs[1])
+	assert.NotErrorIs(t, errs[1], ErrCloseSent)
+	assert.Empty(t, handled)
+}
+
+// After the peer's Close frame, WriteControl fails with ErrCloseSent as writes do.
+func TestWriteControlAfterPeerClose(t *testing.T) {
+	got := make(chan [2]error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		_, _, _ = c.ReadMessage()
+		got <- [2]error{
+			c.WriteMessage(TextMessage, []byte("x")),
+			c.WriteControl(PingMessage, nil, time.Now().Add(time.Second)),
+		}
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second)))
+	errs := receive(t, got)
+	require.ErrorIs(t, errs[0], ErrCloseSent)
+	require.ErrorIs(t, errs[1], ErrCloseSent)
+}
+
+// A write started after its deadline fails and closes the connection.
+func TestWriteAfterDeadlineClosesTheConnection(t *testing.T) {
+	got := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		require.NoError(t, c.SetWriteDeadline(time.Now().Add(-time.Second)))
+		got <- c.WriteMessage(TextMessage, []byte("late"))
+		time.Sleep(2 * time.Second)
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	assert.True(t, isTimeout(receive(t, got)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	_, _, err := conn.ReadMessage()
+	require.Error(t, err)
+	assert.False(t, isTimeout(err), "the connection stayed open: %v", err)
+}
+
+// A handler may return without closing. The connection is then closed once nothing refers to it, but not before.
+func TestAbandonedConnectionIsClosed(t *testing.T) {
+	kept := make(chan *Conn, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		if c.Query("keep") != "" {
+			kept <- c
+		}
+	})
+	defer app.Shutdown()
+
+	dropped := dialTestApp(t)
+	conn, _, err := websocket.DefaultDialer.Dial("ws://localhost:3000/ws/message?keep=1", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	c := receive(t, kept)
+
+	closed := make(chan struct{})
+	go func() {
+		_, _, _ = dropped.ReadMessage()
+		close(closed)
+	}()
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		select {
+		case <-closed:
+			return true
+		default:
+			return false
+		}
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, c.WriteMessage(TextMessage, []byte("still open")))
+	_, p, err := conn.ReadMessage()
+	require.NoError(t, err)
+	assert.Equal(t, "still open", string(p))
+	require.NoError(t, c.Close())
+}
+
+// The Close that WriteControl starts reads on a goroutine without a recover, so no handler may run on it.
+func TestControlHandlersOnlyRunForTheCallersReads(t *testing.T) {
+	ran := make(chan string, 2)
+	done := make(chan struct{})
+	app := setupTestApp(Config{}, func(c *Conn) {
+		defer c.Close()
+		c.SetPingHandler(func(string) error { ran <- "ping"; return nil })
+		c.SetPongHandler(func(string) error { ran <- "pong"; return nil })
+		_ = c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Now().Add(5*time.Second))
+		<-done
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	got := make(chan string, 1)
+	conn.SetPongHandler(func(p string) error { got <- p; return nil })
+	conn.SetCloseHandler(func(int, string) error { return nil })
+	require.NoError(t, conn.WriteMessage(websocket.PongMessage, nil))
+	require.NoError(t, conn.WriteMessage(websocket.PingMessage, []byte("p")))
+	_, _, err := conn.ReadMessage()
+	require.True(t, websocket.IsCloseError(err, websocket.CloseNormalClosure), "%v", err)
+	time.Sleep(50 * time.Millisecond)
+	close(done)
+	assert.Empty(t, ran)
+}
+
+func TestReadLimitCoversSkippedMessage(t *testing.T) {
+	got := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		defer c.Close()
+		c.SetReadLimit(1024)
+		_, _, err := c.NextReader()
+		require.NoError(t, err)
+		_, _, err = c.NextReader()
+		got <- err
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, make([]byte, 4096)))
+	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, nil))
+	require.ErrorIs(t, receive(t, got), ErrReadLimit)
+}
+
+func TestRepeatedReadOfFailedConnectionPanics(t *testing.T) {
+	got := make(chan any, 1)
+	app := setupTestApp(Config{RecoverHandler: func(*Conn) { got <- recover() }}, func(c *Conn) {
+		for range 10_000 {
+			_, _, _ = c.ReadMessage()
+		}
+	})
+	defer app.Shutdown()
+
+	require.NoError(t, dialTestApp(t).Close())
+	assert.NotNil(t, receive(t, got))
+}
+
+func TestCloseStuckBehindWriteClosesTheConnection(t *testing.T) {
+	got := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		go func() { got <- c.WriteMessage(BinaryMessage, make([]byte, 64<<20)) }()
+		time.Sleep(100 * time.Millisecond)
+		_ = c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Now().Add(100*time.Millisecond))
+		time.Sleep(time.Second)
+	})
+	defer app.Shutdown()
+
+	dialTestApp(t) // reads nothing
+	require.Error(t, receive(t, got))
+}

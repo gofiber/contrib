@@ -68,9 +68,6 @@ updates:
           opentelemetry-modules:
               patterns:
                   - "go.opentelemetry.io/**"
-          fasthttp-websocket-modules:
-              patterns:
-                  - "github.com/fasthttp/websocket/**"
           valyala-utils-modules:
               patterns:
                   - "github.com/valyala/bytebufferpool"
@@ -171,9 +168,6 @@ updates:
           opentelemetry-modules:
               patterns:
                   - "go.opentelemetry.io/**"
-          fasthttp-websocket-modules:
-              patterns:
-                  - "github.com/fasthttp/websocket/**"
           valyala-utils-modules:
               patterns:
                   - "github.com/valyala/bytebufferpool"
@@ -237,10 +231,6 @@ updates:
           # from open-policy-agent/opa#9116, which is merged upstream but not released yet.
           - dependency-name: "github.com/gobwas/glob"
             versions: [">= 1.0.0"]
-          # 1.21.0 breaks compression in fasthttp/websocket ("short write", fasthttp/websocket#52).
-          # Lift with contrib#2916, which moves websocket and socketio off that package.
-          - dependency-name: "github.com/klauspost/compress"
-            versions: [">= 1.21.0"]
       directories:
           - "/v3/s*"
           - "/v3/t*"
@@ -280,9 +270,6 @@ updates:
           opentelemetry-modules:
               patterns:
                   - "go.opentelemetry.io/**"
-          fasthttp-websocket-modules:
-              patterns:
-                  - "github.com/fasthttp/websocket/**"
           valyala-utils-modules:
               patterns:
                   - "github.com/valyala/bytebufferpool"

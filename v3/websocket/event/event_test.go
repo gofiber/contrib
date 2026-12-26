@@ -17,10 +17,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/fasthttp/websocket"
 	fws "github.com/gofiber/contrib/v3/websocket"
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -689,12 +689,13 @@ func TestPingIsSentAtInterval(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 
 	pings := make(chan struct{}, 4)
-	conn.SetPingHandler(func(_ string) error {
+	// Answered as gorilla's default handler does: the server keeps one ping in flight.
+	conn.SetPingHandler(func(data string) error {
 		select {
 		case pings <- struct{}{}:
 		default:
 		}
-		return nil
+		return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
 	})
 
 	go func() {
