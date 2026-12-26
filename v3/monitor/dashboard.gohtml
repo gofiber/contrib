@@ -1717,7 +1717,7 @@
           Object.assign(result, { known: true }, check.judge(sample, last));
         } else if (value === null) {
           // Warnings and checks that need several readings in a row tolerate missing values.
-          if (last && last.known && (kept || last.missed + 1 < check.streak) && !sample.gap) result = { ...last, own: 0, level: kept, missed: last.missed + 1 };
+          if (last && last.known && (kept || (last.missed + 1 < check.streak && !sample.gap))) result = { ...last, own: 0, level: kept, missed: last.missed + 1 };
           else result.pending = isFirst(sample);
         }
         result.peak = result.level ? Math.max(result.level, last ? last.peak : 0) : 0;
