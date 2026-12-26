@@ -1572,7 +1572,8 @@
         // Another page has read this process in between, but it is not certain that
         // both readings are from the same process. The rates cover at least one refresh.
         const share = shareOfErrors(sample);
-        const total = share === null ? 0 : requestRate(sample) * REFRESH_MS / 1000;
+        // Requests can end without a new one, but a share means at least one response.
+        const total = share === null ? 0 : Math.max(1, requestRate(sample) * REFRESH_MS / 1000);
         covers = { start: origin.time, exact: false, total, failed: total * share / 100 };
       }
       covers.share = covers.total > 0 ? covers.failed / covers.total * 100 : null;
@@ -1592,8 +1593,8 @@
     }
 
     /*
-      Checks the last minute. If a single reading is critical, this checks the time
-      since that reading instead, for up to a minute. Incidents then show at once
+      Checks the last minute. If a single reading is critical, this also checks the
+      time since that reading, and the worse result counts. Incidents then show at once
       and fade out after they end, and a share close to a limit does not flip the
       header with every reading. For the same reason a level clears only when the
       share is a fifth below its limit.
@@ -1605,12 +1606,10 @@
       const counted = inside.length || !severalProcesses() ? inside : known;
       if (!counted.length) return { value: null, level: 0, back: 1, known: false, pending: true };
 
-      let result = sumOf(counted);
-      const sudden = counted.findIndex(({ covers }) => errorLevel(covers.share, covers.failed) === 2);
-      if (sudden > 0) {
-        const since = sumOf(counted.slice(sudden));
-        if (since.level && since.level >= result.level) result = since;
-      }
+      // The time since every critical reading counts, or an older one would hide a new one.
+      const since = counted.slice(1).flatMap((other, index) =>
+        errorLevel(other.covers.share, other.covers.failed) === 2 ? [sumOf(counted.slice(index + 1))] : []);
+      const result = [...since.filter(({ level }) => level), sumOf(counted)].reduce((worst, next) => next.level > worst.level ? next : worst);
       if (last && !sample.gap) result.level = Math.max(result.level, Math.min(last.level, errorLevel(result.value / .8, result.failed)));
       const covered = Math.abs(sample.time - result.start);
       const full = covered >= .9 * SPAN_MS && covered <= REACH_MS;
@@ -1709,16 +1708,16 @@
         // A value that hovers around a limit would flip the header with every
         // reading, so a level lasts until the value has stayed below it for a while.
         const recent = samples.filter((other) => other.checks && isRecent(other.time, sample.time)).map((other) => other.checks[index].own);
-        const kept = last && value !== null ? Math.min(last.level, Math.max(own, ...recent)) : 0;
+        const kept = last ? Math.min(last.level, Math.max(own, ...recent)) : 0;
         let result = {
-          value, own, streak, level: Math.max(streak >= check.streak ? own : 0, kept), back: check.streak, rest: 0,
+          value, own, streak, level: value === null ? 0 : Math.max(streak >= check.streak ? own : 0, kept), back: check.streak, rest: 0,
           missed: 0, known: value !== null, pending: false
         };
         if (check.judge) {
           Object.assign(result, { known: true }, check.judge(sample, last));
         } else if (value === null) {
-          // Checks that need several readings in a row tolerate a missing value.
-          if (last && last.known && last.missed + 1 < check.streak && !sample.gap) result = { ...last, own: 0, missed: last.missed + 1 };
+          // Warnings and checks that need several readings in a row tolerate missing values.
+          if (last && last.known && (kept || last.missed + 1 < check.streak) && !sample.gap) result = { ...last, own: 0, level: kept, missed: last.missed + 1 };
           else result.pending = isFirst(sample);
         }
         result.peak = result.level ? Math.max(result.level, last ? last.peak : 0) : 0;
@@ -2534,7 +2533,7 @@
         use.setAttribute("href", "#icon-" + (known || result.known || result.pending ? level : "unknown"));
         setText(name, check.name + (result.label ? ", " + result.label : ""));
         setText(count, result.pending ? "needs an earlier reading" : result.total ? countOf(result) : result.total === 0 ? "no responses" : "");
-        show(value, maybe(result.value, check.format || formatPercent));
+        show(value, result.missed ? null : maybe(result.value, check.format || formatPercent));
         const crossed = formatRound(check.limits[Math.max(0, result.level - 1)]);
         setText(limit, !known ? "" : check.aside ? check.aside(result) :
           result.level && result.value >= check.limits[result.level - 1] ? "over " + crossed :
