@@ -15,7 +15,9 @@ in-process heartbeat history and serves a lightweight status page.
 
 ## Preview
 
-![Uptime dashboard preview](https://raw.githubusercontent.com/gofurry/images/refs/heads/main/github/uptime/preview.png)
+![Uptime dashboard, light theme](https://raw.githubusercontent.com/gofiber/contrib/main/v3/uptime/screenshots/dashboard-light.png)
+
+![Uptime dashboard, dark theme](https://raw.githubusercontent.com/gofiber/contrib/main/v3/uptime/screenshots/dashboard-dark.png)
 
 ## Install
 
@@ -323,39 +325,130 @@ dashboards.
 The built-in dashboard polls that endpoint every `SampleInterval`, but no more
 often than every 10 seconds. It stops polling while its browser tab is hidden
 and refreshes as soon as the tab is visible again, so a forgotten tab does not
-keep reading the backing store. A request that fails, or takes longer than the
-polling interval and is aborted, marks the dashboard `STALE` while the last
-successful snapshot stays on screen. `ERROR` means the API reported a storage
-problem. Screen readers are told when the `LIVE`, `STALE`, or `ERROR` state
-changes, but not on every refresh.
+keep reading the backing store.
 
-## Service insights
+The page shows `Updating` after a click on **Refresh**, and while it replaces
+results that are out of date, for example after the tab was hidden for a while.
+A request that fails, or is aborted after the polling interval or 30 seconds,
+whichever is shorter, marks the dashboard `Not updating` while the last
+successful snapshot stays on screen. If the server answers with `401`, `403`, or
+a sign-in page, a notice says that it refused the request and offers to reload
+the page. `Storage problem` means the API reported a `storage.status` other than
+`ok`. When results may be out of date, the headline is in the past tense and
+gives the time they are from.
 
-Each service card has an **Insights** button, collapsed by default. Expanding
-it shows four metrics and a daily availability trend for the same `DaysToShow`
-window as the existing uptime bars:
+Screen readers are told when the `Live`, `Not updating`, or `Storage problem`
+state changes, when a service goes down or comes back, and when a refresh that
+the visitor started is done, but not on every automatic refresh.
 
-- **Availability**: total up slots divided by total expected slots across valid
-  days, rather than an average of daily percentages.
-- **Downtime**: the sum of the daily estimated downtime.
-- **Affected days**: valid days with at least one missed expected slot.
-- **Stable streak**: consecutive perfect days backward from the newest valid
-  day, including today when every completed expected slot so far is up. Newest
-  no-data days are skipped; an internal no-data gap or imperfect day stops the
-  streak. `N+ days` means it reaches the window boundary and the service existed
-  before that window, so the streak may be longer.
+## Dashboard
 
-Days without data or expected slots do not contribute to the metrics and are
-not treated as downtime. With no valid days, all four metrics display `—`, and
-the trend displays `No data`. Missing days create gaps in the trend.
+The page opens with a headline that says whether anything is down, which
+services, and since when. Below it, each service shows its state, uptime,
+estimated downtime, last heartbeat, and daily history. Services that are down
+come first. Pointing at a day, tapping it, or moving to it with the arrow keys
+shows its figures and marks the same day on every other service.
 
-Expanded cards stay expanded across automatic refreshes; reloading the page
-collapses them again. Charts are rendered only while expanded. The trend uses
-native SVG and Vanilla JavaScript, with zero additional dependencies, storage
-queries, or persistent data. Existing daily bars remain keyboard accessible.
-The trend's gridlines use round percentages, it exposes its latest and lowest
-values to assistive technologies, and on touch screens a tap or horizontal drag
-on it shows a day's values.
+With two or more services, the list can be filtered to those that are down or
+had downtime. With eight or more, it can also be searched and sorted.
+
+### Layouts
+
+`UI.Layout` selects the layout that opens first. Every layout shows the same
+data.
+
+| Value | Constant | Design |
+|:--|:--|:--|
+| `lines` | `uptime.LayoutLines` | One timeline for all services, followed by a row for each. Days with downtime drop below the line, and worse days drop further. This is the default. |
+| `bars` | `uptime.LayoutBars` | One bar per day for each service, across the full page width. |
+| `calendar` | `uptime.LayoutCalendar` | A card for each service with a dated month calendar. |
+| `table` | `uptime.LayoutTable` | A compact table, with the headline and filters in a side panel. It suits a long list of services. |
+| `classic` | `uptime.LayoutClassic` | The original design of this page: a framed card for each service, with one square per day. |
+
+A switch on the page lets visitors choose another layout for themselves. Set
+`DisableLayoutSwitch` to hide it and show `UI.Layout` to everyone:
+
+```go
+app.Use(uptime.New(uptime.Config{
+	App:       app,
+	Store:     store,
+	ServiceID: "api",
+	UI: uptime.UIConfig{
+		Layout:              uptime.LayoutCalendar,
+		DisableLayoutSwitch: true,
+	},
+}))
+```
+
+The pictures at the top of this page show `lines`. These are the other layouts
+with the same data:
+
+#### Bars
+
+![Uptime dashboard, Bars layout](https://raw.githubusercontent.com/gofiber/contrib/main/v3/uptime/screenshots/dashboard-bars.png)
+
+#### Calendar
+
+![Uptime dashboard, Calendar layout](https://raw.githubusercontent.com/gofiber/contrib/main/v3/uptime/screenshots/dashboard-calendar.png)
+
+#### Table
+
+![Uptime dashboard, Table layout](https://raw.githubusercontent.com/gofiber/contrib/main/v3/uptime/screenshots/dashboard-table.png)
+
+#### Classic
+
+![Uptime dashboard, Classic layout](https://raw.githubusercontent.com/gofiber/contrib/main/v3/uptime/screenshots/dashboard-classic.png)
+
+### Light and dark
+
+The page follows the visitor's system setting until they pick light or dark.
+Their theme and layout are stored in their own browser, in `localStorage` under
+`uptime:theme` and `uptime:layout`, as long as they differ from the default. The
+page never sends them to the server.
+
+### Without JavaScript
+
+If JavaScript is turned off or blocked, or the browser is too old for the page's
+script, visitors get a plain table of each service's state, uptime, estimated
+downtime, and last heartbeat. Services that are down come first. The text above
+the table names them and reports any storage problem.
+
+The page's styles and scripts are inline, so an application that sends a
+`Content-Security-Policy` has to allow them on this route. The strictest policy
+that works with the default favicon is:
+
+```text
+default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:
+```
+
+## Service details
+
+Selecting a service opens a chart of its uptime by day, a table of its days, and
+these figures, all for the same `DaysToShow` window as the history:
+
+- **Uptime**: total up slots divided by total expected slots across valid days,
+  rather than an average of daily percentages. It is rounded down, so only a
+  perfect record reads `100%`.
+- **Checks passed**: the same two totals as counts.
+- **Estimated downtime**: the sum of the daily estimated downtime.
+- **Days with downtime**: valid days with at least one missed expected slot.
+- **Days in a row without downtime**: consecutive perfect days backward from the
+  newest valid day, including today when every completed expected slot so far is
+  up. Newest no-data days are skipped; an internal no-data gap or imperfect day
+  stops the count. `N+` means it reaches the window boundary and the service
+  existed before that window, so the run may be longer.
+
+Days without data or expected slots do not contribute to these figures and are
+not treated as downtime. With no valid days, the figures read `No data`. The
+chart needs at least two valid days, and missing days create gaps in it.
+
+Open services stay open across automatic refreshes. The page address points to
+the last one opened, so it can be copied as a link to that service. Reloading
+the page closes the others. Charts are rendered only while a service is open.
+They use native SVG and Vanilla JavaScript, with zero additional dependencies,
+storage queries, or persistent data. The chart's gridlines use round
+percentages, it exposes its latest and lowest values to assistive technologies,
+and on touch screens a tap or horizontal drag on it shows a day's values.
 
 Each service in the status JSON also includes a `summary` object with
 `has_data`, `availability_rate`, `estimated_downtime_seconds`, `affected_days`,
@@ -399,7 +492,7 @@ remote host, so a same-origin URL is preferred for private deployments.
 | OnProbeResult | `func(context.Context, uptime.ProbeResult)` | Optional callback for completed endpoint probes. Requires `Endpoints`. See [Probe result hook](#probe-result-hook). | `nil` |
 | SampleInterval | `time.Duration` | Heartbeat interval. | `3 * time.Second` |
 | RetentionDays | `int` | Days to retain daily history; zero uses the default, negative values are invalid. Redis requires at most `106750` days to fit its expiry backstop in `time.Duration`; custom `Storage` has no Redis-specific limit. | `90` |
-| DaysToShow | `int` | Number of days shown in snapshots and dashboard. | `30` |
+| DaysToShow | `int` | Number of days shown in snapshots and dashboard, at most `RetentionDays`. | `30` |
 | Timezone | `*time.Location` | Timezone for day and slot boundaries. | `time.Local` |
 | NodeID | `int64` | Optional node value used for generated instance IDs. | `0` |
 | InstanceID | `int64` | Explicit process instance ID. | Generated |
@@ -407,7 +500,7 @@ remote host, so a same-origin URL is preferred for private deployments.
 | Store | `*fiberredis.Storage` | Fiber Redis storage instance from `github.com/gofiber/storage/redis/v3`. | Required unless `Storage` is set. |
 | Storage | `storage.Store` | Custom uptime storage backend. | Required unless `Store` is set. |
 | StorageKeyPrefix | `string` | Prefix for uptime Redis keys. Applies only when `Store` is used. | `"fiber:uptime"` |
-| UI | `uptime.UIConfig` | Dashboard copy, favicon, and thresholds. `FaviconURL` accepts a root-relative path or absolute HTTP(S) URL. Threshold values are configurable in `(0, 1]`; zero uses the defaults. | Embedded favicon, light English UI, green at `99.9%`, yellow at `99%` |
+| UI | `uptime.UIConfig` | Dashboard copy, favicon, [layout](#layouts), and thresholds. `FaviconURL` accepts a root-relative path or absolute HTTP(S) URL. `Layout` is `lines`, `bars`, `calendar`, `table`, or `classic`; `DisableLayoutSwitch` hides the switch. Threshold values are configurable in `(0, 1]`; zero uses the defaults. | Embedded favicon, English UI, `lines` layout with the switch, green at `99.9%`, yellow at `99%` |
 
 ### EndpointConfig
 
@@ -446,13 +539,31 @@ tickers owned by the uptime runtime.
 ## Performance notes
 
 Store writes and endpoint probes happen on background tickers, not on every
-business request. Status requests read the backing store to build the response.
-Use Fiber's cache middleware if the dashboard or JSON API should be cached.
+business request. The dashboard and JSON API answer from the shared
+[snapshot](#snapshots-and-custom-ui), so reads from the backing store do not grow
+with the number of visitors.
+
+Each response holds the full history of every service, about 220 KB of JSON for
+42 services over 30 days, and an open dashboard requests it with every poll.
+Fiber's compress middleware reduces that to about 10 KB. Register it before the
+uptime middleware, for the whole application or only for this path:
+
+```go
+app.Use("/uptime", compress.New())
+app.Use(uptime.New(uptime.Config{
+	App:       app,
+	Store:     store,
+	ServiceID: "api",
+}))
+```
+
+Both routes send `Cache-Control: no-store`, so Fiber's cache middleware and
+shared caches do not store their responses.
 
 ## Concurrency safety
 
-Uptime middleware instances are safe for concurrent use after construction. The snapshot
-payload is built from fresh store reads. Redis commands are issued through the
+Uptime middleware instances are safe for concurrent use after construction.
+Concurrent requests share one snapshot. Redis commands are issued through the
 Fiber Redis storage connection and are safe for concurrent use by the background
 recorder and Fiber handlers.
 
