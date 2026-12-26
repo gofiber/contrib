@@ -71,6 +71,10 @@ app.Use(swaggerui.New(cfg))
 ```
 
 Use program data for Swagger content:
+
+When `FileContent` contains YAML and `FilePath` is omitted, the spec is still
+served at `/swagger.json` with the `application/yaml` content type.
+
 ```go
 cfg := swaggerui.Config{
     BasePath:    "/",
