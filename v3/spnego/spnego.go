@@ -2,104 +2,31 @@ package spnego
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3"
 	flog "github.com/gofiber/fiber/v3/log"
-	"github.com/jcmturner/goidentity/v6"
-	"github.com/jcmturner/gokrb5/v8/service"
-	"github.com/jcmturner/gokrb5/v8/spnego"
+	"github.com/jcmturner/gokrb5/v8/credentials"
+	"github.com/jcmturner/gokrb5/v8/keytab"
+	"github.com/jcmturner/gokrb5/v8/types"
 )
 
-// The WWW-Authenticate values gokrb5 v8.4.4 sets, mirroring unexported
-// constants in its spnego/http.go. Re-check these when upgrading gokrb5.
 const (
-	spnegoContinueNeeded = "Negotiate oRQwEqADCgEBoQsGCSqGSIb3EgECAg=="
-	spnegoRejected       = "Negotiate oQcwBaADCgEC"
-	spnegoBareChallenge  = "Negotiate"
-	spnegoAccepted       = "Negotiate oRQwEqADCgEAoQsGCSqGSIb3EgECAg=="
+	// unauthorizedBody is the body of every 401 from gokrb5's handler.
+	unauthorizedBody = "Unauthorised.\n\n"
+	forbiddenBody    = "Forbidden.\n\n"
 )
-
-// Matched in requestForSPNEGO so it stores the constant rather than a view into
-// fasthttp's pooled buffer, without allocating a copy.
-const (
-	schemeHTTP  = "http"
-	schemeHTTPS = "https"
-
-	protocolHTTP11 = "HTTP/1.1"
-	protocolHTTP10 = "HTTP/1.0"
-)
-
-// isSPNEGOOutcome reports whether gokrb5 wrote this WWW-Authenticate value.
-// Exact, not by scheme: a session manager holds the same writer.
-func isSPNEGOOutcome(value string) bool {
-	switch value {
-	case spnegoBareChallenge, spnegoContinueNeeded, spnegoRejected, spnegoAccepted:
-		return true
-	default:
-		return false
-	}
-}
-
-// sessionManagerProbe learns a failed New from the error it returned, rather
-// than from a response header the manager itself could have written.
-type sessionManagerProbe struct {
-	delegate   service.SessionMgr
-	signalLost logThrottle
-}
-
-func (p *sessionManagerProbe) New(w http.ResponseWriter, r *http.Request, k string, v []byte) error {
-	err := p.delegate.New(w, r, k, v)
-	if err != nil {
-		if reason := recordSessionFailure(w); reason != "" {
-			// Not fatal, but it is the hole this probe closed. Throttled: it fires
-			// per request for as long as the session store stays down.
-			p.signalLost.do(func() {
-				flog.Errorf("spnego: session failure could not be recorded: %s (writer %T); "+
-					"a session manager that writes a Negotiate header before failing may now "+
-					"be misread as authenticated", reason, w)
-			})
-		}
-	}
-	return err //nolint:wrapcheck // gokrb5 inspects only whether this is nil
-}
-
-// recordSessionFailure marks the recorder, reporting why it could not. Unwraps
-// along the way, as http.ResponseController does.
-func recordSessionFailure(w http.ResponseWriter) string {
-	// Bounded: a writer whose Unwrap returns itself would hang the request.
-	for unwraps := 0; ; unwraps++ {
-		if recorder, ok := w.(*responseRecorder); ok {
-			recorder.sessionFailed = true
-			return ""
-		}
-		if unwraps == maxResponseWriterUnwraps {
-			return "the response writer chain either nests deeper than the unwrap limit or loops"
-		}
-		wrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
-		if !ok {
-			return "gokrb5 replaced the response writer"
-		}
-		w = wrapper.Unwrap()
-	}
-}
-
-const maxResponseWriterUnwraps = 8
-
-func (p *sessionManagerProbe) Get(r *http.Request, k string) ([]byte, error) {
-	return p.delegate.Get(r, k) //nolint:wrapcheck // passed through to gokrb5 untouched
-}
 
 // loggedBodyLimit bounds text this package did not write. Not a redaction —
 // readAll drops gokrb5's parse errors rather than capping them.
@@ -124,25 +51,6 @@ func quoteForLog(body []byte) string {
 	}
 	return strconv.Quote(string(kept)) +
 		fmt.Sprintf(" (+%d bytes)", len(trimmed)-len(kept))
-}
-
-// serveSPNEGO runs gokrb5's handler, turning a panic out of it into an error.
-// Only gokrb5's frames: the chain runs later, so its panics still propagate.
-func serveSPNEGO(handler http.Handler, recorder *responseRecorder, req *http.Request) (failure error) {
-	defer func() {
-		if p := recover(); p != nil {
-			failure = fmt.Errorf("%w: gokrb5 panicked: %s",
-				ErrSPNEGOHandlerFailed, quoteForLog(fmt.Appendf(nil, "%v", p)))
-		}
-	}()
-	handler.ServeHTTP(recorder, req)
-	return nil
-}
-
-// isRejection reports a refusal rather than a leg of an ongoing negotiation.
-// Only a refusal reaches Config.Unauthorized.
-func isRejection(headers http.Header) bool {
-	return headers.Get(fiber.HeaderWWWAuthenticate) == spnegoRejected
 }
 
 // nowOr reports fn's time, or the wall clock when fn is nil (a test's seam).
@@ -188,6 +96,37 @@ func (t *logThrottle) claimWindow(now time.Time) bool {
 	return true
 }
 
+// fault is a failure of this service: one of the package's sentinel errors and its cause.
+type fault struct{ kind, cause error }
+
+func (f *fault) Error() string { return f.kind.Error() + ": " + f.cause.Error() }
+
+func (f *fault) Unwrap() []error { return []error{f.kind, f.cause} }
+
+// foreign wraps an error from the application, which may panic when asked for its text, for
+// example because it is a nil pointer inside an interface. Fiber calls an ErrorHandler outside
+// of its recover middleware, so such a panic would end the process.
+type foreign struct{ error }
+
+func (f foreign) Error() (text string) {
+	defer func() {
+		if recover() != nil {
+			text = fmt.Sprintf("%T without a text", f.error)
+		}
+	}()
+	return f.error.Error()
+}
+
+func (f foreign) Is(target error) (is bool) {
+	defer func() { _ = recover() }()
+	return errors.Is(f.error, target)
+}
+
+func (f foreign) As(target any) (as bool) {
+	defer func() { _ = recover() }()
+	return errors.As(f.error, target)
+}
+
 // clientSafeError keeps the cause matchable by errors.Is while showing a fixed
 // message. Is and not Unwrap: an exposed chain lets a *fiber.Error set status.
 type clientSafeError struct{ cause error }
@@ -196,200 +135,119 @@ func (e *clientSafeError) Error() string { return "Internal Server Error" }
 
 func (e *clientSafeError) Is(target error) bool { return errors.Is(e.cause, target) }
 
-// responseRecorder captures what the SPNEGO handler writes, so the outcome can
-// be inspected before anything is replayed onto the Fiber response.
-type responseRecorder struct {
-	headers http.Header
-	status  int
-	body    bytes.Buffer
-	// Set by sessionManagerProbe: the one failure known as a fact.
-	sessionFailed bool
-	// Set by the inner handler. Fields, not captured locals, which would force
-	// both to the heap on every request.
-	authenticated bool
-	identity      goidentity.Identity
-}
-
-func (r *responseRecorder) Header() http.Header {
-	if r.headers == nil {
-		r.headers = make(http.Header)
-	}
-	return r.headers
-}
-
-func (r *responseRecorder) WriteHeader(status int) {
-	if r.status == 0 {
-		r.status = status
-	}
-}
-
-// Flush exists so a session manager asserting w.(http.Flusher) does not panic.
-// Nothing is sent: the response must be seen whole before it is classified.
-func (r *responseRecorder) Flush() {
-	if r.status == 0 {
-		r.status = http.StatusOK
-	}
-}
-
-func (r *responseRecorder) Write(b []byte) (int, error) {
-	if r.status == 0 {
-		r.status = http.StatusOK
-	}
-	return r.body.Write(b) //nolint:wrapcheck // bytes.Buffer.Write never fails
-}
-
-// copyHeadersTo replays the recorded headers, which SPNEGO sets on success too.
-// Ranged directly to skip allocating the map; Add, since a header may repeat.
-func (r *responseRecorder) copyHeadersTo(ctx fiber.Ctx) {
-	for key, values := range r.headers {
-		for _, value := range values {
-			ctx.Response().Header.Add(key, value)
-		}
-	}
-}
-
-// discardLogger is what gokrb5 gets when logging is off. Not nil: GetPACType
-// calls Printf unchecked, and a nil *log.Logger panics there.
-var discardLogger = log.New(io.Discard, "", 0)
-
-// resolveLogger picks gokrb5's logger, falling back to one that discards.
-// fiberLogger is nil unless Fiber's registered logger is a *log.Logger.
+// resolveLogger returns the logger for the diagnostics, or nil. fiberLogger is nil unless
+// Fiber's registered logger is a *log.Logger.
 func resolveLogger(cfg Config, fiberLogger flog.AllLogger[*log.Logger]) *log.Logger {
-	if cfg.Log != nil {
+	if cfg.Log != nil || !cfg.UseFiberLogger || fiberLogger == nil {
 		return cfg.Log
-	}
-	if !cfg.UseFiberLogger || fiberLogger == nil {
-		return discardLogger
 	}
 	return fiberLogger.Logger()
 }
 
-// requestForSPNEGO builds the net/http request gokrb5 inspects, avoiding
-// adaptor.ConvertRequest. v8.4.4 reads only Authorization and RemoteAddr.
+func newAcceptor(cfg Config, replays *replayMemory) *acceptor {
+	if cfg.StrictCompliance {
+		cfg.StrictReplayProtection, cfg.RequireAES, cfg.OptionalChannelBinding = true, true, false
+	}
+	// Copied, so that nobody can change the lists of a running server.
+	cfg.AllowedRealms = slices.Clone(cfg.AllowedRealms)
+	cfg.TransitedRealms = slices.Clone(cfg.TransitedRealms)
+	cfg.Log = resolveLogger(cfg, flog.DefaultLogger[*log.Logger]())
+	a := &acceptor{
+		cfg:      cfg,
+		skew:     min(cmp.Or(cfg.MaxClockSkew, defaultClockSkew), maxClockSkew),
+		replays:  replays,
+		openings: recent[connection, opening]{limit: maxPending},
+		unsigned: recent[connection, unsigned]{limit: maxTickets},
+		tickets:  recent[ticketID, *ticket]{limit: maxTickets},
+	}
+	if cfg.KeytabPrincipal != "" && cfg.KeytabPrincipal != "*" {
+		principal, _ := types.ParseSPNString(cfg.KeytabPrincipal)
+		a.principal = &principal
+	}
+	replays.cover(a.skew, cfg.ReplayCache != nil)
+	return a
+}
+
+// authenticate finds out who sent a request, from its session or its credentials. If the
+// keytab could not be loaded, for the reason in lost, it lets nobody in.
 //
-// Strings out of fasthttp's pooled buffer are copied only when a manager can
-// outlive it — a Kerberos header runs to kilobytes.
-func requestForSPNEGO(ctx fiber.Ctx, forSessionManager bool) *http.Request {
-	fasthttpCtx := ctx.RequestCtx()
-	header := make(http.Header, 2)
-	if auth := ctx.Get(fiber.HeaderAuthorization); auth != "" {
-		if forSessionManager {
-			auth = strings.Clone(auth)
+// Credentials are validated even if there is a session. They count as used afterwards, and the
+// client may be waiting for the server to prove its identity.
+//
+// A panic becomes a fault. fasthttp would let it end the process, and anyone can send the
+// tokens that are decoded here.
+func (a *acceptor) authenticate(ctx fiber.Ctx, kt *keytab.Keytab, lost *fault) (v verdict, failure *fault) {
+	defer func() {
+		if p := recover(); p != nil {
+			v, failure = verdict{}, &fault{kind: ErrSPNEGOHandlerFailed, cause: fmt.Errorf("panic: %v", p)}
 		}
-		header.Set(fiber.HeaderAuthorization, auth)
+	}()
+	attempt := attempt{acceptor: a, ctx: ctx, keytab: kt, lost: lost}
+	var req *http.Request
+	var session *credentials.Credentials
+	if a.cfg.SessionManager != nil && lost == nil {
+		req = sessionRequest(ctx)
+		session = attempt.resume(req)
 	}
-	// Rebuilt from the parsed cookies: fasthttp's Peek returns only the first
-	// Cookie line, so a session cookie on a later one would go missing.
-	if forSessionManager {
-		var cookies strings.Builder
-		for key, value := range fasthttpCtx.Request.Header.Cookies() {
-			// fasthttp parses "Cookie: flag" and "Cookie: =sneaky" alike as an empty
-			// key. Neither is lookupable by name, so forwarding either misleads.
-			if len(key) == 0 {
-				continue
-			}
-			// After the skip, or a dropped cookie leaves an empty element behind.
-			if cookies.Len() > 0 {
-				cookies.WriteString("; ")
-			}
-			cookies.Write(key)
-			cookies.WriteByte('=')
-			cookies.Write(value)
-		}
-		if cookies.Len() > 0 {
-			header.Set(fiber.HeaderCookie, cookies.String())
-		}
+	// Read the clock after the session store, which may have taken long.
+	attempt.before, attempt.now = time.Now(), time.Now()
+	if v, failure = attempt.judge(); failure != nil {
+		return v, failure
 	}
-	// One allocation, not two: the URL stays per-request and writable.
-	var buf struct {
-		req http.Request
-		url url.URL
+	if lost != nil {
+		return verdict{}, lost
 	}
-	buf.req = http.Request{
-		// Not cloned: Fiber answers this from its own table of constants.
-		Method: ctx.Method(),
-		// Scheme at most. gokrb5 never reads the URL, and the path here is not
-		// faithfully reconstructible.
-		URL:    &buf.url,
-		Header: header,
-		// Not copied: net.Addr.String builds a new string every call.
-		RemoteAddr: fasthttpCtx.RemoteAddr().String(),
-		// net/http guarantees a non-nil Body, and a manager may well hold the
-		// usual "defer r.Body.Close()". Nothing to offer, so the empty one.
-		Body: http.NoBody,
+	if v.identity == nil {
+		if v.reason != nil && a.cfg.Log != nil { // the text takes time to format
+			a.trace(ctx, "%s - SPNEGO validation error: %s", printable(v.reason.Error()))
+		}
+		// By default a session is not affected by credentials that cannot be used. RFC 9110
+		// section 11.4 wants a 401 for them, which StrictCompliance sends.
+		if session == nil || a.cfg.StrictCompliance && (v.reason != nil || v.header != negotiateScheme) {
+			return v, nil
+		}
+		a.trace(ctx, "%s - SPNEGO request served under session %s", session.SessionID())
+		if !v.forbidden { // a forbidden client may be waiting for the answer
+			v.header = ""
+		}
+		return verdict{identity: session, header: v.header}, nil
 	}
-	req := &buf.req
-	// Host, protocol, scheme, TLS and the context are read only by a session
-	// manager, and each costs a copy, a header walk or an allocation.
-	if forSessionManager {
-		// Skipped when there is nothing to carry: Context() installs Background
-		// as a side effect that every later Locals lookup then scans past.
-		if requestCtx := ctx.Context(); requestCtx != nil && requestCtx != req.Context() {
-			req = req.WithContext(requestCtx)
-		}
-		// Host, not Hostname: net/http documents this as "host or host:port".
-		req.Host = strings.Clone(ctx.Host())
-		req.TLS = fasthttpCtx.TLSConnectionState()
-		// Each arm assigns its own constant, not the matched value: matching does
-		// not move a string's bytes out of the request buffer.
-		switch scheme := ctx.Scheme(); scheme {
-		case schemeHTTP:
-			req.URL.Scheme = schemeHTTP
-		case schemeHTTPS:
-			req.URL.Scheme = schemeHTTPS
-		default:
-			req.URL.Scheme = strings.Clone(scheme)
-		}
-		// Same shape and reason. Numbers stated alongside the string, so
-		// ProtoAtLeast and Proto never disagree; an unparsable version sets none.
-		switch proto := fasthttpCtx.Request.Header.Protocol(); string(proto) {
-		case protocolHTTP11:
-			req.Proto, req.ProtoMajor, req.ProtoMinor = protocolHTTP11, 1, 1
-		case protocolHTTP10:
-			req.Proto, req.ProtoMajor, req.ProtoMinor = protocolHTTP10, 1, 0
-		default:
-			parsed := string(proto)
-			if major, minor, ok := http.ParseHTTPVersion(parsed); ok {
-				req.Proto, req.ProtoMajor, req.ProtoMinor = parsed, major, minor
-			}
+	switch {
+	case session != nil && agree(session, v.identity):
+		v.identity = session
+		a.trace(ctx, "%s - SPNEGO request served under session %s", session.SessionID())
+	case req != nil:
+		if failure = attempt.startSession(req, v.identity); failure != nil {
+			return verdict{}, failure
 		}
 	}
-	return req
+	a.trace(ctx, "%s %s@%s - SPNEGO authentication succeeded", printableName(v.identity.UserName()), printableName(v.identity.Domain()))
+	return v, nil
 }
 
-// serviceSettings translates Config into gokrb5's options. Only fields the
-// caller set are passed on, so gokrb5's own defaults stand elsewhere.
-func serviceSettings(cfg Config) []func(*service.Settings) {
-	// Never nil — see discardLogger for the panic that would invite.
-	opts := make([]func(*service.Settings), 0, 6)
-	opts = append(opts, service.Logger(resolveLogger(cfg, flog.DefaultLogger[*log.Logger]())))
-	// service.SName is deliberately not wired up: the SPNEGO accept path never
-	// reads it, so it would promise a restriction that does nothing.
-	if cfg.KeytabPrincipal != "" {
-		opts = append(opts, service.KeytabPrincipal(cfg.KeytabPrincipal))
+// trace writes a line about a request to Config.Log, starting with the peer.
+func (a *acceptor) trace(ctx fiber.Ctx, format string, args ...any) {
+	if a.cfg.Log != nil {
+		a.cfg.Log.Printf(format, append([]any{printableName(ctx.RequestCtx().RemoteAddr().String())}, args...)...)
 	}
-	// Not observable today, but a gokrb5 reading zero as "no skew" would reject
-	// every ticket.
-	if cfg.MaxClockSkew > 0 {
-		opts = append(opts, service.MaxClockSkew(cfg.MaxClockSkew))
-	}
-	if cfg.DisablePACDecoding {
-		opts = append(opts, service.DecodePAC(false))
-	}
-	if cfg.RequireHostAddress {
-		opts = append(opts, service.RequireHostAddr(true))
-	}
-	if cfg.SessionManager != nil {
-		opts = append(opts, service.SessionManager(&sessionManagerProbe{delegate: cfg.SessionManager}))
-	}
-	// Every concurrent request shares this array; Clip turns an append by a
-	// future gokrb5 into a copy rather than a race.
-	return slices.Clip(opts)
 }
 
-// authenticate wraps a handler in SPNEGO acceptance. A variable so tests can
-// stub it; New captures it once, so a test cannot race a request in flight.
-var authenticate = spnego.SPNEGOKRB5Authenticate
+// printable quotes text with characters that a log would not show as they are.
+func printable(text string) string {
+	if !utf8.ValidString(text) || strings.ContainsFunc(text, func(r rune) bool { return !unicode.IsPrint(r) }) {
+		return strconv.Quote(text)
+	}
+	return text
+}
+
+// printableName also quotes a name that could be mistaken for more of the log line, or for a
+// quoted name.
+func printableName(name string) string {
+	if strings.ContainsAny(name, ` "`) {
+		return strconv.Quote(name)
+	}
+	return printable(name)
+}
 
 // New builds the SPNEGO middleware from a Config, returning a Fiber handler or
 // an error if the configuration is invalid.
@@ -401,11 +259,17 @@ func New(cfg Config) (fiber.Handler, error) {
 	if strings.Contains(cfg.KeytabPrincipal, "@") {
 		return nil, ErrConfigInvalidOfKeytabPrincipalRealm
 	}
+	if cfg.RequirePAC && cfg.DisablePACDecoding {
+		return nil, ErrConfigInvalidOfRequiredPAC
+	}
+	if cfg.StrictCompliance && cfg.ReplayCache == nil {
+		return nil, ErrConfigInvalidOfUnsharedReplayCache
+	}
 	keytabLookup := cfg.KeytabLookup
-	if keytabLookup == nil {
-		if !cfg.FallbackToSystemKeytab {
-			return nil, ErrConfigInvalidOfKeytabLookupFunctionRequired
-		}
+	if keytabLookup == nil && !cfg.FallbackToSystemKeytab && cfg.UserToUserKeys == nil {
+		return nil, ErrConfigInvalidOfKeytabLookupFunctionRequired
+	}
+	if keytabLookup == nil && cfg.FallbackToSystemKeytab {
 		var err error
 		if keytabLookup, err = NewSystemKeytabLookupFunc(); err != nil {
 			return nil, err
@@ -416,109 +280,76 @@ func New(cfg Config) (fiber.Handler, error) {
 			return nil, err
 		}
 	}
-	opts := serviceSettings(cfg)
-	// Without a manager, most of what requestForSPNEGO can build is unread.
-	forSessionManager := cfg.SessionManager != nil
-	// Captured at construction; see the note on authenticate.
-	acceptSPNEGO := authenticate
+	if cfg.ReplayCache == nil && fiber.IsChild() {
+		flog.Warn("spnego: a request captured on its way to one Prefork child can be sent again to another. Set ReplayCache to something they share.")
+	}
+	acceptor := newAcceptor(cfg, &processReplays)
 
 	// Throttled separately: one shared throttle would let a keytab line suppress
-	// a session-store line, and vice versa. A third lives on the probe.
-	lookupFailures := &logThrottle{}
-	handlerFailures := &logThrottle{}
-	// Return the middleware handler
+	// a session-store line, and vice versa.
+	throttles := map[error]*logThrottle{
+		ErrLookupKeytabFailed:   {},
+		ErrUserToUserKeysFailed: {},
+		ErrReplayCacheFailed:    {},
+		ErrSPNEGOHandlerFailed:  {},
+	}
 	return func(ctx fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(ctx) {
 			return ctx.Next()
 		}
-		// Look up the keytab
-		kt, err := keytabLookup()
-		if err == nil && kt == nil {
-			// gokrb5 dereferences the keytab while decrypting, so nil would panic
-			// on the first request carrying a well-formed AP-REQ.
-			err = errNilKeytab
+		var kt *keytab.Keytab
+		var lost *fault
+		if keytabLookup != nil {
+			var err error
+			if kt, err = keytabLookup(); err == nil && kt == nil {
+				err = errNilKeytab
+			}
+			if err != nil {
+				lost = &fault{kind: ErrLookupKeytabFailed, cause: err}
+			}
 		}
-		if err != nil {
-			// Built once: it is the returned error's cause as well as the log line.
-			failure := fmt.Errorf("%w: %w", ErrLookupKeytabFailed, err)
-			// Quoted: a caller's lookup may carry an upstream's text. Only the log
-			// line — OnError and the ErrorHandler get the error unchanged.
-			lookupFailures.do(func() {
-				flog.Errorf("spnego: %s: %s", ErrLookupKeytabFailed, quoteForLog([]byte(err.Error())))
+		result, failure := acceptor.authenticate(ctx, kt, lost)
+		if result.header != "" {
+			// Added, because another scheme's challenge may already be there.
+			ctx.Response().Header.Add(fiber.HeaderWWWAuthenticate, result.header)
+		}
+		if failure != nil {
+			failure = &fault{kind: failure.kind, cause: foreign{failure.cause}}
+			// The client does not learn the cause. The log and OnError do.
+			throttles[failure.kind].do(func() {
+				// Quoted, because the error of a lookup or a store can contain text from
+				// elsewhere.
+				flog.Errorf("spnego: %v: %s", failure.kind, quoteForLog([]byte(failure.cause.Error())))
 			})
 			if cfg.OnError != nil {
-				// The cause, not the wrapper: the hook is diagnostics.
 				cfg.OnError(ctx, failure)
 			}
 			return &clientSafeError{cause: failure}
 		}
-		req := requestForSPNEGO(ctx, forSessionManager)
-
-		recorder := &responseRecorder{}
-		// Records and returns without running the chain: gokrb5's stack is under
-		// the recover below, which must not swallow an application panic.
-		inner := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-			recorder.authenticated = true
-			recorder.identity = goidentity.FromHTTPRequestContext(r)
-		})
-
-		// gokrb5 evaluates MechTypes[0] before Verify rejects the mechanisms
-		// (spnego/spnego.go:78), so an empty sequence panics — with no credentials.
-		//
-		// Recovered, not pre-validated: that unchecked-index pattern recurs there.
-		// An internal failure, since nothing got far enough to judge the ticket.
-		if failure := serveSPNEGO(acceptSPNEGO(inner, kt, opts...), recorder, req); failure != nil {
-			handlerFailures.do(func() { flog.Errorf("spnego: %v", failure) })
-			if cfg.OnError != nil {
-				cfg.OnError(ctx, failure)
-			}
-			return &clientSafeError{cause: ErrSPNEGOHandlerFailed}
-		}
-		if recorder.authenticated {
-			// The client needs the accept-completed header to authenticate us.
-			recorder.copyHeadersTo(ctx)
-			SetAuthenticatedIdentityToContext(ctx, recorder.identity)
+		if result.identity != nil {
+			SetAuthenticatedIdentityToContext(ctx, result.identity)
 			// Before ctx.Next, so the hook is not ordered behind the whole chain.
 			if cfg.OnSuccess != nil {
-				cfg.OnSuccess(ctx, recorder.identity)
+				cfg.OnSuccess(ctx, result.identity)
 			}
 			return ctx.Next()
 		}
-		// Did not authenticate. sessionFailed decides where set; otherwise the
-		// header, since gokrb5 sets one of four on every outcome and none on error.
-		//
-		// The status decides nothing: the recorder keeps the first write, which a
-		// manager may own. Nothing is replayed — a phantom session cookie included.
-		if recorder.sessionFailed || !isSPNEGOOutcome(recorder.headers.Get(fiber.HeaderWWWAuthenticate)) {
-			// On demand and at most once: this runs per request during an outage,
-			// while the throttle silences all but one and OnError is usually nil.
-			//
-			// The status is what the handler wrote, zero included — the 401 below
-			// would describe a handler that wrote nothing as having answered.
-			describe := sync.OnceValue(func() error {
-				return fmt.Errorf("%w: status %d: %s", ErrSPNEGOHandlerFailed,
-					recorder.status, quoteForLog(recorder.body.Bytes()))
-			})
-			handlerFailures.do(func() { flog.Errorf("spnego: %v", describe()) })
-			if cfg.OnError != nil {
-				cfg.OnError(ctx, describe())
-			}
-			return &clientSafeError{cause: ErrSPNEGOHandlerFailed}
+		if result.reason != nil && cfg.OnReject != nil {
+			cfg.OnReject(ctx, result.reason)
 		}
-
-		// Replay SPNEGO's challenge. gokrb5 always writes a status alongside the
-		// header; 401 is the fallback, the only answer leaving negotiation open.
-		status := recorder.status
-		if status == 0 {
-			status = fiber.StatusUnauthorized
+		// RFC 9110 section 11.4 has valid but insufficient credentials answered with 403.
+		status, body := fiber.StatusUnauthorized, unauthorizedBody
+		if result.forbidden {
+			status, body = fiber.StatusForbidden, forbiddenBody
 		}
-		recorder.copyHeadersTo(ctx)
+		ctx.Set(fiber.HeaderContentType, "text/plain; charset=utf-8")
+		ctx.Set(fiber.HeaderXContentTypeOptions, "nosniff")
 		ctx.Status(status)
 		// Only a refusal reaches the caller's handler: clients renegotiate only
 		// when the challenge legs arrive untouched.
-		if cfg.Unauthorized != nil && isRejection(recorder.headers) {
+		if cfg.Unauthorized != nil && result.refused {
 			return cfg.Unauthorized(ctx)
 		}
-		return ctx.Send(recorder.body.Bytes()) //nolint:wrapcheck // Fiber's own error
+		return ctx.SendString(body) //nolint:wrapcheck // Fiber's own error
 	}, nil
 }
