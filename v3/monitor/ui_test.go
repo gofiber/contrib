@@ -315,6 +315,10 @@ func TestDashboardVerdictStaysWithinTheData(t *testing.T) {
 		`"before this window"`,
 		// A value that hovers around a limit does not flip the header.
 		`Math.min(last.level, Math.max(own, ...recent))`,
+		// A missing value does not clear a warning, not even after an interruption.
+		`last.known && (kept || (last.missed + 1 < check.streak && !sample.gap))`,
+		// An older burst of errors does not hide a new one.
+		`errorLevel(other.covers.share, other.covers.failed) === 2 ? [sumOf(counted.slice(index + 1))] : []`,
 		// A failed poll does not lower the level of an incident.
 		`Math.max(own, ...problems.map((problem) => problem.level))`,
 		// The page says how much history it keeps.
