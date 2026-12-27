@@ -42,11 +42,17 @@ func newClient(t testing.TB, set flags) *openfeature.Client {
 	return api.NewClient(shop)
 }
 
-// neverReady is a provider that never finishes starting.
-type neverReady struct{ openfeature.NoopProvider }
+// neverReady is a provider that does not finish starting before done is closed.
+type neverReady struct {
+	openfeature.NoopProvider
+	done <-chan struct{}
+}
 
-func (neverReady) Init(openfeature.EvaluationContext) error { select {} }
-func (neverReady) Shutdown()                                {}
+func (p neverReady) Init(openfeature.EvaluationContext) error {
+	<-p.done
+	return nil
+}
+func (neverReady) Shutdown() {}
 
 // spyClient keeps what RequireFlag hands to its client and, as an app's own client may, appends an option.
 type spyClient struct {
@@ -214,7 +220,7 @@ func TestAFlagHidesARoute(t *testing.T) {
 func TestWhatRequireFlagAnswers(t *testing.T) {
 	t.Parallel()
 	starting := isolated.NewAPI()
-	require.NoError(t, starting.SetProvider(t.Context(), neverReady{}))
+	require.NoError(t, starting.SetProvider(t.Context(), neverReady{done: t.Context().Done()}))
 	const page, closed, old, failed = "200 page", "404 Not Found", "200 old page", "503 Service Unavailable"
 	for want, clients := range map[[4]string]map[string]*openfeature.Client{
 		{page, page, page, page}:      {"on": newClient(t, flags{"beta": forAnn(true, true)})},
