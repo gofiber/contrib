@@ -699,7 +699,7 @@ The status and the headers of the rejection are already set when your handler ru
 
 A client that has proved who it is, but that `AllowedRealms`, `RequirePAC` or `CheckTicket` turns away, gets a `403` instead, as RFC 9110 recommends. Your handler runs for that response too. The authentication has succeeded, and the header, if there is one, says so.
 
-## Upgrading from v0.0.14 or earlier
+## Upgrading from v0.0.15 or earlier
 
 No exported name has been removed or has changed its type. `Config` has new fields, so a literal without field names no longer compiles. Check these points before you upgrade:
 
