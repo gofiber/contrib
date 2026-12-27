@@ -188,7 +188,7 @@ func New(config ...Config) fiber.Handler {
 	oauth2CallbackPath := path.Join(swaggerUIPath, "oauth2-callback")
 
 	// Serve the Swagger spec from memory
-	isYAML := errJSON != nil
+	isYAML := !json.Valid(rawSpec)
 	swaggerSpecHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, ".yaml") || strings.HasSuffix(r.URL.Path, ".yml") ||
 			(isYAML && strings.HasSuffix(r.URL.Path, ".json")) {

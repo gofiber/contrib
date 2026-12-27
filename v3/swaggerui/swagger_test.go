@@ -284,6 +284,16 @@ func TestNewWithFileContent(t *testing.T) {
 		require.Equal(t, swaggerYAML, body)
 	})
 
+	t.Run("JSON with a number beyond float64 stays JSON", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{FileContent: []byte(`{"swagger":"2.0","x-limit":1e400}`)}))
+
+		resp := performRequest("GET", "/swagger.json", app)
+		defer func() { require.NoError(t, resp.Body.Close()) }()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	})
+
 	t.Run("Endpoint check with only custom path", func(t *testing.T) {
 		app := fiber.New()
 
