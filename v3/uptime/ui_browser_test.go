@@ -722,6 +722,9 @@ func visitDashboard(t *testing.T, answer func(http.ResponseWriter, StatusRespons
 		}
 	}
 	if browser == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("no Chrome or Chromium in the CI image, so the dashboard would go untested")
+		}
 		t.Skip("no Chrome or Chromium to open the dashboard with")
 	}
 
@@ -799,6 +802,7 @@ addEventListener("unhandledrejection", (event) => pageErrors.push(String(event.r
 	command := exec.CommandContext(ctx, browser, "--headless", "--disable-gpu", "--no-sandbox", "--window-size=1280,900",
 		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=60000", "--dump-dom", server.URL)
 	command.Stderr = &logs
+	command.WaitDelay = 5 * time.Second // a helper of a killed browser may hold on to stderr
 	dom, err := command.Output()
 	if err != nil {
 		t.Fatalf("%s: %v\n%s", browser, err, logs.String())
