@@ -123,7 +123,7 @@ func TestCredentialsCountBesideASession(t *testing.T) {
 	var sessions []string
 	cfg := Config{
 		KeytabLookup: kdc.lookup,
-		ReplayCache:  &lossyReplays{},
+		Storage:      &lossyReplays{},
 		OnSuccess: func(_ fiber.Ctx, identity goidentity.Identity) {
 			sessions = append(sessions, identity.(*credentials.Credentials).SessionID())
 		},
@@ -194,7 +194,7 @@ func TestASessionDoesNotStandInForWhatIsLost(t *testing.T) {
 	send := protectedApp(t, Config{
 		KeytabLookup:   func() (*keytab.Keytab, error) { return kdc.keytab, lost },
 		SessionManager: &recordingSessionManager{},
-		ReplayCache:    replays,
+		Storage:        replays,
 		OnError:        func(_ fiber.Ctx, err error) { reported = err },
 	})
 	requireAccepted(t, send(kdc.forge(t).header), "alice@"+testRealm)
@@ -203,7 +203,7 @@ func TestASessionDoesNotStandInForWhatIsLost(t *testing.T) {
 	require.ErrorIs(t, reported, ErrLookupKeytabFailed)
 	lost, replays.fails = nil, errors.New("timeout")
 	require.Equal(t, fiber.StatusInternalServerError, send(kdc.forge(t).header).Response.StatusCode())
-	require.ErrorIs(t, reported, ErrReplayCacheFailed)
+	require.ErrorIs(t, reported, ErrStorageFailed)
 	requireAccepted(t, send(""), "alice@"+testRealm)
 }
 

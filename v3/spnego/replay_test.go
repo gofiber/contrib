@@ -54,14 +54,14 @@ func TestReplayMemoryRemembersWhileAnAuthenticatorIsGood(t *testing.T) {
 	require.True(t, memory.addAt(id, ctime, ctime))
 }
 
-// It also makes no difference which of them have a ReplayCache, or which one, because one
+// It also makes no difference which of them have a Storage, or which one, because one
 // cache does not know what is in the others.
-func TestTheProcessRemembersBesideAReplayCache(t *testing.T) {
+func TestTheProcessRemembersBesideAStorage(t *testing.T) {
 	kdc := newTestKDC(t, testEtype)
 	middlewares := map[string]func(string, ...func(*fasthttp.RequestCtx)) *fasthttp.RequestCtx{
 		"no cache":      protectedApp(t, Config{KeytabLookup: kdc.lookup}),
-		"a cache":       protectedApp(t, Config{KeytabLookup: kdc.lookup, ReplayCache: &sharedReplays{}}),
-		"another cache": protectedApp(t, Config{KeytabLookup: kdc.lookup, ReplayCache: &sharedReplays{}}),
+		"a cache":       protectedApp(t, Config{KeytabLookup: kdc.lookup, Storage: &sharedReplays{}}),
+		"another cache": protectedApp(t, Config{KeytabLookup: kdc.lookup, Storage: &sharedReplays{}}),
 	}
 	for first, one := range middlewares {
 		captured := kdc.forge(t).header
@@ -73,7 +73,7 @@ func TestTheProcessRemembersBesideAReplayCache(t *testing.T) {
 
 	// This lasts for as long as the request is valid.
 	replays, now := new(replayMemory), time.Now()
-	one, other := newAcceptor(Config{ReplayCache: &sharedReplays{}}, replays), newAcceptor(Config{ReplayCache: &sharedReplays{}}, replays)
+	one, other := newAcceptor(Config{Storage: &sharedReplays{}}, replays), newAcceptor(Config{Storage: &sharedReplays{}}, replays)
 	captured, later := kdc.madeAgo(t, now, 0), now.Add(defaultClockSkew-time.Second)
 	require.NoError(t, kdc.judgeAt(t, one, now, captured).reason)
 	require.NoError(t, kdc.judgeAt(t, other, later, kdc.madeAgo(t, later, 0)).reason)
@@ -149,47 +149,47 @@ func TestReplayMemoryLooksAtTheClockInTurn(t *testing.T) {
 	require.True(t, looked)
 }
 
-// sharedReplays is a ReplayCache like one that several servers share.
+// sharedReplays is a Storage like one that several servers share.
 type sharedReplays struct {
+	fiber.Storage
 	mu    sync.Mutex
-	seen  map[string]time.Time
-	last  time.Time // the last time it was asked to remember until
+	seen  map[string]int64
+	last  time.Duration // how long it was last asked to remember
 	ctx   context.Context
 	fails error
 }
 
-func (s *sharedReplays) Add(ctx context.Context, id string, until time.Time) (bool, error) {
+func (s *sharedReplays) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.fails != nil {
-		return false, s.fails
-	}
-	s.ctx, s.last = ctx, until
-	if _, ok := s.seen[id]; ok {
-		return false, nil
+		return 0, 0, s.fails
 	}
 	if s.seen == nil {
-		s.seen = make(map[string]time.Time)
+		s.seen = make(map[string]int64)
 	}
-	s.seen[id] = until
-	return true, nil
+	s.ctx, s.last = ctx, exp
+	s.seen[key] += delta
+	return s.seen[key], exp, nil
 }
 
-// expiringReplays is the store of the README's example. The server that adds an id chooses how
-// long to keep it, by its own clock.
+// expiringReplays forgets a record when its time is over, like the stores of gofiber/storage.
+// Like those, it never extends a record and refuses to keep one for no time.
 type expiringReplays struct {
+	fiber.Storage
 	now  time.Time
 	gone map[string]time.Time
-	// ahead is how far the clock of the calling server is ahead.
-	ahead time.Duration
 }
 
-func (s *expiringReplays) Add(_ context.Context, id string, until time.Time) (bool, error) {
-	if gone, held := s.gone[id]; held && s.now.Before(gone) {
-		return false, nil
+func (s *expiringReplays) IncrementWithContext(_ context.Context, key string, _ int64, exp time.Duration) (int64, time.Duration, error) {
+	if exp <= 0 {
+		return 0, 0, errors.New("increment needs a positive expiration")
 	}
-	s.gone[id] = s.now.Add(until.Sub(s.now.Add(s.ahead)))
-	return true, nil
+	if gone, held := s.gone[key]; held && s.now.Before(gone) {
+		return 2, gone.Sub(s.now), nil
+	}
+	s.gone[key] = s.now.Add(exp)
+	return 1, exp, nil
 }
 
 // RFC 4120 section 3.2.3: "If multiple servers [...] share a service principal [...], either
@@ -211,10 +211,10 @@ func TestServersShareAReplayCache(t *testing.T) {
 		"alike":                               {server{}, server{}, 11 * time.Minute},
 		"the first one is stricter":           {server{skew: time.Second}, server{}, 11 * time.Minute},
 		"the other one is":                    {server{}, server{skew: time.Second}, 11 * time.Minute},
-		"the other one is beside a wider one": {server{}, server{beside: &Config{MaxClockSkew: time.Hour, ReplayCache: &sharedReplays{}}}, 11 * time.Minute},
+		"the other one is beside a wider one": {server{}, server{beside: &Config{MaxClockSkew: time.Hour, Storage: &sharedReplays{}}}, 11 * time.Minute},
 		"above the default":                   {server{skew: 10 * time.Minute}, server{skew: 10 * time.Minute}, 21 * time.Minute},
-		"the first one is beside a wider one": {server{beside: &Config{MaxClockSkew: 20 * time.Minute, ReplayCache: &sharedReplays{}}}, server{skew: 20 * time.Minute}, 41 * time.Minute},
-		"that has no ReplayCache":             {server{beside: &Config{MaxClockSkew: time.Hour}}, server{}, 11 * time.Minute},
+		"the first one is beside a wider one": {server{beside: &Config{MaxClockSkew: 20 * time.Minute, Storage: &sharedReplays{}}}, server{skew: 20 * time.Minute}, 41 * time.Minute},
+		"that has no Storage":                 {server{beside: &Config{MaxClockSkew: time.Hour}}, server{}, 11 * time.Minute},
 		"the first one's clock is ahead":      {server{ahead: defaultClockSkew}, server{}, 11 * time.Minute},
 		"the other one's is":                  {server{ahead: -defaultClockSkew}, server{ahead: -2 * defaultClockSkew}, 11 * time.Minute},
 	} {
@@ -225,9 +225,9 @@ func TestServersShareAReplayCache(t *testing.T) {
 				newAcceptor(*by.beside, memory)
 			}
 			before := made.Add(looked + by.ahead)
-			store.now, store.ahead = made.Add(after), by.ahead
+			store.now = made.Add(after)
 			result, failure := kdc.judge(attempt{
-				acceptor: newAcceptor(Config{ReplayCache: store, MaxClockSkew: by.skew}, memory),
+				acceptor: newAcceptor(Config{Storage: store, MaxClockSkew: by.skew}, memory),
 				before:   before, now: before, nowFn: func() time.Time { return made.Add(after + by.ahead) },
 			}, header)
 			require.Nil(t, failure)
@@ -237,7 +237,7 @@ func TestServersShareAReplayCache(t *testing.T) {
 		require.NoError(t, judge(tc.first, captured, 0, 0), name)
 		accepted, kept := store.gone, tc.kept-tc.first.ahead
 		for id, gone := range accepted {
-			require.Regexp(t, "^[0-9a-f]{64}$", id)
+			require.Regexp(t, "^spnego-replay:[0-9a-f]{64}$", id)
 			require.Equal(t, kept, gone.Sub(made), name)
 		}
 		skew := cmp.Or(tc.other.skew, defaultClockSkew)
@@ -274,33 +274,33 @@ func TestServersShareAReplayCache(t *testing.T) {
 func TestRefusesWhatMayHaveBeenAcceptedBefore(t *testing.T) {
 	const always = -time.Hour
 	begun := time.Now()
-	complete := func() ReplayCache { return &lossyReplays{since: begun} }
+	complete := func() fiber.Storage { return &lossyReplays{since: begun} }
 	for name, tc := range map[string]struct {
 		strict       bool
 		skew, beside time.Duration // of another middleware with the same cache, if there is one
-		cache        func() ReplayCache
+		cache        func() fiber.Storage
 		waits        time.Duration
 	}{
 		"by default":                      {},
 		"a store that says since when":    {cache: complete},
-		"one that does not is trusted":    {cache: func() ReplayCache { return &sharedReplays{} }, waits: always},
+		"one that does not is trusted":    {cache: func() fiber.Storage { return &sharedReplays{} }, waits: always},
 		"strictly":                        {strict: true, waits: 5 * time.Minute},
 		"with a narrow skew":              {strict: true, skew: time.Minute, waits: time.Minute},
 		"beside a wider one":              {strict: true, skew: time.Minute, beside: 20 * time.Minute, waits: 20 * time.Minute},
 		"in a store that says since when": {strict: true, cache: complete, waits: 10 * time.Minute},
 		"in one beside a wider one":       {strict: true, cache: complete, beside: 12 * time.Minute, waits: 24 * time.Minute},
-		"in one that does not":            {strict: true, cache: func() ReplayCache { return &sharedReplays{} }, waits: 10 * time.Minute},
-		"in one that has them all":        {strict: true, cache: func() ReplayCache { return &lossyReplays{} }, waits: always},
+		"in one that does not":            {strict: true, cache: func() fiber.Storage { return &sharedReplays{} }, waits: 10 * time.Minute},
+		"in one that has them all":        {strict: true, cache: func() fiber.Storage { return &lossyReplays{} }, waits: always},
 	} {
 		start, memory, cfg := begun, &replayMemory{start: begun}, Config{StrictReplayProtection: tc.strict, MaxClockSkew: tc.skew}
 		if tc.cache != nil {
-			cfg.ReplayCache = tc.cache()
+			cfg.Storage = tc.cache()
 		}
 		if tc.beside != 0 {
-			newAcceptor(Config{MaxClockSkew: tc.beside, ReplayCache: cfg.ReplayCache}, memory)
+			newAcceptor(Config{MaxClockSkew: tc.beside, Storage: cfg.Storage}, memory)
 		}
 		acceptor, ctx := newAcceptor(cfg, memory), fiber.New().AcquireCtx(&fasthttp.RequestCtx{})
-		if history, ok := cfg.ReplayCache.(ReplayHistory); ok {
+		if history, ok := cfg.Storage.(ReplayHistory); ok {
 			since, err := history.Since(t.Context())
 			require.NoError(t, err)
 			start, memory.start = since, start.Add(20*time.Minute) // a new process has not lost anything
@@ -332,7 +332,7 @@ func TestRefusesWhatMayHaveBeenAcceptedBefore(t *testing.T) {
 	kdc := newTestKDC(t, testEtype)
 	for _, strict := range []bool{false, true} {
 		store := &lossyReplays{}
-		acceptor, known := newIsolatedAcceptor(Config{ReplayCache: store, StrictReplayProtection: strict}), kdc.forge(t)
+		acceptor, known := newIsolatedAcceptor(Config{Storage: store, StrictReplayProtection: strict}), kdc.forge(t)
 		require.NoError(t, kdc.asked(acceptor, known.header))
 		late := kdc.forge(t, known.again).header
 		store.since = time.Now()
@@ -355,13 +355,14 @@ func TestRefusesWhatMayHaveBeenAcceptedBefore(t *testing.T) {
 
 // meanwhile is a store that runs a function while it answers.
 type meanwhile struct {
-	ReplayCache
+	fiber.IncrementStorage
+	fiber.Storage
 	do func()
 }
 
-func (m meanwhile) Add(ctx context.Context, id string, until time.Time) (bool, error) {
+func (m meanwhile) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
 	defer m.do()
-	return m.ReplayCache.Add(ctx, id, until)
+	return m.IncrementStorage.IncrementWithContext(ctx, key, delta, exp)
 }
 
 // A record is kept for the widest skew in the process at the time. If a middleware with a
@@ -370,19 +371,19 @@ func TestAWiderSkewComesWhileARequestIsRecorded(t *testing.T) {
 	kdc, failure := newTestKDC(t, testEtype), errors.New("out of reach")
 	for _, strict := range []bool{false, true} {
 		store, memory := &lossyReplays{since: time.Now().Add(-10 * time.Hour)}, new(replayMemory)
-		begins := func() { newAcceptor(Config{ReplayCache: store, MaxClockSkew: time.Hour}, memory) }
-		narrow := newAcceptor(Config{ReplayCache: meanwhile{store, begins}, StrictReplayProtection: strict}, memory)
+		begins := func() { newAcceptor(Config{Storage: store, MaxClockSkew: time.Hour}, memory) }
+		narrow := newAcceptor(Config{Storage: meanwhile{store, nil, begins}, StrictReplayProtection: strict}, memory)
 		require.ErrorContains(t, kdc.asked(narrow, kdc.forge(t).header), "a wider MaxClockSkew")
-		require.Greater(t, time.Until(store.last), 2*time.Hour, "and is recorded again for that one")
+		require.Greater(t, store.last, 2*time.Hour, "and is recorded again for that one")
 		captured := kdc.forge(t).header
 		require.NoError(t, kdc.asked(narrow, captured))
 
 		// A replay is still reported as a replay, and the second record may fail as well.
 		memory = new(replayMemory)
-		require.ErrorContains(t, kdc.asked(newAcceptor(Config{ReplayCache: meanwhile{store, begins}}, memory), captured), "KRB_AP_ERR_REPEAT")
+		require.ErrorContains(t, kdc.asked(newAcceptor(Config{Storage: meanwhile{store, nil, begins}}, memory), captured), "KRB_AP_ERR_REPEAT")
 		memory = new(replayMemory)
 		fails := func() { begins(); store.sharedReplays.fails = failure }
-		require.ErrorIs(t, kdc.asked(newAcceptor(Config{ReplayCache: meanwhile{store, fails}}, memory), kdc.forge(t).header), failure)
+		require.ErrorIs(t, kdc.asked(newAcceptor(Config{Storage: meanwhile{store, nil, fails}}, memory), kdc.forge(t).header), failure)
 	}
 }
 
@@ -403,26 +404,26 @@ func (s *lossyReplays) Since(ctx context.Context) (time.Time, error) {
 }
 
 // The application passes the deadline and the trace of a request in the context.
-func TestAReplayCacheIsAskedInTheContextOfTheRequest(t *testing.T) {
+func TestTheStorageIsAskedInTheContextOfTheRequest(t *testing.T) {
 	kdc := newTestKDC(t, testEtype)
 	replays := &lossyReplays{}
 	ctx := fiber.New().AcquireCtx(&fasthttp.RequestCtx{})
 	ctx.Request().Header.Set(fiber.HeaderAuthorization, kdc.forge(t).header)
 	ctx.SetContext(context.WithValue(context.Background(), carriedValueKey{}, "from the application"))
-	result, failure := attempt{acceptor: newIsolatedAcceptor(Config{ReplayCache: replays}), ctx: ctx, keytab: kdc.keytab, before: time.Now(), now: time.Now()}.judge()
+	result, failure := attempt{acceptor: newIsolatedAcceptor(Config{Storage: replays}), ctx: ctx, keytab: kdc.keytab, before: time.Now(), now: time.Now()}.judge()
 	require.Nil(t, failure)
 	require.NoError(t, result.reason)
 	require.Equal(t, "from the application", replays.ctx.Value(carriedValueKey{}))
 	require.Equal(t, "from the application", replays.askedIn.Value(carriedValueKey{}))
 }
 
-// What a process remembers takes memory. With a ReplayCache, it only has to cover what another
+// What a process remembers takes memory. With a Storage, it only has to cover what another
 // middleware in the process may accept, so a very wide skew does not apply in full. Without
 // one there is no other record, and it does.
 func TestReplayMemoryLastsForTheWholeSkew(t *testing.T) {
 	kdc, start := newTestKDC(t, testEtype), time.Now()
-	for _, cache := range []ReplayCache{nil, &sharedReplays{}} {
-		acceptor := newIsolatedAcceptor(Config{ReplayCache: cache, MaxClockSkew: 24 * time.Hour})
+	for _, cache := range []fiber.Storage{nil, &sharedReplays{}} {
+		acceptor := newIsolatedAcceptor(Config{Storage: cache, MaxClockSkew: 24 * time.Hour})
 		newAcceptor(Config{}, acceptor.replays) // needs less, which reduces nothing
 		at := func(after time.Duration, header string) error {
 			return kdc.judgeAt(t, acceptor, start.Add(after), header).reason
@@ -435,7 +436,7 @@ func TestReplayMemoryLastsForTheWholeSkew(t *testing.T) {
 		require.ErrorContains(t, at(23*time.Hour, first), "KRB_AP_ERR_REPEAT")
 		require.NoError(t, at(23*time.Hour, kdc.madeAgo(t, start, time.Minute)), "nobody has used this one")
 		require.Equal(t, cache != nil, len(acceptor.replays.buckets) < 10)
-		require.Equal(t, 24*time.Hour, acceptor.widestSkew(), "for which a ReplayCache is asked to")
+		require.Equal(t, 24*time.Hour, acceptor.widestSkew(), "for which a Storage is asked to")
 	}
 	require.Equal(t, maxClockSkew, newIsolatedAcceptor(Config{MaxClockSkew: math.MaxInt64}).skew)
 }
@@ -478,5 +479,5 @@ func TestWarnsPreforkChildrenThatShareNoCache(t *testing.T) {
 	require.Zero(t, warnings(Config{}))
 	t.Setenv("FASTHTTP_PREFORK_CHILD", "1")
 	require.Equal(t, 1, warnings(Config{}))
-	require.Zero(t, warnings(Config{ReplayCache: &sharedReplays{}}))
+	require.Zero(t, warnings(Config{Storage: &sharedReplays{}}))
 }

@@ -191,28 +191,29 @@ type Config struct {
 	// OnError runs when the middleware itself fails, just before the request is answered with
 	// 500. Authentication outcomes go to OnReject and Unauthorized.
 	//
-	// Match on ErrLookupKeytabFailed, ErrUserToUserKeysFailed, ErrReplayCacheFailed or
+	// Match on ErrLookupKeytabFailed, ErrUserToUserKeysFailed, ErrStorageFailed or
 	// ErrSPNEGOHandlerFailed rather than on text, and treat what arrives as internal
-	// diagnostics: it names keytab paths, OS errors, and whatever a session manager or replay
-	// cache reported.
+	// diagnostics: it names keytab paths, OS errors, and whatever a session manager or
+	// Storage reported.
 	//
 	// Optional. Default: nil.
 	OnError func(ctx fiber.Ctx, err error)
-	// ReplayCache remembers used authenticators, so that a captured request cannot be sent
-	// again. The default keeps them in this process and refuses those made before the process
-	// started. Several processes with the same service key need a cache that they share, RFC
+	// Storage remembers used authenticators, so that a captured request cannot be sent again.
+	// The default keeps them in this process and refuses those made before the process
+	// started. Several processes with the same service key need a Storage that they share, RFC
 	// 4120 section 3.2.3. Examples are replicas behind a load balancer, Fiber's Prefork, and
-	// services of one Active Directory account. The README shows one for Redis. A process
-	// always refuses what it has just accepted itself, whatever the cache says.
+	// services of one Active Directory account. A process always refuses what it has just
+	// accepted itself, whatever the Storage says.
 	//
-	// A cache that can lose records should be a ReplayHistory, so that a request is refused if
-	// its record may have been lost.
+	// It must implement fiber.IncrementStorage, as those for Redis, Valkey and Rueidis in
+	// gofiber/storage do. One that can lose records should also be a ReplayHistory, so that a
+	// request is refused if its record may have been lost. The README has examples.
 	//
 	// Optional. Default: nil (remembered in this process).
-	ReplayCache ReplayCache
+	Storage fiber.Storage
 	// StrictReplayProtection refuses every request for MaxClockSkew after a start that knows
 	// nothing of earlier ones, as RFC 4120 section 3.2.3 requires. A client whose clock is
-	// slow is refused for that much longer. Without a ReplayCache, every start of the process
+	// slow is refused for that much longer. Without a Storage, every start of the process
 	// is such a start. With one, the wait is twice as long. It begins at the time that a
 	// ReplayHistory returns, or else at each start of the process. The README says what this
 	// relies on.
@@ -224,7 +225,7 @@ type Config struct {
 	// allowances for existing clients or for availability, as other implementations do. The
 	// README lists what it changes and which clients cannot cope with it. It implies
 	// RequireAES and StrictReplayProtection, overrides OptionalChannelBinding, and requires a
-	// ReplayCache. New cannot tell whether all servers with the same key share that cache.
+	// Storage. New cannot tell whether all servers with the same key share it.
 	//
 	// Optional. Default: false.
 	StrictCompliance bool

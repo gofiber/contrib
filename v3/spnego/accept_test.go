@@ -429,13 +429,13 @@ func TestARequestInAnotherFormCountsAsUsed(t *testing.T) {
 		"as that of too long a list":   offering(append(slices.Repeat([]asn1.ObjectIdentifier{oidNTLM}, 100), oidKRB5)...),
 		"without an offer of Kerberos": offering(oidNTLM),
 	} {
-		cfg := Config{StrictCompliance: name == "without SPNEGO", ReplayCache: &sharedReplays{}} // accepted otherwise
+		cfg := Config{StrictCompliance: name == "without SPNEGO", Storage: &sharedReplays{}} // accepted otherwise
 		acceptor, request := newIsolatedAcceptor(cfg), kdc.forge(t)
 		require.Nil(t, kdc.judgeAt(t, acceptor, time.Now(), negotiateHeader(form(request.mechToken))).identity, name)
 		added, _ := acceptor.replays.add(replayIDOf(t, request), request.ctime, nil)
 		require.False(t, added, name)
-		cfg.ReplayCache = &sharedReplays{fails: errors.New("connection refused")}
-		require.ErrorIs(t, kdc.asked(newIsolatedAcceptor(cfg), negotiateHeader(form(kdc.forge(t).mechToken))), ErrReplayCacheFailed, name)
+		cfg.Storage = &sharedReplays{fails: errors.New("connection refused")}
+		require.ErrorIs(t, kdc.asked(newIsolatedAcceptor(cfg), negotiateHeader(form(kdc.forge(t).mechToken))), ErrStorageFailed, name)
 	}
 }
 
@@ -572,7 +572,7 @@ func TestSequencesStartAnywhere(t *testing.T) {
 // strictly returns a Config with StrictCompliance. Its replay cache has never lost a record.
 // Otherwise the middleware would refuse everyone just after the start.
 func strictly(cfg Config) Config {
-	cfg.StrictCompliance, cfg.ReplayCache = true, &lossyReplays{}
+	cfg.StrictCompliance, cfg.Storage = true, &lossyReplays{}
 	return cfg
 }
 
@@ -603,7 +603,7 @@ func TestAClientHasOneRequestAMicrosecond(t *testing.T) {
 	made, cusec := now.Truncate(time.Second), now.Nanosecond()/int(time.Microsecond)
 	then := func(f *forgery) { f.authenticator.CTime, f.authenticator.Cusec = made, cusec }
 	store := &lossyReplays{}
-	server := func() *acceptor { return newIsolatedAcceptor(Config{ReplayCache: store}) }
+	server := func() *acceptor { return newIsolatedAcceptor(Config{Storage: store}) }
 	first := server()
 	// The client's name comes from the ticket, so nobody can use up another client's
 	// microsecond in advance.
@@ -691,8 +691,8 @@ func TestAFailureOfTheServiceIsNotTheClients(t *testing.T) {
 	}{
 		"no keytab":             {Config{KeytabLookup: noKeytab}, ErrLookupKeytabFailed},
 		"nor any need of it":    {Config{KeytabLookup: noKeytab, UserToUserKeys: grants(own)}, ErrLookupKeytabFailed},
-		"no record":             {Config{KeytabLookup: kdc.lookup, ReplayCache: &sharedReplays{fails: down}}, ErrReplayCacheFailed},
-		"nor since when":        {Config{KeytabLookup: kdc.lookup, ReplayCache: &lossyReplays{fails: down}}, ErrReplayCacheFailed},
+		"no record":             {Config{KeytabLookup: kdc.lookup, Storage: &sharedReplays{fails: down}}, ErrStorageFailed},
+		"nor since when":        {Config{KeytabLookup: kdc.lookup, Storage: &lossyReplays{fails: down}}, ErrStorageFailed},
 		"no user-to-user keys":  {Config{UserToUserKeys: func() ([]UserToUserKey, error) { asked++; return nil, down }}, ErrUserToUserKeysFailed},
 		"nor for strict checks": {Config{RequireAES: true, UserToUserKeys: func() ([]UserToUserKey, error) { asked++; return nil, down }}, ErrUserToUserKeysFailed},
 	} {
@@ -701,8 +701,8 @@ func TestAFailureOfTheServiceIsNotTheClients(t *testing.T) {
 			var reported error
 			cfg.OnError = func(_ fiber.Ctx, err error) { reported = err }
 			cfg.OnReject = func(fiber.Ctx, error) { t.Error("the client has done nothing wrong") }
-			if cfg.StrictCompliance = strict; strict && cfg.ReplayCache == nil {
-				cfg.ReplayCache = &lossyReplays{}
+			if cfg.StrictCompliance = strict; strict && cfg.Storage == nil {
+				cfg.Storage = &lossyReplays{}
 			}
 			request := kdc.forge(t, askMutual)
 			if cfg.UserToUserKeys != nil {
@@ -840,20 +840,21 @@ func TestStrictComplianceReportsErrorsInTheirOrder(t *testing.T) {
 }
 
 // RFC 4120 section 3.2.3: servers with one principal "MUST share this replay cache", and one
-// that has lost records has to wait. With StrictCompliance New requires a shared cache and
-// trusts what it says.
+// that has lost records has to wait. With StrictCompliance New requires a shared Storage and
+// trusts what it says. A Storage that cannot count atomically might accept a request twice.
 func TestStrictComplianceTakesAReplayCacheToShare(t *testing.T) {
 	kdc, now := newTestKDC(t, testEtype), time.Now()
 	for wanted, cfg := range map[error]Config{
-		ErrConfigInvalidOfUnsharedReplayCache: {StrictCompliance: true},
-		ErrConfigInvalidOfRequiredPAC:         {RequirePAC: true, DisablePACDecoding: true},
+		ErrConfigInvalidOfStorageRequired:         {StrictCompliance: true},
+		ErrConfigInvalidOfStorageWithoutIncrement: {Storage: struct{ fiber.Storage }{}},
+		ErrConfigInvalidOfRequiredPAC:             {RequirePAC: true, DisablePACDecoding: true},
 	} {
 		cfg.KeytabLookup = kdc.lookup
 		_, err := New(cfg)
 		require.ErrorIs(t, err, wanted)
 	}
 	since := func(ago time.Duration) error {
-		acceptor := newIsolatedAcceptor(Config{StrictCompliance: true, ReplayCache: &lossyReplays{since: now.Add(-ago)}})
+		acceptor := newIsolatedAcceptor(Config{StrictCompliance: true, Storage: &lossyReplays{since: now.Add(-ago)}})
 		return kdc.judgeAt(t, acceptor, now, kdc.madeAgo(t, now, 0)).reason
 	}
 	require.ErrorContains(t, since(time.Minute), "a replay cannot be ruled out until 10m0s after this service began")

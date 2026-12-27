@@ -8,49 +8,39 @@ import (
 	"time"
 )
 
-// ReplayCache remembers which authenticators have been used. Config.ReplayCache says where one
-// is needed.
-type ReplayCache interface {
-	// Add records id until the given time and reports whether it was new. It must be atomic:
-	// of any number of calls with the same id, exactly one returns true. The middleware may
-	// add an id a second time to have it kept for longer, and then expects false. An id is 64
-	// lower-case hexadecimal digits. Each request has two. From one of them, somebody who can
-	// read the ids can tell whether a client made a request at a certain time.
-	//
-	// An error fails the request with 500, since a replay cannot be ruled out.
-	Add(ctx context.Context, id string, until time.Time) (added bool, err error)
-}
-
-// ReplayHistory is a ReplayCache that knows since when it has every record. A request that may
-// have been accepted before that time is refused, as RFC 4120 section 3.2.3 requires of a
-// service that has lost records. Any other ReplayCache is trusted not to lose records while
-// the process runs and, without StrictReplayProtection, not to have lost any before.
+// ReplayHistory is implemented by a Config.Storage that knows since when it has every record. A
+// request that may have been accepted before that time is refused, as RFC 4120 section 3.2.3
+// requires of a service that has lost records. Any other Storage is trusted not to lose records
+// while the process runs and, without StrictReplayProtection, not to have lost any before.
 type ReplayHistory interface {
-	ReplayCache
-	// Since returns the time from which the cache has every record. For a new cache that is
+	// Since returns the time from which the Storage has every record. For a new one that is
 	// when it was created. The time starts over when records may have been lost, or when a
-	// service has run without the cache. The zero time means that neither has ever happened.
+	// service has run without the Storage. The zero time means that neither has ever happened.
 	//
-	// Since is called after each Add. It must not answer from memory, because records may have
-	// been lost since the last call. An error fails the request, like one from Add.
+	// Since is called after each record. It must not answer from memory, because records may
+	// have been lost since the last call. An error fails the request with 500, since a replay
+	// cannot be ruled out.
 	//
-	// The time is by the clock of one of the servers that share the cache. If that clock is
+	// The time is by the clock of one of the servers that share the Storage. If that clock is
 	// slow, a request that another server accepted just before a loss can be sent again.
 	// StrictReplayProtection allows for that.
 	Since(ctx context.Context) (time.Time, error)
 }
 
+// replayPrefix begins the keys of the records in a Storage, which may serve others too.
+const replayPrefix = "spnego-replay:"
+
 // replayMargin is the time that a request may at least take between the check of its time and
-// the ReplayCache. The cache keeps records for twice the skew plus this margin: once for the
-// client's clock, and once for the clocks of the servers that share the cache. The skew is at
-// least the default one, for servers that have not lowered theirs.
+// the Storage. That keeps records for twice the skew plus this margin: once for the client's
+// clock, and once for the clocks of the servers that share it. The skew is at least the default
+// one, for servers that have not lowered theirs.
 const replayMargin = time.Minute
 
-// processReplays is shared by every middleware in the process, including those with a
-// ReplayCache, because two of them may use the same service key.
+// processReplays is shared by every middleware in the process, including those with a Storage,
+// because two of them may use the same service key.
 var processReplays = replayMemory{start: time.Now()}
 
-// maxRememberedTwice limits for how long the process remembers what a ReplayCache remembers as
+// maxRememberedTwice limits for how long the process remembers what a Storage remembers as
 // well. An hour at 100 requests a second takes 18 MB.
 const maxRememberedTwice = time.Hour
 
@@ -71,7 +61,7 @@ type replayMemory struct {
 	// span is for how long an authenticator can be used here, in seconds.
 	span int64
 	// widest is the widest clock skew of any middleware, and shared is the widest of those
-	// that have a ReplayCache.
+	// that have a Storage.
 	widest, shared risingSkew
 	// start is when the memory began. An older authenticator may have been used at a previous
 	// process, and is refused.
@@ -89,8 +79,8 @@ func (r *risingSkew) cover(skew time.Duration) {
 
 func (r *risingSkew) get() time.Duration { return time.Duration(r.widest.Load()) }
 
-// cover makes the cache remember for as long as a middleware needs. With a ReplayCache there
-// is a limit to that.
+// cover makes the cache remember for as long as a middleware needs. With a Storage there is a
+// limit to that.
 func (m *replayMemory) cover(skew time.Duration, shared bool) {
 	m.widest.cover(skew)
 	if shared {
@@ -110,7 +100,7 @@ func (m *replayMemory) since() time.Time {
 }
 
 // add records an authenticator made at ctime and reports whether it is new. It cannot know
-// that for a minute that has been dropped. Without a ReplayCache, authenticators from such a
+// that for a minute that has been dropped. Without a Storage, authenticators from such a
 // minute are only still valid if the clock has been set back, and RFC 4120 section 3.2.3 has
 // them refused.
 func (m *replayMemory) add(id [sha256.Size]byte, ctime time.Time, nowFn func() time.Time) (added, known bool) {

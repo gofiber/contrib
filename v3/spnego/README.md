@@ -185,8 +185,8 @@ There are four sentinels, and all of them reach the `ErrorHandler` and `OnError`
 | --- | --- |
 | `ErrLookupKeytabFailed` | `KeytabLookup` returned an error, or no keytab |
 | `ErrUserToUserKeysFailed` | `UserToUserKeys` returned an error |
-| `ErrReplayCacheFailed` | `ReplayCache` returned an error |
-| `ErrSPNEGOHandlerFailed` | `SessionManager` could not persist a session, or one of `SessionManager`, `ReplayCache`, `UserToUserKeys`, `ChannelBindings` and `CheckTicket` panicked |
+| `ErrStorageFailed` | `Storage` returned an error |
+| `ErrSPNEGOHandlerFailed` | `SessionManager` could not persist a session, or one of `SessionManager`, `Storage`, `UserToUserKeys`, `ChannelBindings` and `CheckTicket` panicked |
 
 The returned error still matches them and the underlying cause, so an application `ErrorHandler` can tell each from any other 500.
 
@@ -195,7 +195,7 @@ app := fiber.New(fiber.Config{
 	ErrorHandler: func(c fiber.Ctx, err error) error {
 		if errors.Is(err, spnego.ErrLookupKeytabFailed) ||
 			errors.Is(err, spnego.ErrUserToUserKeysFailed) ||
-			errors.Is(err, spnego.ErrReplayCacheFailed) ||
+			errors.Is(err, spnego.ErrStorageFailed) ||
 			errors.Is(err, spnego.ErrSPNEGOHandlerFailed) {
 			alertOnCall()
 		}
@@ -264,13 +264,13 @@ The `Config` struct supports the following fields:
 - `CheckTicket`: A `func(fiber.Ctx, spnego.Ticket) error` that refuses tickets by rules of your own (optional, defaults to `nil`). See [Rules of your own](#rules-of-your-own).
 - `ChannelBindings`: A `func(fiber.Ctx) [][]byte` returning the bindings that a ticket may have (optional, defaults to `nil`, which ignores bindings). See [Channel bindings](#channel-bindings).
 - `OptionalChannelBinding`: Accept tickets without a binding even if `ChannelBindings` is set, unless their client declares support for bindings (optional, defaults to `false`). See [Channel bindings](#channel-bindings).
-- `ReplayCache`: Where used authenticators are remembered, so that a captured request cannot be sent again (optional, defaults to this process's memory). See [Replay protection](#replay-protection).
+- `Storage`: A `fiber.Storage` that remembers used authenticators, so that a captured request cannot be sent again (optional, defaults to this process's memory). It must implement `fiber.IncrementStorage`. See [Replay protection](#replay-protection).
 - `StrictReplayProtection`: Refuse everyone for `MaxClockSkew` after a start that knows nothing of earlier requests (optional, defaults to `false`, which refuses only requests made before that start). See [Replay protection](#replay-protection).
 - `StrictCompliance`: Follow the RFCs to the letter where the defaults make allowances for existing clients or for availability (optional, defaults to `false`). See [Strict compliance](#strict-compliance).
 - `SessionManager`: A `service.SessionMgr` that stores the authenticated identity, so that later requests need no ticket (optional, defaults to `nil`). See [Sessions](#sessions).
 - `OnSuccess`: A `func(fiber.Ctx, goidentity.Identity)` called once per request that gets in, before the rest of the chain (optional, defaults to `nil`)
 - `OnReject`: A `func(fiber.Ctx, error)` called with the reason when a request's credentials are refused, just before the response (optional, defaults to `nil`). See [Observability](#observability).
-- `OnError`: A `func(fiber.Ctx, error)` called when the middleware itself fails — a failed key lookup, or a replay cache or session store that cannot be reached — just before the response (optional, defaults to `nil`)
+- `OnError`: A `func(fiber.Ctx, error)` called when the middleware itself fails — a failed key lookup, or a `Storage` or session store that cannot be reached — just before the response (optional, defaults to `nil`)
 
 `ConfigDefault` records these defaults if you would rather start from it than from a zero `Config` — the two are equal. `New` applies them by treating a zero field as unset rather than by reading the variable, so copy it; mutating it changes nothing.
 
@@ -438,7 +438,7 @@ Here `gokrb5` is its package `spnego`, and `asn1` is `github.com/jcmturner/gofor
 
 - Have the client name the service that it wants, as above. The KDC then refuses a ticket that belongs to anybody else. Without a name, the client signs in to whoever answers in place of the service.
 - A client that is refused has to ask for the service's ticket again. The service may have restarted since, or replaced its ticket twice.
-- With `Prefork`, or on several hosts, let one process sign in for all of them. If each signed in by itself, it would refuse the tickets meant for the others. The processes then also need a shared [replay cache](#replay-protection), like any that share a key.
+- With `Prefork`, or on several hosts, let one process sign in for all of them. If each signed in by itself, it would refuse the tickets meant for the others. The processes then also need a shared [`Storage`](#replay-protection), like any that share a key.
 
 [`KeytabPrincipal`](#restricting-the-accepted-principal) has no effect on these tickets. Without a keytab, an error with `StrictCompliance` uses it and the realm of the first key to name the service, if the request does not.
 
@@ -513,7 +513,7 @@ With each request a client sends an authenticator, which is valid for one reques
 
 RFC 4120 allows a client one request to a service in each microsecond, and a second one is refused as a replay. Most clients take the microsecond from the clock. At 1,000 requests a second from one account, about one every two seconds is then refused, and more if they come in bunches. Windows numbers its requests instead. MIT Kerberos asks the clock for the first request of a second and counts on from there, separately in each process. Several such processes with one account collide more often: of two that sent 500 requests a second each, one in 20 was refused. Have such a client try again, or give each process its own account.
 
-Anybody who has seen a request can still use it if the middleware could not read or record it. This applies to a request that came while the key lookup failed, to one that no key could open, and to one with two `Authorization` fields. A request that came while the `ReplayCache` failed is accepted by another process that shares the cache. A request that was refused because the client's clock is off by more than `MaxClockSkew` is accepted by a middleware with a wider one, and if that clock is ahead, later by the same middleware.
+Anybody who has seen a request can still use it if the middleware could not read or record it. This applies to a request that came while the key lookup failed, to one that no key could open, and to one with two `Authorization` fields. A request that came while the `Storage` failed is accepted by another process that shares it. A request that was refused because the client's clock is off by more than `MaxClockSkew` is accepted by a middleware with a wider one, and if that clock is ahead, later by the same middleware.
 
 #### After a start
 
@@ -525,18 +525,25 @@ With or without it, all of this relies on the host's clock not being set back, s
 
 #### Several processes
 
-The processes of a service do not share that memory. A request captured on its way to one child of Fiber's `Prefork` can be sent to another, and the middleware logs a warning about that. It cannot tell if any other process has the same key, such as a replica on another host, or another service of the same Active Directory account. All of them need a shared store, which also closes the gap after a start if it outlives the processes. `ReplayCache` accepts any store that can add a key only if it is absent, in one atomic step:
+The processes of a service do not share that memory. A request captured on its way to one child of Fiber's `Prefork` can be sent to another, and the middleware logs a warning about that. It cannot tell if any other process has the same key, such as a replica on another host, or another service of the same Active Directory account. All of them need a shared `Storage`, which also closes the gap after a start if it outlives the processes. Those for Redis, Valkey and Rueidis in [gofiber/storage](https://github.com/gofiber/storage) can be used as they are:
 
 ```go
-type redisReplays struct{ client *redis.Client }
+authMiddleware, err := spnego.New(spnego.Config{
+    KeytabLookup: keytabLookup,
+    Storage:      redis.New(redis.Config{URL: "redis://redis.example.com:6379"}),
+})
+```
 
-func (r redisReplays) Add(ctx context.Context, id string, until time.Time) (bool, error) {
-    return r.client.SetNX(ctx, "spnego:replay:"+id, 1, time.Until(until)).Result()
-}
+Any other `fiber.Storage` works if it implements `fiber.IncrementStorage`, whose atomic counters let only one process accept a request. `New` refuses one that does not. Give the records a database of their own, because `Reset` on any store in the same database deletes them.
 
-// Since is optional, and makes this a ReplayHistory.
-func (r redisReplays) Since(ctx context.Context) (time.Time, error) {
-    info := r.client.InfoMap(ctx, "replication")
+The middleware trusts the `Storage` never to lose a record. If it does lose one, that request can be sent again until it is older than `MaxClockSkew`. A `Storage` with a method `Since` can prevent that. It returns the time from which the store has every record, and requests made before that are refused, as after the start of a process. A crash or a failover can cost Redis the latest writes, but also gives it another `master_replid`, so here the time then starts over:
+
+```go
+type replayStorage struct{ *redis.Storage }
+
+// Since makes this a spnego.ReplayHistory.
+func (s replayStorage) Since(ctx context.Context) (time.Time, error) {
+    info := s.Conn().InfoMap(ctx, "replication")
     if err := info.Err(); err != nil {
         return time.Time{}, err
     }
@@ -544,27 +551,27 @@ func (r redisReplays) Since(ctx context.Context) (time.Time, error) {
     if master == "" {
         return time.Time{}, errors.New("this store does not say when it may have lost records")
     }
-    key := "spnego:replay:since:" + master
-    if err := r.client.SetNX(ctx, key, time.Now().UnixMilli(), 0).Err(); err != nil {
+    key := "spnego-replay:since:" + master
+    if err := s.Conn().SetNX(ctx, key, time.Now().UnixMilli(), 0).Err(); err != nil {
         return time.Time{}, err
     }
-    since, err := r.client.Get(ctx, key).Int64()
+    since, err := s.Conn().Get(ctx, key).Int64()
     return time.UnixMilli(since), err
 }
 ```
 
-`Since` returns the time from which the store has every record. Requests made before that are refused, as after the start of a process. Without `Since`, the middleware trusts the store never to lose a record. If the store does lose one, that request can be sent again until it is older than `MaxClockSkew`. A crash or a failover can cost Redis the latest writes, but also gives it another `master_replid`, so in the example the time then starts over. The rest is up to you:
+The rest is up to you:
 
 - Set `maxmemory-policy` to `noeviction`, or Redis drops records to make room.
 - Have at least two replicas. Set `min-replicas-to-write` to half their number, rounded up, and `min-replicas-max-lag` to less than a failover takes. Otherwise, a master that has been cut off keeps taking records beside the new one, and a request that one of them has recorded can be sent to a server that asks the other. With one replica, the new master would refuse records as well.
 - Synchronize the clocks of the Redis hosts as well, since Redis drops records by them.
-- If your service has run without the store for a while, delete the `spnego:replay:since:` keys before it uses the store again.
+- If your service has run without the store for a while, delete the `spnego-replay:since:` keys before it uses the store again.
 
-With such a store, `StrictReplayProtection` takes twice as long, since the clocks of the servers may differ as well as that of the client. If the store has no `Since`, everyone is refused for that long after each start of a process. A `MaxClockSkew` below the default counts as the default here, because other servers that share the records may use the default.
+With a `Storage`, `StrictReplayProtection` takes twice as long, since the clocks of the servers may differ as well as that of the client. If that has no `Since`, everyone is refused for that long after each start of a process. A `MaxClockSkew` below the default counts as the default here, because other servers that share the records may use the default.
 
-Every middleware that has the key must use the same store. A process always refuses what it has just accepted itself, whatever the store says, but it does not know what others have accepted.
+Every middleware that has the key must use the same `Storage`. A process always refuses what it has just accepted itself, whatever the `Storage` says, but it does not know what others have accepted.
 
-The clocks of the servers that share a store may be up to `MaxClockSkew` apart. If you raise that above the default, raise it for all of them at once and have the store start over. Otherwise a request may be forgotten while some of them still accept it. If `Add` or `Since` returns an error, the request is answered with a `500` and `ErrReplayCacheFailed`, since a replay cannot be ruled out.
+The clocks of the servers that share a `Storage` may be up to `MaxClockSkew` apart. If you raise that above the default, raise it for all of them at once and have the `Storage` start over. Otherwise a request may be forgotten while some of them still accept it. If the `Storage` returns an error, the request is answered with a `500` and `ErrStorageFailed`, since a replay cannot be ruled out.
 
 ### Sessions
 
@@ -600,7 +607,7 @@ The context is the one field that promise cannot cover, because its contents are
 
 The two failure paths are not symmetric, which matters for monitoring. A manager whose `New` cannot persist fails the request: its error is logged, at most once in 30 seconds, passed to `OnError` wrapped in `ErrSPNEGOHandlerFailed`, and kept from the client, who gets the same sanitised `Internal Server Error` as for a keytab failure. A manager whose `Get` fails is different: the request falls through to full ticket validation, so a broken read path degrades silently and is worth watching on the store's own side.
 
-The error is quoted in the log and capped at 512 bytes, with a `(+N bytes)` suffix when there was more. Every string in the `spnego:` lines that the package did not write is treated that way — a manager's or replay cache's error, a `KeytabLookupFunc`'s, a keytab path — because a newline in any of them would otherwise start a line of its own under the `spnego:` prefix. Quoting is not redaction: it keeps text from forging log lines and bounds how much of it lands, but a secret inside the cap still reaches the log, which is why what your code returns is yours to keep clean.
+The error is quoted in the log and capped at 512 bytes, with a `(+N bytes)` suffix when there was more. Every string in the `spnego:` lines that the package did not write is treated that way — a manager's or `Storage`'s error, a `KeytabLookupFunc`'s, a keytab path — because a newline in any of them would otherwise start a line of its own under the `spnego:` prefix. Quoting is not redaction: it keeps text from forging log lines and bounds how much of it lands, but a secret inside the cap still reaches the log, which is why what your code returns is yours to keep clean.
 
 gokrb5's own keytab parse errors are not quoted but dropped. They interpolate the whole file they were handed, and that file is key material: for a single-principal keytab the entire key fits inside the 512-byte cap, so quoting would have bounded it and logged it anyway. What is reported instead is the file's name, that it did not parse, and how many bytes were read — a rotation caught mid-write is short, a corrupt file usually is not.
 
@@ -696,7 +703,7 @@ A client that has proved who it is, but that `AllowedRealms`, `RequirePAC` or `C
 
 No exported name has been removed or has changed its type. `Config` has new fields, so a literal without field names no longer compiles. Check these points before you upgrade:
 
-- After a start, a client whose clock is slow is refused until the service has run for longer than that clock is behind, because its request may have been sent before the start. Keep the clocks synchronized, and use a [`ReplayCache`](#several-processes) that outlives the process if your service starts often.
+- After a start, a client whose clock is slow is refused until the service has run for longer than that clock is behind, because its request may have been sent before the start. Keep the clocks synchronized, and use a [`Storage`](#several-processes) that outlives the process if your service starts often.
 - A ticket that came through a realm outside the hierarchy of names is refused, unless its KDC has checked the path. In an Active Directory forest of several domain trees, that can affect whole domains until you list the forest root in [`TransitedRealms`](#clients-from-other-realms).
 - Sessions stored by the earlier version may have been begun by requests that are refused now. Delete them.
 - The log texts for refusals and failures have changed. If something watches them, have it use the error codes that [`OnReject`](#observability) gets.
@@ -762,16 +769,16 @@ Within the limits above, the middleware does what the RFCs say a server MUST do,
 
 | RFC 4120, 3.2.3 | By default | With `StrictCompliance` |
 |---|---|---|
-| A server that has lost track of earlier requests refuses everyone until the clock skew has passed | Refuses requests made before its start, and trusts a `ReplayCache` without `Since` to know them all | Refuses everyone for `MaxClockSkew`, or twice that, as `StrictReplayProtection` does |
-| Servers with the same key share a replay cache | Logs a warning in a child of `Prefork` without a `ReplayCache` | `New` fails without a `ReplayCache` |
+| A server that has lost track of earlier requests refuses everyone until the clock skew has passed | Refuses requests made before its start, and trusts a `Storage` without `Since` to know them all | Refuses everyone for `MaxClockSkew`, or twice that, as `StrictReplayProtection` does |
+| Servers with the same key share a replay cache | Logs a warning in a child of `Prefork` without a `Storage` | `New` fails without a `Storage` |
 
-A [replay cache](#replay-protection) that outlives the process and is shared by all of them meets both rules without locking anyone out. If its `Since` says that it is new or has lost records, the first rule also needs one of the strict options. Only you can tell whether every server with the key uses the same cache.
+A [`Storage`](#replay-protection) that outlives the process and is shared by all of them meets both rules without locking anyone out. If its `Since` says that it is new or has lost records, the first rule also needs one of the strict options. Only you can tell whether every server with the key uses the same one.
 
 Elsewhere the RFCs expect or recommend something, or ask it of the client or of whoever makes the keytab. The default makes allowances where existing clients or keytabs would stop working, and `StrictCompliance` does not:
 
 | What the RFC is about | By default | With `StrictCompliance` |
 |---|---|---|
-| The Kerberos error that explains why an authentication failed (RFC 4120, 5.5.3) | Sends it to clients that asked for mutual authentication, without the client's name | Sends it to every client that negotiates, with the names of the client and the service, and with a description if its code is the generic one. Also sends it if the keytab or the replay cache fails for the ticket that the client signs in with |
+| The Kerberos error that explains why an authentication failed (RFC 4120, 5.5.3) | Sends it to clients that asked for mutual authentication, without the client's name | Sends it to every client that negotiates, with the names of the client and the service, and with a description if its code is the generic one. Also sends it if the keytab or the `Storage` fails for the ticket that the client signs in with |
 | The service's own sequence numbers (RFC 4120, 5.5.1) | Start within 30 bits, like those of MIT Kerberos, because Kerberos.NET and early versions of MIT's reject larger ones | Start anywhere in 32 bits |
 | An authenticator without a sequence number or a GSS-API checksum, or whose checksum announces a credential that is not there (RFC 4121, 4.1.1) | Accepts it | Refuses it |
 | A Kerberos token without SPNEGO around it (RFC 4559, 4) | Accepts it | Refuses it |

@@ -698,7 +698,7 @@ func TestPanicWhileAuthenticatingIsAnInternalFailure(t *testing.T) {
 		"a session that is looked up": {Config{SessionManager: &recordingSessionManager{
 			onGet: func() error { panic("index out of range") },
 		}}, ordinary},
-		"the replay cache":      {Config{ReplayCache: meanwhile{&sharedReplays{}, func() { panic("index out of range") }}}, ordinary},
+		"the replay cache":      {Config{Storage: meanwhile{&sharedReplays{}, nil, func() { panic("index out of range") }}}, ordinary},
 		"the channel bindings":  {Config{ChannelBindings: func(fiber.Ctx) [][]byte { panic("index out of range") }}, ordinary},
 		"the check of a ticket": {Config{CheckTicket: func(fiber.Ctx, Ticket) error { panic("index out of range") }}, ordinary},
 		"the user-to-user keys": {Config{UserToUserKeys: func() ([]UserToUserKey, error) { panic("index out of range") }}, userToUser},
@@ -706,7 +706,7 @@ func TestPanicWhileAuthenticatingIsAnInternalFailure(t *testing.T) {
 		for _, strict := range []bool{false, true} {
 			var hookErr error
 			cfg := tc.cfg
-			if strict && cfg.ReplayCache == nil {
+			if strict && cfg.Storage == nil {
 				cfg = strictly(cfg)
 			}
 			cfg.StrictCompliance = strict

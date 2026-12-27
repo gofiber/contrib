@@ -164,7 +164,8 @@ func newAcceptor(cfg Config, replays *replayMemory) *acceptor {
 		principal, _ := types.ParseSPNString(cfg.KeytabPrincipal)
 		a.principal = &principal
 	}
-	replays.cover(a.skew, cfg.ReplayCache != nil)
+	a.counters, _ = cfg.Storage.(fiber.IncrementStorage)
+	replays.cover(a.skew, cfg.Storage != nil)
 	return a
 }
 
@@ -262,8 +263,11 @@ func New(cfg Config) (fiber.Handler, error) {
 	if cfg.RequirePAC && cfg.DisablePACDecoding {
 		return nil, ErrConfigInvalidOfRequiredPAC
 	}
-	if cfg.StrictCompliance && cfg.ReplayCache == nil {
-		return nil, ErrConfigInvalidOfUnsharedReplayCache
+	if cfg.StrictCompliance && cfg.Storage == nil {
+		return nil, ErrConfigInvalidOfStorageRequired
+	}
+	if _, ok := cfg.Storage.(fiber.IncrementStorage); cfg.Storage != nil && !ok {
+		return nil, ErrConfigInvalidOfStorageWithoutIncrement
 	}
 	keytabLookup := cfg.KeytabLookup
 	if keytabLookup == nil && !cfg.FallbackToSystemKeytab && cfg.UserToUserKeys == nil {
@@ -280,8 +284,8 @@ func New(cfg Config) (fiber.Handler, error) {
 			return nil, err
 		}
 	}
-	if cfg.ReplayCache == nil && fiber.IsChild() {
-		flog.Warn("spnego: a request captured on its way to one Prefork child can be sent again to another. Set ReplayCache to something they share.")
+	if cfg.Storage == nil && fiber.IsChild() {
+		flog.Warn("spnego: a request captured on its way to one Prefork child can be sent again to another. Set Storage to one that they share.")
 	}
 	acceptor := newAcceptor(cfg, &processReplays)
 
@@ -290,7 +294,7 @@ func New(cfg Config) (fiber.Handler, error) {
 	throttles := map[error]*logThrottle{
 		ErrLookupKeytabFailed:   {},
 		ErrUserToUserKeysFailed: {},
-		ErrReplayCacheFailed:    {},
+		ErrStorageFailed:        {},
 		ErrSPNEGOHandlerFailed:  {},
 	}
 	return func(ctx fiber.Ctx) error {

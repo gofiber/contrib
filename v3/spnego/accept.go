@@ -76,9 +76,11 @@ type acceptor struct {
 	// does.
 	principal *types.PrincipalName
 	replays   *replayMemory
-	openings  recent[connection, opening]
-	unsigned  recent[connection, unsigned]
-	tickets   recent[ticketID, *ticket]
+	// counters is the Storage.
+	counters fiber.IncrementStorage
+	openings recent[connection, opening]
+	unsigned recent[connection, unsigned]
+	tickets  recent[ticketID, *ticket]
 }
 
 // attempt is the validation of one request's credentials.
@@ -405,7 +407,7 @@ func (a attempt) checkFreshness(x *exchange) error {
 	if x.stale != nil {
 		return x.stale
 	}
-	// Asked after recording the authenticator, because a replay cache may only find out then
+	// Asked after recording the authenticator, because a Storage may only find out then
 	// that it has lost records.
 	remembers, err := a.remembers()
 	if err != nil {
@@ -420,7 +422,7 @@ func (a attempt) checkFreshness(x *exchange) error {
 	// A replay cannot be ruled out either if the client's clock is ahead, by up to the skew.
 	// Another middleware may have accepted a request that this one would have refused.
 	wait := a.widestSkew() + max(age, 0)
-	if a.cfg.ReplayCache != nil {
+	if a.cfg.Storage != nil {
 		wait += a.widestSkew() // the clock of the server that accepted it may have been ahead by as much
 	}
 	if a.cfg.StrictReplayProtection && wait > remembers {
@@ -431,10 +433,10 @@ func (a attempt) checkFreshness(x *exchange) error {
 }
 
 // widestSkew is the widest clock skew of any service that shares the records, as far as this
-// process knows. With a ReplayCache it covers the middlewares of this process that have one,
+// process knows. With a Storage it covers the middlewares of this process that have one,
 // and assumes the default for other processes.
 func (a *acceptor) widestSkew() time.Duration {
-	if a.cfg.ReplayCache == nil {
+	if a.cfg.Storage == nil {
 		return a.replays.widest.get()
 	}
 	return max(a.replays.shared.get(), defaultClockSkew)
@@ -444,7 +446,7 @@ func (a *acceptor) widestSkew() time.Duration {
 // it refuses the request with the given reason.
 func (a attempt) record(id [sha256.Size]byte, made time.Time, seen string) error {
 	added, known := a.replays.add(id, made, a.nowFn)
-	if a.cfg.ReplayCache != nil && (added || !known) {
+	if a.cfg.Storage != nil && (added || !known) {
 		var err error
 		widest := a.widestSkew()
 		if added, err = a.share(id, made, widest); err != nil {
@@ -452,17 +454,16 @@ func (a attempt) record(id [sha256.Size]byte, made time.Time, seen string) error
 		}
 		switch {
 		case added && a.widestSkew() > widest:
-			// This record expires too early for the middleware that has just started. Not
-			// every cache extends a record when asked again, so the client is refused all the
-			// same.
+			// This record expires too early for the middleware that has just started. A
+			// Storage does not extend a record when asked again, so the client is refused.
 			if _, err = a.share(id, made, a.widestSkew()); err != nil {
 				return err
 			}
 			return refuse(errorcode.KRB_AP_ERR_SKEW, "records are now kept for a wider MaxClockSkew than when this request was recorded, and a replay cannot be ruled out")
 		case added && !nowOr(a.nowFn).Before(made.Add(max(a.skew, defaultClockSkew)+replayMargin)):
 			// An earlier record may have expired by now. The server that made it may know of
-			// no wider skew than this middleware's or the default, and the cache's clock may
-			// be ahead by as much.
+			// no wider skew than this middleware's or the default, and its clock may have been
+			// ahead by as much.
 			return refuse(errorcode.KRB_AP_ERR_SKEW, "the request was held up, and a replay cannot be ruled out")
 		}
 	}
@@ -472,14 +473,17 @@ func (a attempt) record(id [sha256.Size]byte, made time.Time, seen string) error
 	return nil
 }
 
-// share records an authenticator in the ReplayCache for as long as any server with that clock
-// skew might accept it.
+// share records an authenticator in the Storage for as long as any server with that clock skew
+// might accept it. The first count means that it is new.
 func (a attempt) share(id [sha256.Size]byte, made time.Time, skew time.Duration) (added bool, err error) {
-	added, err = a.cfg.ReplayCache.Add(requestContext(a.ctx), hex.EncodeToString(id[:]), made.Add(2*skew+replayMargin))
+	// A Storage returns an error for an expiry in the past. A request that is held up for that
+	// long is refused by record.
+	left := max(made.Add(2*skew+replayMargin).Sub(nowOr(a.nowFn)), time.Millisecond)
+	count, _, err := a.counters.IncrementWithContext(requestContext(a.ctx), replayPrefix+hex.EncodeToString(id[:]), 1, left)
 	if err != nil {
-		return false, &fault{kind: ErrReplayCacheFailed, cause: err}
+		return false, &fault{kind: ErrStorageFailed, cause: err}
 	}
-	return added, nil
+	return count == 1, nil
 }
 
 // moment identifies all authenticators that a client makes for a service in the same
@@ -499,12 +503,12 @@ func (x *exchange) moment() [sha256.Size]byte {
 // measures this with the monotonic clock, so setting the wall clock back locks nobody out.
 func (a attempt) remembers() (time.Duration, error) {
 	since := a.replays.since()
-	if history, ok := a.cfg.ReplayCache.(ReplayHistory); ok {
+	if history, ok := a.cfg.Storage.(ReplayHistory); ok {
 		var err error
 		if since, err = history.Since(requestContext(a.ctx)); err != nil {
-			return 0, &fault{kind: ErrReplayCacheFailed, cause: err}
+			return 0, &fault{kind: ErrStorageFailed, cause: err}
 		}
-	} else if a.cfg.ReplayCache != nil && !a.cfg.StrictReplayProtection {
+	} else if a.cfg.Storage != nil && !a.cfg.StrictReplayProtection {
 		return math.MaxInt64, nil // taken on trust
 	}
 	return a.before.Sub(since), nil

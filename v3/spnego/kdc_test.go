@@ -754,12 +754,12 @@ func (tc trial) run(t *testing.T, strict bool) {
 	}
 
 	// The operator has to learn that a request cannot be remembered.
-	tc.cfg.ReplayCache = &sharedReplays{fails: errors.New("connection refused")}
+	tc.cfg.Storage = &sharedReplays{fails: errors.New("connection refused")}
 	ctx := protectedApp(t, tc.cfg)(tc.kdc.forge(t, tc.mutate).header, over)
 	if !used {
 		requireRejected(t, ctx)
 		return
 	}
 	require.Equal(t, fiber.StatusInternalServerError, ctx.Response.StatusCode())
-	require.ErrorIs(t, failure, ErrReplayCacheFailed)
+	require.ErrorIs(t, failure, ErrStorageFailed)
 }

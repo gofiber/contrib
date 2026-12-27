@@ -32,10 +32,15 @@ var ErrConfigInvalidOfKeytabPrincipalRealm = errors.New("config invalid: keytab 
 // DisablePACDecoding are both set, which would refuse everyone.
 var ErrConfigInvalidOfRequiredPAC = errors.New("config invalid: requiring a PAC takes decoding it")
 
-// ErrConfigInvalidOfUnsharedReplayCache is returned by New when StrictCompliance is set
-// without a ReplayCache. RFC 4120 section 3.2.3 requires servers with the same key to share
-// one, and only the application knows which servers those are.
-var ErrConfigInvalidOfUnsharedReplayCache = errors.New("config invalid: strict compliance takes a replay cache that all servers with the same key share")
+// ErrConfigInvalidOfStorageRequired is returned by New when StrictCompliance is set without a
+// Storage. RFC 4120 section 3.2.3 requires servers with the same key to share one, and only the
+// application knows which servers those are.
+var ErrConfigInvalidOfStorageRequired = errors.New("config invalid: strict compliance takes a storage that all servers with the same key share")
+
+// ErrConfigInvalidOfStorageWithoutIncrement is returned by New when Config.Storage does not
+// implement fiber.IncrementStorage. Without atomic counters, two servers could accept the same
+// request.
+var ErrConfigInvalidOfStorageWithoutIncrement = errors.New("config invalid: the storage does not implement fiber.IncrementStorage")
 
 // errNilKeytab is returned when a KeytabLookupFunc reports success but yields
 // no keytab. It is internal: callers see ErrLookupKeytabFailed.
@@ -44,7 +49,7 @@ var errNilKeytab = errors.New("keytab lookup returned no keytab")
 // ErrSPNEGOHandlerFailed is returned, and passed to Config.OnError, when the middleware fails
 // while authenticating. Either New of the SessionManager could not store a session, in which
 // case its error is wrapped, or something panicked. That includes the SessionManager, the
-// ReplayCache, UserToUserKeys, ChannelBindings and CheckTicket.
+// Storage, UserToUserKeys, ChannelBindings and CheckTicket.
 //
 // A failed Get does not end up here: the request falls through to full validation.
 var ErrSPNEGOHandlerFailed = errors.New("spnego handler reported an internal failure")
@@ -53,6 +58,6 @@ var ErrSPNEGOHandlerFailed = errors.New("spnego handler reported an internal fai
 // Config.UserToUserKeys fails. It wraps that error.
 var ErrUserToUserKeysFailed = errors.New("user-to-user keys failed")
 
-// ErrReplayCacheFailed is returned, and passed to Config.OnError, when
-// Config.ReplayCache fails. It wraps the cache's error.
-var ErrReplayCacheFailed = errors.New("replay cache failed")
+// ErrStorageFailed is returned, and passed to Config.OnError, when Config.Storage fails. It
+// wraps the error of the Storage.
+var ErrStorageFailed = errors.New("storage failed")
