@@ -206,7 +206,7 @@ A client often notices a dropped connection before the server does. When it come
 - It runs at most once for each upload, and not at all if the process dies first or the store fails to finish the upload. In both cases the client may still report success, because all data has arrived. The client is waiting for its last answer in the meantime, so keep it short.
 - For a parallel upload, it runs only for the joined file. Don't serve or process an upload that has `IsPartial` set, because a client can upload a file as a part and never join it.
 - To refuse a file, return `fiber.ErrUnprocessableEntity`, which tus-js-client reports as an error. After a 409, a 423 or a 5xx it may ask how much has arrived, see that nothing is missing and report success.
-- Headers that you set on `c` reach the client. A status or a body doesn't, so send the URL of the finished file in a header.
+- Headers that you set on `c` reach the client, except those that tusd sets itself, such as `Location`. A status or a body doesn't. To send the URL of the finished file, use a header of your own, such as `X-Download-URL`. A page on another origin can read it only if `ExposeHeaders` lists it.
 - An error doesn't delete the upload, and a download route still finds it.
 - Leave the file where it is. A client that didn't get the last answer asks for the upload again, and if the file is gone, it sends all of it once more.
 
