@@ -24,8 +24,8 @@ func TestDashboardDrawsEveryLayout(t *testing.T) {
 	t.Parallel()
 
 	var visit struct {
-		Title, Tooltip, Aloud string
-		Layouts               map[Layout]string
+		Title, Tooltip, Aloud, Rates string
+		Layouts                      map[Layout]string
 	}
 	visitDashboard(t, answerEveryPoll, `
 const layouts = {};
@@ -39,7 +39,8 @@ for (const button of document.querySelectorAll("[data-layout-choice]")) {
 document.querySelector(".svc .hist-input").focus();
 await wait(15000);
 return { title: text("#answer-title"), layouts, tooltip: document.querySelector("#tip").hidden ? "" : text("#tip"),
-  aloud: document.querySelector(".svc .hist-input").getAttribute("aria-valuetext") };`, &visit)
+  aloud: document.querySelector(".svc .hist-input").getAttribute("aria-valuetext"),
+  rates: [1, 0.99999, 0.5, 0.0123].map(percent).join(" ") };`, &visit)
 
 	requireEqual(t, "Checkout is down", visit.Title)
 	for _, layout := range []Layout{LayoutLines, LayoutBars, LayoutTable, LayoutClassic} {
@@ -48,6 +49,7 @@ return { title: text("#answer-title"), layouts, tooltip: document.querySelector(
 	requireEqual(t, "Checkout: Down; Public API: Up; Search: Up", visit.Layouts[LayoutCalendar])
 	requireContains(t, visit.Tooltip, "Checks passed")
 	requireContains(t, visit.Aloud, ": Up so far, 100% uptime, no downtime")
+	requireEqual(t, "100% 99.99% 50.00% 1.23%", visit.Rates)
 }
 
 func TestDashboardPollsOnceAfterRefreshes(t *testing.T) {
@@ -72,17 +74,19 @@ return performance.getEntriesByType("resource").filter((entry) => entry.name.end
 func TestDashboardDescribesOldResultsAsPast(t *testing.T) {
 	t.Parallel()
 
-	var visit struct{ Before, After, Connection, State string }
+	var visit struct{ Before, After, Tones, Connection, State string }
 	visitDashboard(t, func(w http.ResponseWriter, _ StatusResponse) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 	}, `
 await wait(1000);
 const before = text("#answer-title");
+const tone = document.querySelector("#answer").dataset.tone;
 await wait(10000);
-return { before, after: text("#answer-title"), connection: text("#live-text"), state: text(".svc .now .state") };`, &visit)
+return { before, after: text("#answer-title"), tones: tone + ", " + document.querySelector("#answer").dataset.tone, connection: text("#live-text"), state: text(".svc .now .state") };`, &visit)
 
 	requireEqual(t, "Checkout is down", visit.Before)
 	requireContains(t, visit.After, "Checkout was down ")
+	requireEqual(t, "major, old", visit.Tones)
 	requireEqual(t, "Not updating", visit.Connection)
 	requireEqual(t, "Was down", visit.State)
 }
