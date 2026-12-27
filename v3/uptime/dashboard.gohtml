@@ -1,1487 +1,190 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-layout="{{ .Layout }}"{{ if .LayoutFixed }} data-layout-fixed{{ end }}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="{{ .Description }}">
-  <link rel="icon" href="{{ .FaviconURL }}">
+  <meta name="theme-color" content="#0f1114" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff">
   <title>{{ .Title }}</title>
+  <link rel="icon" href="{{ .FaviconURL }}">
   <style>
-:root {
-  color-scheme: light;
-  --bg: #f3f6fa;
-  --panel: rgba(255, 255, 255, 0.72);
-  --panel-soft: rgba(235, 241, 248, 0.62);
-  --text: #0f172a;
-  --muted: #52657f;
-  --border: rgba(139, 156, 181, 0.42);
-  --accent: #0e7490;
-  --accent-soft: rgba(14, 116, 144, 0.1);
-  --good-rgb: 37 190 133;
-  --warn-rgb: 224 173 70;
-  --bad-rgb: 226 92 112;
-  --none-rgb: 142 157 178;
-  --bar-alpha: 0.68;
-  --bar-hover-alpha: 0.88;
-  --dot-good-rgb: 37 190 133;
-  --dot-warn-rgb: 224 173 70;
-  --dot-bad-rgb: 226 92 112;
-  --good-text: #187b56;
-  --bad-text: #d0253e;
-  --good: rgb(var(--good-rgb) / var(--bar-alpha));
-  --warn: rgb(var(--warn-rgb) / var(--bar-alpha));
-  --bad: rgb(var(--bad-rgb) / var(--bar-alpha));
-  --none: rgb(var(--none-rgb) / 0.36);
-  --shadow: 0 10px 26px rgba(40, 54, 74, 0.07);
-  --divider-line: #c46a1b;
-  --divider-glow: #f28c28;
-  --dock-fill: rgba(249, 115, 22, 0.9);
-  --dock-track: rgba(148, 79, 24, 0.12);
-  --dock-face-start: rgba(255, 247, 237, 0.78);
-  --dock-face-end: rgba(255, 237, 213, 0.64);
-  --dock-ring: rgba(154, 52, 18, 0.16);
-  --dock-text: rgba(67, 32, 12, 0.84);
-  --hovercard-bg: rgba(248, 250, 252, 0.88);
-  --hovercard-label: #52657f;
-  --hovercard-value: #0f172a;
-  --hovercard-shadow: 0 14px 34px rgba(45, 59, 78, 0.16);
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --bg: #0c1118;
-    --panel: rgba(21, 28, 38, 0.72);
-    --panel-soft: rgba(15, 22, 31, 0.56);
-    --text: #eef3f8;
-    --muted: #a5b4c3;
-    --border: rgba(128, 148, 171, 0.32);
-    --accent: #67e8f9;
-    --accent-soft: rgba(103, 232, 249, 0.12);
-    --good-rgb: 52 211 153;
-    --warn-rgb: 245 194 82;
-    --bad-rgb: 244 100 124;
-    --none-rgb: 116 131 151;
-    --bar-alpha: 0.72;
-    --bar-hover-alpha: 0.92;
-    --good: rgb(var(--good-rgb) / var(--bar-alpha));
-    --warn: rgb(var(--warn-rgb) / var(--bar-alpha));
-    --bad: rgb(var(--bad-rgb) / var(--bar-alpha));
-    --none: rgb(var(--none-rgb) / 0.34);
-    --good-text: rgb(var(--dot-good-rgb) / 0.98);
-    --bad-text: rgb(var(--dot-bad-rgb) / 0.98);
-    --shadow: none;
-    --divider-line: #3b82f6;
-    --divider-glow: #38bdf8;
-    --dock-fill: rgba(122, 228, 255, 0.88);
-    --dock-track: rgba(255, 255, 255, 0.08);
-    --dock-face-start: rgba(13, 22, 30, 0.78);
-    --dock-face-end: rgba(17, 28, 36, 0.64);
-    --dock-ring: rgba(132, 226, 255, 0.16);
-    --dock-text: rgba(235, 248, 255, 0.88);
-    --hovercard-bg: rgba(18, 26, 36, 0.94);
-    --hovercard-label: #b8c8da;
-    --hovercard-value: #f4f8fb;
-    --hovercard-shadow: 0 18px 42px rgba(0, 0, 0, 0.34);
-  }
-}
-* { box-sizing: border-box; }
-html, body { scrollbar-width: none; }
-html::-webkit-scrollbar, body::-webkit-scrollbar {
-  display: none;
-  width: 0;
-  height: 0;
-}
-body {
-  margin: 0;
-  min-height: 100vh;
-  position: relative;
-  background: var(--bg);
-  color: var(--text);
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  line-height: 1.45;
-  letter-spacing: 0;
-}
-main {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  width: min(1360px, calc(100% - 32px));
-  min-height: 100vh;
-  margin: 0 auto;
-  padding: 20px 0 22px;
-}
-.header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 18px;
-  padding-bottom: 0;
-}
-.header-main { min-width: 0; }
-h1 {
-  margin: 0;
-  overflow-wrap: anywhere;
-  font-size: clamp(1.7rem, 3.2vw, 2.7rem);
-  line-height: 1.05;
-  letter-spacing: 0;
-  font-weight: 780;
-}
-.header-side {
-  display: grid;
-  justify-items: end;
-  gap: 12px;
-}
-button {
-  border: 1px solid var(--border);
-  background: var(--panel);
-  color: var(--text);
-  cursor: pointer;
-  font: inherit;
-  transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease, transform 140ms ease;
-}
-button:hover:not(.bar):not(.insights-toggle) {
-  border-color: var(--accent);
-  transform: translateY(-1px);
-}
-.status-box {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 72px;
-  grid-template-areas:
-    "summary state"
-    "updated response";
-  align-items: center;
-  justify-content: stretch;
-  gap: 7px 18px;
-  color: var(--muted);
-  text-align: right;
-  font-size: 0.92rem;
-  font-variant-numeric: tabular-nums;
-  min-width: 360px;
-  width: 360px;
-}
-.summary-metrics {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  grid-area: summary;
-  justify-self: start;
-  min-width: 0;
-}
-.summary-metric {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 4px;
-  color: var(--muted);
-  font-size: 0.78rem;
-  white-space: nowrap;
-}
-.summary-metric strong {
-  color: var(--text);
-  font-size: 0.9rem;
-  font-weight: 800;
-}
-.summary-metric.up strong { color: var(--good-text); }
-.summary-metric.down strong { color: var(--bad-text); }
-.status-line {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 7px;
-  grid-area: state;
-  color: var(--text);
-  font-weight: 800;
-  justify-self: stretch;
-}
-.status-state {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-#live-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: rgb(var(--dot-good-rgb) / 0.96);
-  box-shadow: 0 0 0 4px rgb(var(--dot-good-rgb) / 0.2);
-}
-#live-dot[data-status="stale"] {
-  background: rgb(var(--dot-warn-rgb) / 0.96);
-  box-shadow: 0 0 0 4px rgb(var(--dot-warn-rgb) / 0.2);
-}
-#live-dot[data-status="error"] {
-  background: rgb(var(--dot-bad-rgb) / 0.96);
-  box-shadow: 0 0 0 4px rgb(var(--dot-bad-rgb) / 0.2);
-}
-#updated-at {
-  grid-area: updated;
-  justify-self: start;
-  white-space: nowrap;
-}
-#response-time {
-  grid-area: response;
-  justify-self: stretch;
-  text-align: left;
-  white-space: nowrap;
-}
-.header-divider {
-  position: relative;
-  height: 38px;
-  overflow: hidden;
-  margin: 4px 0;
-}
-.header-divider:before {
-  content: "";
-  position: absolute;
-  left: 6%;
-  right: 6%;
-  top: 50%;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--divider-line), transparent 78%), transparent);
-}
-.header-divider:after {
-  content: "";
-  top: 50%;
-  position: absolute;
-  left: 6%;
-  width: 18%;
-  height: 2px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--divider-glow), transparent 24%), transparent);
-  box-shadow: 0 0 22px color-mix(in srgb, var(--divider-glow), transparent 64%);
-  animation: moveGlow 3.2s ease-in-out infinite;
-}
-@keyframes moveGlow {
-  0% { transform: translateX(-30%); opacity: 0; }
-  18%, 82% { opacity: 1; }
-  100% { transform: translateX(470%); opacity: 0; }
-}
-.description-card {
-  margin-top: 4px;
-  padding: 12px 14px 12px 16px;
-  border-left: 3px solid var(--accent);
-  border-radius: 0 8px 8px 0;
-  background: color-mix(in srgb, var(--panel), transparent 36%);
-  color: var(--muted);
-  font-size: 0.93rem;
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--border), transparent 65%);
-}
-.description-card p {
-  margin: 0;
-}
-.services {
-  display: grid;
-  gap: 14px;
-  margin-top: 20px;
-}
-.service {
-  display: grid;
-  grid-template-columns: minmax(180px, 270px) minmax(0, 1fr);
-  gap: 8px 18px;
-  align-items: center;
-  min-width: 0;
-  padding: 15px;
-  background: var(--panel);
-  border: 3px solid var(--border);
-  border-radius: 8px;
-  box-shadow: var(--shadow);
-  overflow: visible;
-}
-.service-heading {
-  grid-column: 1 / -1;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-width: 0;
-}
-.service-name {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-.service-dot {
-  width: 10px;
-  height: 10px;
-  flex: 0 0 auto;
-  border-radius: 50%;
-  background: rgb(var(--dot-bad-rgb) / 0.96);
-  box-shadow: 0 0 0 4px rgb(var(--dot-bad-rgb) / 0.18);
-}
-.service-dot.up {
-  background: rgb(var(--dot-good-rgb) / 0.96);
-  box-shadow: 0 0 0 4px rgb(var(--dot-good-rgb) / 0.18);
-}
-.name {
-  min-width: 0;
-  font-weight: 800;
-  overflow-wrap: anywhere;
-}
-.description {
-  margin-top: 4px;
-  color: var(--muted);
-  font-size: 0.86rem;
-  overflow-wrap: anywhere;
-}
-.last-seen {
-  margin-top: 7px;
-  color: var(--muted);
-  font-size: 0.8rem;
-}
-.bars {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(7px, 1fr);
-  gap: 4px;
-  align-items: end;
-  min-width: 0;
-  max-width: 100%;
-  min-height: 44px;
-  overflow: visible;
-}
-.bar {
-  position: relative;
-  height: 38px;
-  min-width: 7px;
-  padding: 0;
-  border: 0;
-  border-radius: 3px;
-  background: var(--none);
-  cursor: pointer;
-  transition: background-color 120ms ease, filter 120ms ease;
-}
-.bar:hover,
-.bar.is-active {
-  outline: none;
-  box-shadow: none;
-  transform: none;
-  filter: saturate(1.04) brightness(.9);
-}
-.bar:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-  box-shadow: none;
-  transform: none;
-  filter: saturate(1.04) brightness(.9);
-}
-.bar.green { background-color: rgb(var(--good-rgb) / var(--bar-alpha)); }
-.bar.yellow { background-color: rgb(var(--warn-rgb) / var(--bar-alpha)); }
-.bar.red { background-color: rgb(var(--bad-rgb) / var(--bar-alpha)); }
-.bar.gray {
-  background-color: var(--none);
-  opacity: .72;
-}
-.bar.green:hover,
-.bar.green:focus-visible,
-.bar.green.is-active {
-  background-color: rgb(var(--good-rgb) / var(--bar-hover-alpha));
-}
-.bar.yellow:hover,
-.bar.yellow:focus-visible,
-.bar.yellow.is-active {
-  background-color: rgb(var(--warn-rgb) / var(--bar-hover-alpha));
-}
-.bar.red:hover,
-.bar.red:focus-visible,
-.bar.red.is-active {
-  background-color: rgb(var(--bad-rgb) / var(--bar-hover-alpha));
-}
-.bar.gray:hover,
-.bar.gray:focus-visible,
-.bar.gray.is-active {
-  background-color: rgb(var(--none-rgb) / 0.52);
-}
-.insights-toggle {
-  display: inline-flex;
-  align-items: center;
-  flex: 0 0 auto;
-  gap: 9px;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 4px;
-  background-color: transparent;
-  color: var(--muted);
-  font-size: 0.8rem;
-  line-height: 1.25;
-  transition: background-color 500ms ease;
-}
-.insights-toggle:hover { background-color: var(--accent-soft); }
-.insights-icon {
-  display: block;
-  width: 14px;
-  height: 14px;
-  flex: 0 0 auto;
-  transform-origin: center;
-  transition: transform 200ms ease;
-}
-.insights-toggle[aria-expanded="true"] .insights-icon { transform: rotate(-180deg); }
-.insights-toggle:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.service-insights {
-  grid-column: 1 / -1;
-  display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
-  gap: 24px;
-  align-items: center;
-  min-width: 0;
-  margin-top: 10px;
-}
-.service-insights[hidden] { display: none; }
-.insights-metrics {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  margin: 0;
-  background: var(--panel-soft);
-  border-radius: 6px;
-  overflow: hidden;
-}
-.insights-metric {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  padding: 12px 14px;
-  overflow-wrap: anywhere;
-}
-.insights-metric:nth-child(even) { border-left: 1px solid var(--border); }
-.insights-metric:nth-child(n+3) { border-top: 1px solid var(--border); }
-.insights-metric dt { color: var(--muted); font-size: 0.75rem; }
-.insights-metric dd {
-  margin: 4px 0 0;
-  font-size: 1.15rem;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-.insights-trend { min-width: 0; margin: 0; }
-.insights-trend figcaption { color: var(--muted); font-size: 0.8rem; margin-bottom: 12px; }
-.trend-plot { display: grid; grid-template-columns: 48px minmax(0, 1fr); }
-.trend-axis {
-  position: relative;
-  color: var(--muted);
-  font-size: 0.7rem;
-  font-variant-numeric: tabular-nums;
-}
-.trend-axis span {
-  position: absolute;
-  right: 8px;
-  transform: translateY(-50%);
-}
-.trend-svg {
-  display: block;
-  width: 100%;
-  height: 128px;
-  overflow: visible;
-  /* Vertical swipes scroll the page; horizontal drags scrub the chart. */
-  touch-action: pan-y pinch-zoom;
-}
-.trend-grid, .trend-guide, .trend-ticks { stroke: var(--border); stroke-width: 1; }
-.trend-guide, .trend-focus-guide { stroke-dasharray: 3 3; }
-.trend-guide { stroke: var(--muted); }
-.trend-focus-guide { stroke: var(--accent); stroke-width: 1; }
-.trend-path {
-  fill: none;
-  stroke: var(--accent);
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.trend-point { fill: var(--accent); }
-.trend-dates {
-  position: relative;
-  height: 1.45em;
-  margin: 6px 0 0 48px;
-  color: var(--muted);
-  font-size: 0.7rem;
-}
-.trend-dates span {
-  position: absolute;
-  transform: translateX(-50%);
-  white-space: nowrap;
-}
-.trend-dates span:first-child:not(:only-child) { transform: none; }
-.trend-dates span:last-child:not(:only-child) { transform: translateX(-100%); }
-.trend-empty { margin: 0; padding: 36px 0; color: var(--muted); text-align: center; }
-.empty {
-  margin-top: 28px;
-  padding: 18px 0;
-  color: var(--muted);
-}
-.storage-error {
-  margin-top: 16px;
-  padding: 12px 14px;
-  color: var(--text);
-  background: color-mix(in srgb, var(--warn), transparent 84%);
-  border: 1px solid color-mix(in srgb, var(--warn), var(--border) 36%);
-  border-radius: 8px;
-  overflow-wrap: anywhere;
-}
-.hovercard {
-  position: fixed;
-  left: 0;
-  top: 0;
-  z-index: 1000;
-  display: block;
-  width: min(286px, calc(100vw - 24px));
-  padding: 12px;
-  text-align: left;
-  background: var(--hovercard-bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  box-shadow: var(--hovercard-shadow);
-  pointer-events: none;
-  opacity: 0;
-  visibility: hidden;
-  backdrop-filter: blur(10px);
-  transition: opacity 120ms ease, visibility 120ms ease;
-}
-.hovercard[hidden] {
-  display: none;
-}
-#trend-hovercard { width: min(244px, calc(100vw - 24px)); }
-.hovercard.is-visible {
-  opacity: 1;
-  visibility: visible;
-}
-.hovercard-title {
-  display: block;
-  margin-bottom: 9px;
-  color: var(--accent);
-  font-weight: 800;
-}
-.hovercard-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 4px 0;
-  color: var(--hovercard-label);
-  font-size: 0.86rem;
-}
-.hovercard-row strong {
-  color: var(--hovercard-value);
-  font-weight: 800;
-  text-align: right;
-}
-.hovercard-note {
-  display: block;
-  padding: 2px 0 1px;
-  color: var(--hovercard-label);
-  font-size: 0.86rem;
-}
-footer {
-  margin-top: auto;
-  padding-top: 20px;
-  color: var(--muted);
-  font-size: 0.82rem;
-  text-align: center;
-}
-.page-scroll-dock {
-  --scroll-progress: 0%;
-  position: fixed;
-  right: 22px;
-  bottom: 22px;
-  z-index: 85;
-  display: grid;
-  place-items: center;
-  width: 46px;
-  height: 46px;
-  border: 0;
-  border-radius: 999px;
-  padding: 0;
-  background:
-    conic-gradient(from 220deg, var(--dock-fill) var(--scroll-progress), var(--dock-track) 0),
-    radial-gradient(circle at 32% 28%, rgba(255, 255, 255, 0.14), transparent 48%);
-  color: var(--dock-text);
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(4px);
-  box-shadow:
-    0 12px 32px rgba(8, 14, 20, 0.2),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-  transition: opacity 180ms ease, box-shadow 180ms ease, filter 180ms ease, transform 180ms ease;
-}
-.page-scroll-dock--visible {
-  opacity: 0.78;
-  pointer-events: auto;
-  transform: translateY(0);
-}
-.page-scroll-dock:before {
-  content: "";
-  position: absolute;
-  inset: 4px;
-  border-radius: inherit;
-  background: linear-gradient(180deg, var(--dock-face-start), var(--dock-face-end));
-}
-.page-scroll-dock:after {
-  content: "";
-  position: absolute;
-  inset: 11px;
-  border-radius: inherit;
-  border: 1px solid var(--dock-ring);
-  opacity: 0.7;
-}
-.page-scroll-dock:hover {
-  opacity: 0.93;
-  box-shadow:
-    0 14px 34px rgba(8, 14, 20, 0.24),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.1);
-  filter: saturate(1.06);
-}
-.page-scroll-dock__core {
-  position: relative;
-  z-index: 1;
-  font-size: 0.64rem;
-  font-weight: 650;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0;
-}
-@media (max-width: 760px) {
-  main {
-    width: min(100% - 24px, 1360px);
-    padding-top: 22px;
-  }
-  .header {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .header-main { text-align: center; }
-  .header-side,
-  .status-box {
-    text-align: left;
-    min-width: 0;
-    width: 100%;
-  }
-  .summary-metrics {
-    flex-wrap: wrap;
-  }
-  .status-line { justify-self: end; }
-  .service { grid-template-columns: 1fr; }
-  .service-insights { grid-template-columns: 1fr; gap: 18px; }
-  .bars {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    min-height: 0;
-    gap: 3px;
-  }
-  .bar {
-    flex: 0 0 6px;
-    width: 6px;
-    height: 24px;
-  }
-}
-@media (max-width: 480px) {
-  .trend-dates .trend-date-secondary { display: none; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .header-divider:after { animation: none; }
-  .bar,
-  .hovercard,
-  .insights-toggle,
-  .insights-icon,
-  button { transition: none; }
-}
+{{ template "dashboard.css" }}
   </style>
+  <script>
+// Applies a saved theme and layout before the first paint. If storage is blocked or
+// holds an unknown value, the page uses the system theme and the configured layout.
+(function() {
+  const page = document.documentElement;
+  const saved = { theme: null, layout: null };
+  try {
+    saved.theme = window.localStorage.getItem("uptime:theme");
+    saved.layout = window.localStorage.getItem("uptime:layout");
+  } catch (err) {}
+  const systemTheme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  const themeSaved = ["light", "dark"].includes(saved.theme);
+  page.toggleAttribute("data-theme-saved", themeSaved);
+  page.dataset.theme = themeSaved ? saved.theme : systemTheme;
+  page.dataset.defaultLayout = page.dataset.layout;
+  if (!page.hasAttribute("data-layout-fixed") && ["lines", "bars", "calendar", "table", "classic"].includes(saved.layout)) {
+    page.dataset.layout = saved.layout;
+  }
+  // Set up the side panel of the table layout now. Later, the title would visibly move
+  // into it.
+  page.toggleAttribute("data-side", {{ gt (len .Plain.Services) 0 }} && page.dataset.layout === "table" && window.matchMedia("(min-width: 68.75em)").matches);
+  // The script at the end of the page runs before DOMContentLoaded. If it failed, for
+  // example in an old browser, show the plain table instead. The timeout does the same
+  // if the rest of the page is very late or never arrives.
+  page.dataset.script = "loading";
+  const showTable = function() {
+    if (page.dataset.script === "ready") return;
+    page.removeAttribute("data-script");
+    page.removeAttribute("data-side");
+  };
+  document.addEventListener("DOMContentLoaded", showTable);
+  window.setTimeout(showTable, 10000);
+})();
+  </script>
 </head>
-<body>
-  <main>
-    <header class="header">
-      <div class="header-main">
+<body id="page-top">
+  <svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false">
+    <symbol id="i-up" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6.5 10.3l2.3 2.3 4.7-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-some" viewBox="0 0 20 20"><circle cx="10" cy="10" r="9.1" fill="currentColor"/><path d="M6.4 10h7.2" fill="none" stroke="var(--on-some)" stroke-width="2.1" stroke-linecap="round"/></symbol>
+    <symbol id="i-major" viewBox="0 0 20 20"><circle cx="10" cy="10" r="9.1" fill="currentColor"/><path d="M6.9 6.9l6.2 6.2M13.1 6.9l-6.2 6.2" fill="none" stroke="var(--on-major)" stroke-width="2.1" stroke-linecap="round"/></symbol>
+    <symbol id="i-none" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="2.2 3" stroke-linecap="round"/></symbol>
+    <symbol id="i-old" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 5.6V10l2.9 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-warn" viewBox="0 0 20 20"><path d="M8.7 3.1a1.5 1.5 0 0 1 2.6 0l6.5 11.6a1.5 1.5 0 0 1-1.3 2.2h-13a1.5 1.5 0 0 1-1.3-2.2z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M10 7.8v3.6M10 14v.1" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.4v2.7h-2.7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.7" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.6v1.2M8 13.2v1.2M1.6 8h1.2M13.2 8h1.2M3.5 3.5l.8.8M11.7 11.7l.8.8M12.5 3.5l-.8.8M4.3 11.7l-.8.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 16 16"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.5 10.5l3.4 3.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+  </svg>
+  <a class="skip needs-js" href="#services">Skip to the services</a>
+
+  <div class="page">
+    <header class="top" id="top">
+      <div class="brand">
         <h1>{{ .Title }}</h1>
+        <p>{{ .Description }}</p>
       </div>
-      <div class="header-side">
-        <div class="status-box">
-          <span class="summary-metrics" role="group" aria-label="Service summary">
-            <span class="summary-metric"><strong id="summary-services">0</strong> services</span>
-            <span class="summary-metric up"><strong id="summary-up">0</strong> up</span>
-            <span class="summary-metric down"><strong id="summary-down">0</strong> down</span>
+      <div class="conn needs-js" id="conn">
+        <div class="conn-state">
+          <span class="live" id="live">
+            <svg class="icon" aria-hidden="true" focusable="false"><use id="live-icon"></use></svg>
+            <span id="live-text"></span>
           </span>
-          <div id="live-status" class="status-line" role="status">
-            <span class="status-state">
-              <span id="live-dot" data-status="live"></span>
-              <span id="live-text">LIVE</span>
-            </span>
-          </div>
-          <span id="updated-at" title="Status generation time">-</span>
-          <span id="response-time" title="Status request time">-</span>
+          <span class="updated">Updated <span id="updated-at">-</span> <span class="took" id="response-time"></span></span>
         </div>
+        <div class="seg theme" role="group" aria-label="Color theme">
+          <button type="button" data-theme-choice="light" aria-label="Light theme" title="Light theme" aria-pressed="false"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sun"></use></svg></button>
+          <button type="button" data-theme-choice="dark" aria-label="Dark theme" title="Dark theme" aria-pressed="false"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-moon"></use></svg></button>
+        </div>
+        <button class="button refresh" id="refresh" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg><span>Refresh</span></button>
       </div>
     </header>
-    <div class="header-divider" aria-hidden="true"></div>
-    <aside class="description-card" aria-label="Page description">
-      <p>{{ .Description }}</p>
-    </aside>
 
-    <section class="services" id="services" aria-label="Services"></section>
-    <footer>{{ .Footer }}</footer>
-  </main>
+    <main class="main" id="main">
+      <p class="loading" id="loading">Loading results.</p>
+      <section class="answer needs-js" id="answer" aria-labelledby="answer-title">
+        <svg class="icon answer-icon" aria-hidden="true" focusable="false"><use id="answer-icon"></use></svg>
+        <div>
+          <h2 id="answer-title"></h2>
+          <p id="answer-detail"></p>
+        </div>
+      </section>
+      <div class="notices needs-js" id="notices"></div>
 
-  <button id="page-scroll-dock" class="page-scroll-dock" type="button" title="Scroll up" aria-label="Scroll up; scroll progress 0%">
-    <span id="page-scroll-dock-value" class="page-scroll-dock__core">0%</span>
-  </button>
-  <div id="uptime-hovercard" class="hovercard" role="tooltip" hidden></div>
-  <div id="trend-hovercard" class="hovercard" aria-hidden="true" hidden></div>
+      <section class="board needs-js" id="board" aria-labelledby="board-title">
+        <div class="tools" id="tools">
+          <h2 class="board-title" id="board-title">Services</h2>
+          <div class="filters needs-js" id="filters" role="group" aria-label="Show">
+            <button type="button" data-filter="all" aria-pressed="true"><span>All<span class="long"> services</span></span> <span class="count" id="summary-services"></span></button>
+            <button type="button" data-filter="down" aria-pressed="false"><span>Down</span> <span class="count" id="summary-down"></span></button>
+            <button type="button" data-filter="troubled" aria-pressed="false"><span>With downtime</span> <span class="count" id="summary-troubled"></span></button>
+          </div>
+          <ul class="key" id="key" role="list" aria-label="Key"></ul>
+          {{- if not .LayoutFixed }}
+          <div class="seg layouts" id="layouts" role="group" aria-label="Layout">
+            <button type="button" data-layout-choice="lines" aria-pressed="false">Lines</button>
+            <button type="button" data-layout-choice="bars" aria-pressed="false">Bars</button>
+            <button type="button" data-layout-choice="calendar" aria-pressed="false">Calendar</button>
+            <button type="button" data-layout-choice="table" aria-pressed="false">Table</button>
+            <button type="button" data-layout-choice="classic" aria-pressed="false">Classic</button>
+          </div>
+          {{- end }}
+        </div>
+        <div class="find" id="find" hidden>
+          <label class="search">
+            <span class="sr">Find a service</span>
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg>
+            <input id="search" type="search" placeholder="Find a service" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="sort">
+            <span>Sort by</span>
+            <span class="select">
+              <select id="sort" autocomplete="off">
+                <option value="status">Down first</option>
+                <option value="name">Name</option>
+                <option value="uptime">Lowest uptime</option>
+                <option value="downtime">Most downtime</option>
+              </select>
+              <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron"></use></svg>
+            </span>
+          </label>
+        </div>
+        <figure class="overview" id="overview" hidden></figure>
+        <div class="columns" id="columns" aria-hidden="true"></div>
+        <ul class="services" id="services" role="list" tabindex="-1" aria-label="Services"></ul>
+        <div class="empty" id="empty" hidden></div>
+      </section>
+
+      {{- with .Plain }}
+      <div class="plain-page" id="plain">
+        {{- with .StorageNote }}
+        <div class="notice"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-warn"></use></svg><p>{{ . }}</p></div>
+        {{- end }}
+        {{- with .Answer }}
+        <h2 class="plain-answer">{{ . }}{{ range $index, $name := $.Plain.Down }}{{ if $index }}, {{ else }}: {{ end }}<bdi>{{ $name }}</bdi>{{ end }}{{ with $.Plain.MoreDown }}, and {{ . }} more{{ end }}</h2>
+        {{- end }}
+        <p class="plain-note">This table does not update by itself. The live page with the daily history appears here once it has loaded. It needs JavaScript and a current browser.</p>
+        <div class="plain-wrap">
+          <table class="plain">
+            <caption>Results from {{ .Generated }}</caption>
+            <thead>
+              <tr><th scope="col">Service</th><th scope="col">Status</th><th scope="col">Uptime</th><th scope="col">Estimated downtime</th><th scope="col">Last seen</th></tr>
+            </thead>
+            <tbody>
+              {{- range .Services }}
+              <tr>
+                <th scope="row">{{ .Name }}{{ with .Description }}<small>{{ . }}</small>{{ end }}</th>
+                <td data-label="Status">{{ if .Up }}Up{{ else }}<strong>Down</strong>{{ end }}</td>
+                <td data-label="Uptime">{{ .Uptime }}</td>
+                <td data-label="Estimated downtime">{{ .Downtime }}</td>
+                <td data-label="Last seen">{{ .LastSeen }}</td>
+              </tr>
+              {{- else }}
+              <tr><td colspan="5">No service has reported a heartbeat yet.</td></tr>
+              {{- end }}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      {{- end }}
+    </main>
+
+    <footer class="foot">
+      <p>{{ .Footer }}</p>
+      <a class="to-top needs-js" id="to-top" href="#page-top" hidden>Back to top</a>
+    </footer>
+  </div>
+
+  <div class="tip" id="tip" aria-hidden="true" hidden></div>
+  <p class="sr" id="announcer" role="status"></p>
   <script>
 const initialStatus = {{ .StatusJSON }};
 const apiPath = {{ .APIPathJSON }};
-const refreshMS = {{.RefreshMS}};
-const messages = {
-  live: "LIVE",
-  stale: "STALE",
-  error: "ERROR",
-  staleDetail: "No successful refresh recently; showing the last successful snapshot",
-  failedDetail: "The latest refresh failed; showing the last successful snapshot",
-  storageDetail: "The status API reports a storage error",
-  noServices: "No services have reported heartbeats yet.",
-  storageError: "Storage error",
-  uptime: "Uptime",
-  slots: "Up slots",
-  downtime: "Estimated downtime",
-  noData: "No data"
-};
-window.uptimeConfig = { apiPath, refreshMS };
-window.uptimeInitialStatus = initialStatus;
-
-const $ = (id) => document.getElementById(id);
-let currentStatus = "live";
-let lastStatus = initialStatus;
-let lastSuccessAt = initialStatus ? Date.now() : 0;
-let activeBar = null;
-let refreshInFlight = false;
-let refreshTimer = 0;
-let lastRefreshStarted = -Infinity;
-const pollMS = Math.max(Number(refreshMS) || 10000, 10000);
-const expandedServices = new Set();
-const trendCharts = new Map();
-const CHART_POINT_PROXIMITY = 16;
-const CHART_TOOLTIP_OFFSET = 12;
-const CHART_TOOLTIP_MARGIN = 12;
-// Lower bounds of the trend plot, tightest first. Each splits into four equal
-// steps that read as round percentages, such as 99.75, 99.5, 99.25 or 85, 70, 55.
-const TREND_FLOORS = [0.99, 0.98, 0.96, 0.92, 0.9, 0.8, 0.6, 0.4, 0.2, 0];
-let activeTrend = null;
-let trendTooltipOwner = null;
-let trendTooltipIndex = -1;
-let trendTooltipWidth = 0;
-let trendTooltipHeight = 0;
-
-function t(key) {
-  return messages[key] || key;
-}
-
-function setStatus(status, detail) {
-  currentStatus = status;
-  // The status line is a live region, so rewrite it only when the state changes.
-  const label = t(status);
-  const text = $("live-text");
-  if (text.textContent !== label) text.textContent = label;
-  $("live-dot").dataset.status = status;
-  const line = $("live-status");
-  if (!detail) {
-    line.removeAttribute("title");
-  } else if (line.title !== detail) {
-    line.title = detail;
-  }
-}
-
-function formatTime(value) {
-  if (!value) return "-";
-  if (isZeroTime(value)) return "Never";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "-";
-  const pad = (item) => String(item).padStart(2, "0");
-  return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " +
-    pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
-}
-
-function isZeroTime(value) {
-  return typeof value === "string" && value.indexOf("0001-01-01") === 0;
-}
-
-function cardRow(label, value) {
-  const item = document.createElement("span");
-  item.className = "hovercard-row";
-  const left = document.createElement("span");
-  left.textContent = label;
-  const right = document.createElement("strong");
-  right.textContent = value;
-  item.append(left, right);
-  return item;
-}
-
-function cardNote(value) {
-  const item = document.createElement("span");
-  item.className = "hovercard-note";
-  item.textContent = value;
-  return item;
-}
-
-function dayMarkup(day) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "bar " + day.status;
-  button.setAttribute("aria-label", day.day + " " + percent(day.uptime_rate));
-  button.dataset.day = day.day;
-  button.dataset.rate = percent(day.uptime_rate);
-  button.dataset.upSlots = String(day.up_slots);
-  button.dataset.expectedSlots = String(day.expected_slots);
-  button.dataset.downtime = formatSeconds(day.estimated_downtime_seconds);
-  button.dataset.finalized = String(day.finalized);
-  button.dataset.hasData = String(day.has_data);
-  return button;
-}
-
-function hoverCard() {
-  return $("uptime-hovercard");
-}
-
-function renderHoverCard(bar) {
-  const card = hoverCard();
-  if (!card) return;
-  card.replaceChildren();
-  const title = document.createElement("span");
-  title.className = "hovercard-title";
-  title.textContent = bar.dataset.day || "";
-  card.appendChild(title);
-  if (bar.dataset.hasData !== "true") {
-    card.appendChild(cardNote(t("noData")));
-    return;
-  }
-  card.appendChild(cardRow(t("uptime"), bar.dataset.rate || "0.00%"));
-  card.appendChild(cardRow(t("slots"), (bar.dataset.upSlots || "0") + " / " + (bar.dataset.expectedSlots || "0")));
-  card.appendChild(cardRow(t("downtime"), bar.dataset.downtime || "0s"));
-}
-
-function placeHoverCard(bar) {
-  const card = hoverCard();
-  if (!card || !bar || card.hidden) return;
-  const rect = bar.getBoundingClientRect();
-  const gap = 12;
-  const margin = 12;
-  const width = card.offsetWidth;
-  const height = card.offsetHeight;
-  let left = rect.left + rect.width / 2 - width / 2;
-  let top = rect.bottom + gap;
-
-  left = Math.max(margin, Math.min(left, window.innerWidth - width - margin));
-  if (top + height > window.innerHeight - margin) {
-    top = rect.top - height - gap;
-  }
-  top = Math.max(margin, Math.min(top, window.innerHeight - height - margin));
-
-  card.style.left = left + "px";
-  card.style.top = top + "px";
-}
-
-function showHoverCard(bar) {
-  const card = hoverCard();
-  if (!card) return;
-  activeBar = bar;
-  renderHoverCard(bar);
-  card.hidden = false;
-  placeHoverCard(bar);
-  card.classList.add("is-visible");
-}
-
-function hideHoverCard() {
-  const card = hoverCard();
-  if (!card) return;
-  card.classList.remove("is-visible");
-  card.hidden = true;
-  activeBar = null;
-}
-
-function repositionHoverCard() {
-  if (activeBar) placeHoverCard(activeBar);
-}
-
-function activateBar(bar) {
-  document.querySelectorAll(".bar.is-active").forEach(function(active) {
-    if (active !== bar) active.classList.remove("is-active");
-  });
-  bar.classList.add("is-active");
-  showHoverCard(bar);
-}
-
-function deactivateBar(bar) {
-  bar.classList.remove("is-active");
-  if (activeBar === bar) hideHoverCard();
-}
-
-function bindBars() {
-  document.querySelectorAll(".bar").forEach(function(bar) {
-    bar.addEventListener("pointerenter", function() { activateBar(bar); });
-    bar.addEventListener("pointerleave", function() { deactivateBar(bar); });
-    bar.addEventListener("focus", function() { activateBar(bar); });
-    bar.addEventListener("blur", function() { deactivateBar(bar); });
-    bar.addEventListener("click", function() { activateBar(bar); });
-  });
-}
-
-function svgNode(name, attributes) {
-  const node = document.createElementNS("http://www.w3.org/2000/svg", name);
-  Object.entries(attributes).forEach(([key, value]) => node.setAttribute(key, String(value)));
-  return node;
-}
-
-function renderInsightsToggle(article, heading, service, index) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "insights-toggle";
-  button.textContent = "Insights";
-  button.dataset.serviceId = service.id;
-  const icon = svgNode("svg", {
-    class: "insights-icon", viewBox: "0 0 16 16", "aria-hidden": "true", focusable: "false",
-    fill: "none", stroke: "currentColor", "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round"
-  });
-  icon.appendChild(svgNode("path", { d: "M4 6 8 10 12 6" }));
-  button.appendChild(icon);
-  const container = document.createElement("div");
-  container.className = "service-insights";
-  container.id = "service-insights-" + index;
-  button.setAttribute("aria-controls", container.id);
-  function setExpanded(expanded) {
-    button.setAttribute("aria-expanded", String(expanded));
-    container.hidden = !expanded;
-    container.replaceChildren();
-    if (expanded) renderServiceInsights(container, service);
-  }
-  button.addEventListener("click", function() {
-    const expanded = !expandedServices.has(service.id);
-    if (expanded) expandedServices.add(service.id);
-    else expandedServices.delete(service.id);
-    hideTrendHoverCard();
-    setExpanded(expanded);
-  });
-  setExpanded(expandedServices.has(service.id));
-  heading.appendChild(button);
-  article.appendChild(container);
-}
-
-function formatDays(days, capped) {
-  return days + (capped ? "+" : "") + (days === 1 && !capped ? " day" : " days");
-}
-
-function renderServiceInsights(container, service) {
-  const summary = service.summary || {};
-  const metrics = document.createElement("dl");
-  metrics.className = "insights-metrics";
-  const values = [
-    ["Availability", percent(summary.availability_rate)],
-    ["Downtime", formatSeconds(summary.estimated_downtime_seconds)],
-    ["Affected days", formatDays(summary.affected_days, false)],
-    ["Stable streak", formatDays(summary.stable_streak_days, summary.stable_streak_capped)]
-  ];
-  values.forEach(function(entry) {
-    const metric = document.createElement("div");
-    metric.className = "insights-metric";
-    const label = document.createElement("dt");
-    label.textContent = entry[0];
-    const value = document.createElement("dd");
-    value.textContent = summary.has_data ? entry[1] : "—";
-    metric.append(label, value);
-    metrics.appendChild(metric);
-  });
-  container.append(metrics, renderTrendChart(service.daily || [], service.id));
-}
-
-function validTrendDay(day) {
-  return day.has_data && day.expected_slots > 0;
-}
-
-function trendDomain(days) {
-  let minimum = 1;
-  days.forEach(function(day) {
-    if (validTrendDay(day) && Number.isFinite(day.uptime_rate)) {
-      minimum = Math.min(minimum, day.uptime_rate);
-    }
-  });
-  // The lowest day stays a few percent of the plot above its bottom edge.
-  const lower = TREND_FLOORS.find(function(floor) {
-    return minimum - floor >= (1 - floor) * 0.04;
-  });
-  return lower === undefined ? 0 : lower;
-}
-
-function trendSummary(days) {
-  const valid = days.filter(validTrendDay);
-  const latest = valid[valid.length - 1];
-  const lowest = valid.reduce(function(low, day) {
-    return day.uptime_rate < low.uptime_rate ? day : low;
-  });
-  return "Daily availability over " + formatDays(days.length, false) + ": latest " +
-    percent(latest.uptime_rate) + " on " + latest.day + ", lowest " +
-    percent(lowest.uptime_rate) + " on " + lowest.day;
-}
-
-function buildTrendPath(days, x, y) {
-  let connected = false;
-  const commands = [];
-  days.forEach(function(day, index) {
-    if (!validTrendDay(day)) {
-      connected = false;
-      return;
-    }
-    commands.push((connected ? "L" : "M") + x(index) + " " + y(day.uptime_rate));
-    // A round-capped zero-length segment also shows isolated valid days.
-    if (!connected) commands.push("l0 0");
-    connected = true;
-  });
-  return commands.join(" ");
-}
-
-function nearestTrendIndex(clientX, rect, count) {
-  if (count <= 1 || rect.width <= 0) return 0;
-  const fraction = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-  return Math.round(fraction * (count - 1));
-}
-
-function trendCursorX(clientX, rect) {
-  return 8 + Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) * 584;
-}
-
-function trendPointFocused(rect, x, y, clientX, clientY) {
-  const pointClientX = rect.left + (x - 8) / 584 * rect.width;
-  const pointClientY = rect.top + (y - 8) / 112 * rect.height;
-  return Math.abs(pointClientX - clientX) <= CHART_POINT_PROXIMITY &&
-    Math.abs(pointClientY - clientY) <= CHART_POINT_PROXIMITY;
-}
-
-function trendTickIndices(count) {
-  const ticks = Math.min(count, 5);
-  return Array.from({ length: ticks }, (_, index) => ticks > 1 ? Math.round(index * (count - 1) / (ticks - 1)) : 0);
-}
-
-function hideTrendHoverCard() {
-  const card = $("trend-hovercard");
-  card.hidden = true;
-  card.classList.remove("is-visible");
-  if (activeTrend) {
-    activeTrend.pointerActive = false;
-    if (activeTrend.hoverFrame !== null) {
-      window.cancelAnimationFrame(activeTrend.hoverFrame);
-      activeTrend.hoverFrame = null;
-    }
-    activeTrend.guide.setAttribute("visibility", "hidden");
-    activeTrend.focusGuide.setAttribute("visibility", "hidden");
-    activeTrend.point.setAttribute("visibility", "hidden");
-    activeTrend = null;
-  }
-  trendTooltipOwner = null;
-  trendTooltipIndex = -1;
-}
-
-// Every refresh rebuilds the charts. A tooltip pinned by a tap stays on screen
-// and moves to the rebuilt chart of the same service; any other one is hidden.
-function releasePinnedTrend() {
-  const pinned = activeTrend && activeTrend.pointerTouch ? activeTrend : null;
-  if (!pinned) {
-    hideTrendHoverCard();
-    return null;
-  }
-  if (pinned.hoverFrame !== null) window.cancelAnimationFrame(pinned.hoverFrame);
-  pinned.hoverFrame = null;
-  activeTrend = null;
-  return pinned;
-}
-
-function repinTrend(pinned) {
-  if (!pinned) return;
-  const trend = trendCharts.get(pinned.serviceID);
-  if (!trend) {
-    hideTrendHoverCard();
-    return;
-  }
-  // Own the visible tooltip first so tracking moves it instead of hiding it.
-  activeTrend = trend;
-  trend.track({ pointerType: "touch", clientX: pinned.pointerClientX, clientY: pinned.pointerClientY });
-}
-
-function showTrendHoverCard(owner, index, day) {
-  const card = $("trend-hovercard");
-  card.hidden = false;
-  if (trendTooltipOwner !== owner || trendTooltipIndex !== index) {
-    const title = document.createElement("span");
-    title.className = "hovercard-title";
-    title.textContent = day.day;
-    card.replaceChildren(title);
-    if (validTrendDay(day)) {
-      card.append(
-        cardRow("Availability", percent(day.uptime_rate)),
-        cardRow("Downtime", formatSeconds(day.estimated_downtime_seconds)),
-        cardRow(t("slots"), day.up_slots + " / " + day.expected_slots)
-      );
-    } else {
-      card.appendChild(cardNote(t("noData")));
-    }
-    trendTooltipOwner = owner;
-    trendTooltipIndex = index;
-    trendTooltipWidth = card.offsetWidth;
-    trendTooltipHeight = card.offsetHeight;
-  }
-  positionTrendHoverCard(owner.pointerClientX, owner.pointerClientY, owner.pointerTouch);
-  card.classList.add("is-visible");
-}
-
-function positionTrendHoverCard(clientX, clientY, above) {
-  const card = $("trend-hovercard");
-  const margin = CHART_TOOLTIP_MARGIN;
-  const offset = CHART_TOOLTIP_OFFSET;
-  const width = trendTooltipWidth;
-  const height = trendTooltipHeight;
-  let left = clientX + offset;
-  // A finger covers the area below a touch point, so touch tooltips open above it.
-  let top = above ? clientY - height - offset * 2 : clientY + offset;
-  if (left + width > window.innerWidth - margin) left = clientX - width - offset;
-  if (!above && top + height > window.innerHeight - margin) top = clientY - height - offset;
-  if (above && top < margin) top = clientY + offset * 2;
-  card.style.left = Math.max(margin, Math.min(left, window.innerWidth - width - margin)) + "px";
-  card.style.top = Math.max(margin, Math.min(top, window.innerHeight - height - margin)) + "px";
-}
-
-function renderTrendChart(days, serviceID) {
-  const figure = document.createElement("figure");
-  figure.className = "insights-trend";
-  figure.setAttribute("aria-label", "Daily availability trend");
-  const caption = document.createElement("figcaption");
-  caption.textContent = formatDays(days.length, false);
-  figure.appendChild(caption);
-  if (!days.some(validTrendDay)) {
-    const empty = document.createElement("p");
-    empty.className = "trend-empty";
-    empty.textContent = t("noData");
-    figure.appendChild(empty);
-    return figure;
-  }
-
-  const lower = trendDomain(days);
-  const tickIndices = trendTickIndices(days.length);
-  const tickRates = Array.from({ length: 5 }, (_, index) => 1 - index * (1 - lower) / 4);
-  const x = (index) => days.length > 1 ? 8 + index / (days.length - 1) * 584 : 300;
-  const y = (rate) => {
-    const clamped = Number.isFinite(rate) ? Math.max(lower, Math.min(1, rate)) : lower;
-    return 8 + (1 - clamped) / (1 - lower) * 112;
-  };
-  const svg = svgNode("svg", { class: "trend-svg", viewBox: "0 0 600 128", preserveAspectRatio: "none", "aria-hidden": "true", focusable: "false" });
-  tickRates.forEach(function(rate) {
-    const height = y(rate);
-    svg.appendChild(svgNode("line", { class: "trend-grid", x1: 8, x2: 592, y1: height, y2: height, "vector-effect": "non-scaling-stroke" }));
-  });
-  svg.appendChild(svgNode("path", { class: "trend-ticks", d: tickIndices.map(index => "M" + x(index) + " 120v4").join(" "), "vector-effect": "non-scaling-stroke" }));
-  const path = svgNode("path", { class: "trend-path", d: buildTrendPath(days, x, y), "vector-effect": "non-scaling-stroke" });
-  const guide = svgNode("line", { class: "trend-guide", y1: 8, y2: 120, visibility: "hidden", "vector-effect": "non-scaling-stroke" });
-  const focusGuide = svgNode("line", { class: "trend-focus-guide", x1: 8, x2: 592, visibility: "hidden", "vector-effect": "non-scaling-stroke" });
-  const point = svgNode("circle", { class: "trend-point", r: 3, visibility: "hidden" });
-  const hit = svgNode("rect", { class: "trend-hit-area", x: 8, y: 8, width: 584, height: 112, fill: "transparent" });
-  const trend = { serviceID, hit, guide, focusGuide, point, hoverFrame: null, pointerActive: false, pointerTouch: false, pointerClientX: 0, pointerClientY: 0, track: trackPointer };
-  trendCharts.set(serviceID, trend);
-
-  function paintHover() {
-    trend.hoverFrame = null;
-    if (!trend.pointerActive || activeTrend !== trend) return;
-    const rect = hit.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0 ||
-        trend.pointerClientX < rect.left || trend.pointerClientX > rect.right ||
-        trend.pointerClientY < rect.top || trend.pointerClientY > rect.bottom) {
-      hideTrendHoverCard();
-      return;
-    }
-    const cursorX = trendCursorX(trend.pointerClientX, rect);
-    const index = nearestTrendIndex(trend.pointerClientX, rect, days.length);
-    const day = days[index];
-    guide.setAttribute("x1", cursorX);
-    guide.setAttribute("x2", cursorX);
-    guide.setAttribute("visibility", "visible");
-    const focused = validTrendDay(day) && Number.isFinite(day.uptime_rate) &&
-      trendPointFocused(rect, x(index), y(day.uptime_rate), trend.pointerClientX, trend.pointerClientY);
-    focusGuide.setAttribute("visibility", focused ? "visible" : "hidden");
-    point.setAttribute("visibility", focused ? "visible" : "hidden");
-    if (focused) {
-      focusGuide.setAttribute("y1", y(day.uptime_rate));
-      focusGuide.setAttribute("y2", y(day.uptime_rate));
-      point.setAttribute("cx", x(index));
-      point.setAttribute("cy", y(day.uptime_rate));
-    }
-    showTrendHoverCard(trend, index, day);
-  }
-
-  function trackPointer(event) {
-    if (activeTrend !== trend) hideTrendHoverCard();
-    // Register ownership before scheduling so rerenders can cancel pending frames.
-    activeTrend = trend;
-    trend.pointerActive = true;
-    trend.pointerTouch = event.pointerType === "touch";
-    trend.pointerClientX = event.clientX;
-    trend.pointerClientY = event.clientY;
-    if (trend.hoverFrame === null) trend.hoverFrame = window.requestAnimationFrame(paintHover);
-  }
-  function clearHover() {
-    if (activeTrend === trend) hideTrendHoverCard();
-  }
-  hit.addEventListener("pointermove", trackPointer, { passive: true });
-  // Touch pointers cannot hover: a tap shows the tooltip, which stays until
-  // the page scrolls or something else is tapped.
-  hit.addEventListener("pointerdown", function(event) {
-    if (event.pointerType !== "mouse") trackPointer(event);
-  }, { passive: true });
-  hit.addEventListener("pointerleave", function(event) {
-    if (event.pointerType !== "touch") clearHover();
-  });
-  hit.addEventListener("pointercancel", clearHover);
-  svg.append(path, guide, focusGuide, point, hit);
-
-  const plot = document.createElement("div");
-  plot.className = "trend-plot";
-  plot.setAttribute("role", "img");
-  plot.setAttribute("aria-label", trendSummary(days));
-  const axis = document.createElement("div");
-  axis.className = "trend-axis";
-  axis.setAttribute("aria-hidden", "true");
-  tickRates.forEach(function(rate) {
-    const label = document.createElement("span");
-    label.textContent = Number((rate * 100).toFixed(2)) + "%";
-    label.style.top = y(rate) + "px";
-    axis.appendChild(label);
-  });
-  plot.append(axis, svg);
-  const dates = document.createElement("div");
-  dates.className = "trend-dates";
-  dates.setAttribute("aria-hidden", "true");
-  tickIndices.forEach(function(index, tick) {
-    const day = days[index];
-    const label = document.createElement("span");
-    label.textContent = day.day.slice(5);
-    label.title = day.day;
-    if (tickIndices.length === 5 && tick % 2 === 1) label.className = "trend-date-secondary";
-    label.style.left = x(index) / 600 * 100 + "%";
-    dates.appendChild(label);
-  });
-  figure.append(plot, dates);
-  return figure;
-}
-
-function renderStatus(status) {
-  if (!status) return;
-  lastStatus = status;
-  hideHoverCard();
-  const pinnedTrend = releasePinnedTrend();
-  trendCharts.clear();
-  const focusedToggle = document.activeElement && document.activeElement.closest(".insights-toggle");
-  const focusedServiceID = focusedToggle ? focusedToggle.dataset.serviceId : null;
-  const serviceIDs = new Set((status.services || []).map(service => service.id));
-  expandedServices.forEach(function(id) {
-    if (!serviceIDs.has(id)) expandedServices.delete(id);
-  });
-
-  $("updated-at").textContent = formatTime(status.generated_at);
-  const storageOK = status.storage && status.storage.status === "ok";
-  setStatus(storageOK ? "live" : "error", storageOK ? "" : t("storageDetail"));
-  updateSummary(status.services || []);
-
-  const oldError = document.querySelector(".storage-error");
-  if (oldError) oldError.remove();
-  if (status.storage && status.storage.status !== "ok") {
-    const err = document.createElement("div");
-    err.className = "storage-error";
-    err.textContent = t("storageError") + ": " + (status.storage.last_error || status.storage.status);
-    document.querySelector(".description-card").after(err);
-  }
-
-  const root = $("services");
-  root.replaceChildren();
-  if (!status.services || !status.services.length) {
-    const empty = document.createElement("div");
-    empty.className = "empty";
-    empty.textContent = t("noServices");
-    root.appendChild(empty);
-    repinTrend(pinnedTrend);
-    return;
-  }
-  status.services.forEach(function(service, index) {
-    const article = document.createElement("article");
-    article.className = "service";
-
-    const heading = document.createElement("div");
-    heading.className = "service-heading";
-    const info = document.createElement("div");
-    const nameLine = document.createElement("div");
-    nameLine.className = "service-name";
-    const dot = document.createElement("span");
-    dot.className = "service-dot " + service.current_status;
-    dot.setAttribute("role", "img");
-    dot.setAttribute("aria-label", "Status: " + service.current_status);
-    const name = document.createElement("div");
-    name.className = "name";
-    name.textContent = service.name;
-    nameLine.append(dot, name);
-    heading.appendChild(nameLine);
-
-    if (service.description) {
-      const description = document.createElement("div");
-      description.className = "description";
-      description.textContent = service.description;
-      info.appendChild(description);
-    }
-    const last = document.createElement("div");
-    last.className = "last-seen";
-    last.textContent = formatTime(service.last_seen_at);
-    info.appendChild(last);
-
-    const bars = document.createElement("div");
-    bars.className = "bars";
-    bars.setAttribute("role", "group");
-    bars.setAttribute("aria-label", service.name + " daily uptime");
-    (service.daily || []).forEach(function(day) {
-      bars.appendChild(dayMarkup(day));
-    });
-
-    article.append(heading, info, bars);
-    renderInsightsToggle(article, heading, service, index);
-    root.appendChild(article);
-  });
-  bindBars();
-  if (focusedServiceID !== null) {
-    root.querySelectorAll(".insights-toggle").forEach(function(button) {
-      if (button.dataset.serviceId === focusedServiceID) button.focus({ preventScroll: true });
-    });
-  }
-  repinTrend(pinnedTrend);
-}
-
-function updateSummary(services) {
-  let up = 0;
-  let down = 0;
-  services.forEach(function(service) {
-    if (service.current_status === "up") {
-      up++;
-    } else if (service.current_status === "down") {
-      down++;
-    }
-  });
-  $("summary-services").textContent = String(services.length);
-  $("summary-up").textContent = String(up);
-  $("summary-down").textContent = String(down);
-}
-
-function percent(rate) {
-  if (!Number.isFinite(Number(rate))) return "0.00%";
-  return (Number(rate) * 100).toFixed(2) + "%";
-}
-
-function formatSeconds(seconds) {
-  const value = Math.max(0, Number(seconds || 0));
-  if (value < 60) return Math.round(value) + "s";
-  if (value < 3600) return Math.floor(value / 60) + "m";
-  if (value >= 86400) {
-    const days = Math.floor(value / 86400);
-    const hours = Math.floor((value % 86400) / 3600);
-    return hours ? days + "d " + hours + "h" : days + "d";
-  }
-  const hours = Math.floor(value / 3600);
-  const minutes = Math.floor((value % 3600) / 60);
-  return minutes ? hours + "h " + minutes + "m" : hours + "h";
-}
-
-// Every poll reads the backing store, so hidden pages stop polling and resume
-// as soon as they become visible again.
-function scheduleRefresh(delay) {
-  window.clearTimeout(refreshTimer);
-  refreshTimer = document.hidden ? 0 : window.setTimeout(refresh, Math.max(0, delay));
-}
-
-async function refresh() {
-  refreshTimer = 0;
-  if (refreshInFlight) return;
-  refreshInFlight = true;
-  const started = performance.now();
-  lastRefreshStarted = started;
-  // A hung request must not freeze the dashboard in its last state.
-  const controller = new AbortController();
-  const timeoutID = window.setTimeout(() => controller.abort(), pollMS);
-  try {
-    const res = await fetch(apiPath, {
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-      signal: controller.signal
-    });
-    if (!res.ok) throw new Error("bad status: " + res.status);
-    const data = await res.json();
-    renderStatus(data);
-    $("response-time").textContent = (performance.now() - started).toFixed(1) + " ms";
-    lastSuccessAt = Date.now();
-  } catch (err) {
-    // The last successful snapshot stays on screen, including any storage error
-    // banner it reported, so the page is stale whatever state it was in.
-    setStatus("stale", t("failedDetail"));
-  } finally {
-    window.clearTimeout(timeoutID);
-    refreshInFlight = false;
-    scheduleRefresh(pollMS);
-  }
-}
-
-// Hiding the page cancels the pending poll; showing it polls as soon as the
-// interval has elapsed. A refresh in flight schedules the next one itself.
-function handleVisibilityChange() {
-  if (!refreshInFlight) scheduleRefresh(lastRefreshStarted + pollMS - performance.now());
-}
-
-function updateScrollDock() {
-  const dock = $("page-scroll-dock");
-  const value = $("page-scroll-dock-value");
-  if (!dock || !value) return;
-  const doc = document.documentElement;
-  const maxScroll = Math.max(0, doc.scrollHeight - window.innerHeight);
-  const top = window.scrollY || doc.scrollTop || document.body.scrollTop || 0;
-  const progress = maxScroll ? Math.min(100, Math.max(0, (top / maxScroll) * 100)) : 0;
-  const rounded = Math.round(progress);
-  const shouldShow = window.innerWidth >= 768 && maxScroll > 320 && top > 72;
-  dock.style.setProperty("--scroll-progress", rounded + "%");
-  dock.setAttribute("aria-label", "Scroll up; scroll progress " + rounded + "%");
-  dock.classList.toggle("page-scroll-dock--visible", shouldShow);
-  value.textContent = rounded + "%";
-}
-
-function scrollUpQuarter() {
-  const doc = document.documentElement;
-  const maxScroll = Math.max(0, doc.scrollHeight - window.innerHeight);
-  const top = window.scrollY || doc.scrollTop || document.body.scrollTop || 0;
-  const behavior = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
-  window.scrollTo({ top: Math.max(0, top - maxScroll * 0.25), behavior });
-}
-
-$("page-scroll-dock").addEventListener("click", scrollUpQuarter);
-window.addEventListener("scroll", function() {
-  hideTrendHoverCard();
-  updateScrollDock();
-  repositionHoverCard();
-}, { passive: true });
-window.addEventListener("resize", function() {
-  hideTrendHoverCard();
-  updateScrollDock();
-  repositionHoverCard();
-});
-// A touch tooltip stays after the finger lifts, so tapping elsewhere dismisses it.
-document.addEventListener("pointerdown", function(event) {
-  if (activeTrend && event.target !== activeTrend.hit) hideTrendHoverCard();
-}, { passive: true });
-document.addEventListener("visibilitychange", handleVisibilityChange);
-setInterval(updateScrollDock, 250);
-setInterval(function() {
-  // Polling pauses while hidden, so only a visible page is checked. A refresh
-  // that just started, such as the one when the page becomes visible again,
-  // gets a second to finish; after that, old data is stale even while it runs.
-  if (document.hidden || !lastSuccessAt || currentStatus === "stale") return;
-  if (refreshInFlight && performance.now() - lastRefreshStarted < 1000) return;
-  if (Date.now() - lastSuccessAt > pollMS * 3) setStatus("stale", t("staleDetail"));
-}, 1000);
-
-setStatus("live");
-renderStatus(initialStatus);
-updateScrollDock();
-scheduleRefresh(0);
+const refreshMS = {{ .RefreshMS }};
+{{ template "dashboard.js" }}
   </script>
 </body>
 </html>
