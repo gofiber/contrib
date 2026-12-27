@@ -148,6 +148,7 @@ func main() {
 					return fiber.ErrNotFound
 				}
 			}
+			// An ID allows few characters (see OnCreate below), so encode a user like auth0|123 first.
 			upload.ID = folder(c) + rand.Text()
 			return nil
 		},
@@ -181,7 +182,7 @@ Check the path for every method, as the example does, because tus clients may se
 
 - `POST` creates an upload and answers with its URL in the `Location` header. `PATCH` sends the next part, `HEAD` asks how much has arrived, and `DELETE` removes the upload.
 - `GET`, and `HEAD` without a `Tus-Resumable` header, go to the next handler. Whether files can be downloaded is up to the app.
-- Mount it with `app.Use("/files", ...)`. An app that sets `SkipUnmatchedRoutes` needs `app.All("/files/*", ...)` instead, because Fiber then runs middleware only for paths that have a route.
+- Mount it with `app.Use("/files", ...)`. An app that sets `SkipUnmatchedRoutes` needs `app.All("/files/*", ...)` instead, because Fiber then runs middleware only for paths that have a route. Don't put the upload ID into the route as a parameter: with `app.All("/files/:id", ...)` it counts as part of the mount path, and every `PATCH` gets a 405.
 
 ### Interruptions
 
@@ -200,9 +201,10 @@ A client often notices a dropped connection before the server does. When it come
 
 ### OnFinish
 
-- It runs at most once for each upload, and not at all if the process dies first. The client is waiting for its last answer in the meantime, so keep it short.
+- It runs at most once for each upload, and not at all if the process dies first or the store fails to finish the upload. In both cases the client may still report success, because all data has arrived. The client is waiting for its last answer in the meantime, so keep it short.
 - For a parallel upload, it runs only for the joined file. Don't serve or process an upload that has `IsPartial` set, because a client can upload a file as a part and never join it.
 - To refuse a file, return `fiber.ErrUnprocessableEntity`, which tus-js-client reports as an error. After a 409, a 423 or a 5xx it may ask how much has arrived, see that nothing is missing and report success.
+- Headers that you set on `c` reach the client. A status or a body doesn't, so send the URL of the finished file in a header.
 - An error doesn't delete the upload, and a download route still finds it.
 - Leave the file where it is. A client that didn't get the last answer asks for the upload again, and if the file is gone, it sends all of it once more.
 
@@ -260,5 +262,5 @@ Process IDs mean nothing on another server, which is why servers can't share a `
 - Handlers in front must not read the body. If one does, every part has to fit into `BodyLimit`, and a dropped connection loses all of it. If it reads only the start of `BodyStream()`, that piece is missing from the file, and nothing reports it.
 - With `uploadDataDuringCreation` on, tus-js-client sends data along with the request that creates an upload. When such an upload is refused, the client may see a broken connection instead of the reason.
 - Small requests can fill the disk, because a client may join finished uploads into a new one as often as it likes. `MaxSize` only limits each file. Add up `Size` in `OnCreate`, or refuse uploads there that have `IsFinal` set, which rules out parallel uploads.
-- tusd keeps about 6 KB for every request until 10 seconds after the answer. 250,000 requests in 5 seconds took 1.4 GB. Put authentication or a rate limiter in front.
-- The middleware speaks tus 1.0 with all the extensions that tusd has for the store. It doesn't support the newer IETF draft.
+- tusd keeps about 6 KB for every request until 10 seconds after the answer. 250,000 requests in 5 seconds took 1.4 GB. Put authentication or a rate limiter in front. Every part is a request, so the limit has to leave room for whole uploads: when a `HEAD` is refused, tus-js-client forgets the upload and starts the file over.
+- The middleware speaks tus 1.0 with all the extensions that tusd has for the store. `checksum` is not one of them, so an `Upload-Checksum` header is ignored. It doesn't support the newer IETF draft.
