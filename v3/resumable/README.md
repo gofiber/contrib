@@ -97,13 +97,14 @@ new tus.Upload(file, {
 
 ### Keep users to their own uploads
 
-Anyone who has the URL of an upload can continue or delete it, and a finished one can still be deleted. In this example every ID starts with the ID of the user, and the path shows whose upload it is. The last route lets users download their finished files.
+Anyone who has the URL of an upload can continue or delete it, and a finished one can still be deleted. In this example every ID starts with the ID of the user in hex, and the path shows whose upload it is. The last route lets users download their finished files.
 
 ```go
 package main
 
 import (
 	"crypto/rand"
+	"encoding/hex"
 	"log"
 	"strings"
 
@@ -119,12 +120,14 @@ func authenticate(c fiber.Ctx) error {
 	if user == "" {
 		return fiber.ErrUnauthorized
 	}
-	fiber.Locals(c, "folder", user+"/")
+	fiber.Locals(c, "user", user)
 	return c.Next()
 }
 
+// folder returns what the IDs of the user's uploads start with. In hex, a user like auth0|123
+// fits into an ID (see OnCreate below), and the user ann can't get at the uploads of ann/bob.
 func folder(c fiber.Ctx) string {
-	return fiber.Locals[string](c, "folder")
+	return hex.EncodeToString([]byte(fiber.Locals[string](c, "user"))) + "/"
 }
 
 func main() {
@@ -148,7 +151,6 @@ func main() {
 					return fiber.ErrNotFound
 				}
 			}
-			// An ID allows few characters (see OnCreate below), so encode a user like auth0|123 first.
 			upload.ID = folder(c) + rand.Text()
 			return nil
 		},
