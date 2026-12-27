@@ -2670,7 +2670,8 @@
         const responding = resultOf(newest, recentErrors) || null;
         const unread = problems.length ? [] : hostChecks(newest).filter((result) => !result.known);
         const waiting = unread.some((result) => result.pending);
-        const level = unread.length ? "idle" : LEVELS[problems.length ? problems[0].level : 0];
+        // Not green yet while the 5xx check has no result.
+        const level = unread.length || (!problems.length && responding && responding.pending) ? "idle" : LEVELS[problems.length ? problems[0].level : 0];
         const restarts = recently("restarted", newest);
         const repeats = recently("fresh", newest).length;
         const failures = resultOf(newest, failedReadings);

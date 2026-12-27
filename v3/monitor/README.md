@@ -203,7 +203,8 @@ Restarts and failed readings are only listed while they warn:
   restarts explain the failures, it mentions only the restarts.
 
 The first reading after opening the page can cover any length of time since the
-last visit, so the 5xx check usually waits for the second one. A count marked
+last visit, so the 5xx check usually waits for the second one. The header has no
+color until then, unless another check warns. A count marked
 `about` is an estimate: another open page read a snapshot in between, and this
 page cannot tell what was in it. A route-only mount has no 5xx check.
 
