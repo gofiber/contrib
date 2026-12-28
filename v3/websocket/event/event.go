@@ -1312,9 +1312,14 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 			defer wg.Done()
 			kws.closeOnce.Do(func() {
 				kws.closing.Store(true)
+				conn := kws.conn()
 				kws.writeClose(code, reason)
 				kws.fireEvent(EventClose, nil, nil)
 				kws.disconnected(nil)
+				if conn != nil {
+					// The close frame goes out on a goroutine of its own, which Close waits for; the process may exit next.
+					_ = conn.Close()
+				}
 			})
 		}(kws)
 	}
@@ -1329,6 +1334,7 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		var closing sync.WaitGroup
 		for _, c := range pool.snapshot() {
 			kws, ok := c.(*Websocket)
 			if !ok {
@@ -1337,8 +1343,10 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 			// Mark disconnected (clears isAlive, removes from pool) before the
 			// force close so later emits cannot target a closed connection.
 			kws.disconnected(ctx.Err())
-			kws.closeConn()
+			// Together, since each may wait a moment for its close frame.
+			closing.Go(kws.closeConn)
 		}
+		closing.Wait()
 		return ctx.Err()
 	}
 }

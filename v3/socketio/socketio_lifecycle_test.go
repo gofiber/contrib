@@ -662,6 +662,33 @@ func TestSocketIOShutdownWaitsForClosingSessions(t *testing.T) {
 	}
 }
 
+// TestSocketIOShutdownDeadlineClosesTogether verifies that sessions whose
+// clients never answer the Close frame do not each add their wait to a
+// Shutdown that is past its deadline.
+func TestSocketIOShutdownDeadlineClosesTogether(t *testing.T) {
+	resetSIOGlobals(t)
+	prev := CloseTimeout
+	CloseTimeout = 10 * time.Second
+	defer func() { CloseTimeout = prev }()
+	kwsCh := captureConnect(t)
+
+	ln, teardown := newSIOTestServer(t, func(_ *Websocket) {})
+	defer teardown()
+
+	for range 20 {
+		conn := dialSIO(t, ln)
+		defer conn.Close()
+		require.NoError(t, sioHandshake(t, conn))
+		awaitSession(t, kwsCh)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	require.ErrorIs(t, Shutdown(ctx), context.DeadlineExceeded)
+	require.Less(t, time.Since(start), time.Second)
+}
+
 // TestSocketIOClientDisconnectPacketCompletesClosingHandshake verifies that
 // an inbound SIO DISCONNECT is answered with a Close frame, reported as a
 // clean disconnect, and followed by the socket being closed.

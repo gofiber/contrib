@@ -483,6 +483,54 @@ func TestCloseAllSendsGoingAway(t *testing.T) {
 	require.Empty(t, pool.snapshot())
 }
 
+// CloseAll returns once each connection is closed, also when no peer answers, and waits for them together.
+func TestCloseAllClosesBeforeItReturns(t *testing.T) {
+	for name, expired := range map[string]bool{"in time": false, "expired": true} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			const numConn = 20
+			accepted := make(chan net.Conn, numConn)
+			app := fiber.New()
+			ln := fasthttputil.NewInmemoryListener()
+			defer func() {
+				_ = app.Shutdown()
+				_ = ln.Close()
+			}()
+			app.Use(upgradeMiddleware)
+			app.Get("/", New(func(kws *Websocket) { accepted <- kws.Conn.NetConn() }))
+			go func() { _ = app.Listener(ln) }()
+
+			dialer := &websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) { return ln.Dial() }}
+			conns := make([]net.Conn, 0, numConn)
+			for range numConn {
+				client, _, err := dialWithRetry(dialer, "ws://"+ln.Addr().String())
+				require.NoError(t, err)
+				defer client.Close()
+				conns = append(conns, <-accepted)
+			}
+			require.Eventually(t, func() bool { return len(pool.snapshot()) == numConn }, 2*time.Second, 10*time.Millisecond)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if expired {
+				cancel()
+			}
+			start := time.Now()
+			err := CloseAll(ctx, websocket.CloseGoingAway, "bye")
+			require.Less(t, time.Since(start), time.Second)
+			if expired {
+				require.ErrorIs(t, err, context.Canceled)
+				return
+			}
+			require.NoError(t, err)
+			for _, conn := range conns {
+				_, err := conn.Write([]byte("x"))
+				require.Error(t, err, "the connection is still open")
+			}
+		})
+	}
+}
+
 func TestCloseSendsFormatCloseMessage(t *testing.T) {
 	resetState()
 

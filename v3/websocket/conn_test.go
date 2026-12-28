@@ -484,11 +484,11 @@ func TestInvalidCloseFrameIsRefused(t *testing.T) {
 
 // A write right after WriteControl of a Close frame fails with ErrCloseSent.
 func TestWriteRightAfterCloseControl(t *testing.T) {
-	got := make(chan [2]error, 1)
+	got := make(chan [3]error, 1)
 	app := setupTestApp(Config{}, func(c *Conn) {
 		require.NoError(t, c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Now().Add(time.Second)))
 		_, werr := c.NextWriter(TextMessage)
-		got <- [2]error{c.WriteMessage(TextMessage, []byte("after")), werr}
+		got <- [3]error{c.WriteMessage(TextMessage, []byte("after")), werr, c.WriteControl(PingMessage, nil, time.Now().Add(time.Second))}
 	})
 	defer app.Shutdown()
 
@@ -496,6 +496,7 @@ func TestWriteRightAfterCloseControl(t *testing.T) {
 	errs := receive(t, got)
 	require.ErrorIs(t, errs[0], ErrCloseSent)
 	require.ErrorIs(t, errs[1], ErrCloseSent)
+	require.ErrorIs(t, errs[2], ErrCloseSent)
 }
 
 // A peer that drops the connection without a Close frame neither runs the
@@ -565,7 +566,10 @@ func TestAbandonedConnectionIsClosed(t *testing.T) {
 	app := setupTestApp(Config{}, func(c *Conn) {
 		if c.Query("keep") != "" {
 			kept <- c
+			return
 		}
+		// Nothing reads the Pong, so this one is still waiting when the handler is gone.
+		_ = c.WriteControl(PingMessage, nil, time.Time{})
 	})
 	defer app.Shutdown()
 
@@ -621,6 +625,25 @@ func TestControlHandlersOnlyRunForTheCallersReads(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	close(done)
 	assert.Empty(t, ran)
+}
+
+// The library reuses its read buffer; what ReadMessage returned earlier stays as it was.
+func TestReadMessageResultOutlivesTheNextRead(t *testing.T) {
+	got := make(chan [2]string, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		defer c.Close()
+		_, first, err := c.ReadMessage()
+		require.NoError(t, err)
+		_, second, err := c.ReadMessage()
+		require.NoError(t, err)
+		got <- [2]string{string(first), string(second)}
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("first ")))
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("second")))
+	require.Equal(t, [2]string{"first ", "second"}, receive(t, got))
 }
 
 func TestReadLimitCoversSkippedMessage(t *testing.T) {

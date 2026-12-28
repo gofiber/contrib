@@ -536,14 +536,21 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 		}()
 		return nil
 	case PingMessage:
+		if c.closeSent.Load() {
+			return ErrCloseSent
+		}
 		if !c.pinging.CompareAndSwap(false, true) {
 			return nil
 		}
+		// Without a deadline the Pong may never come: the goroutine must not keep c from Detach's cleanup.
+		ws, w := c.ws, weak.Make(c)
 		go func() {
-			defer c.pinging.Store(false)
 			ctx, cancel := deadlineContext(deadline)
 			defer cancel()
-			_ = c.ws.Ping(ctx)
+			_ = ws.Ping(ctx)
+			if c := w.Value(); c != nil {
+				c.pinging.Store(false)
+			}
 		}()
 		return nil
 	case PongMessage:

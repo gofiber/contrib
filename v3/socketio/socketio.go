@@ -2825,9 +2825,12 @@ func Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		// Together, since each may wait a moment for its close frame.
+		var closing sync.WaitGroup
 		for _, k := range sockets {
-			k.closeConn()
+			closing.Go(k.closeConn)
 		}
+		closing.Wait()
 		return ctx.Err()
 	}
 }
