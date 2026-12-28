@@ -9,7 +9,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/stretchr/testify v1.12.1
-	github.com/valyala/fasthttp v1.84.1-0.20261221073643-a00128550c43
+	github.com/valyala/fasthttp v1.85.0
 )
 
 require (
