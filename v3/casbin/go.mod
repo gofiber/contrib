@@ -5,12 +5,12 @@ go 1.26.0
 require (
 	github.com/casbin/casbin/v3 v3.12.0
 	github.com/gofiber/fiber/v3 v3.8.0
-	github.com/gofiber/utils/v2 v2.6.7
-	github.com/valyala/fasthttp v1.84.0
+	github.com/gofiber/utils/v2 v2.7.0
+	github.com/valyala/fasthttp v1.85.0
 )
 
 require (
-	github.com/bmatcuk/doublestar/v4 v4.10.7 // indirect
+	github.com/bmatcuk/doublestar/v4 v4.10.9 // indirect
 	github.com/casbin/govaluate v1.11.0 // indirect
 	github.com/gofiber/schema v1.11.4 // indirect
 	github.com/google/uuid v1.6.0 // indirect
