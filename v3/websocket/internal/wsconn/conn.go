@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"os"
 	"runtime"
@@ -679,7 +680,8 @@ func (d *deadline) set(t time.Time) {
 	var at int64
 	if !t.IsZero() {
 		// Not t.Sub: without a monotonic reading in t, a step of the wall clock would move the deadline.
-		at = max(int64(time.Since(d.base)+time.Until(t)), 1)
+		since := time.Since(d.base)
+		at = max(int64(since+min(time.Until(t), math.MaxInt64-since)), 1) // Until saturates for a time far ahead
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()

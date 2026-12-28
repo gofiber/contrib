@@ -82,6 +82,25 @@ func TestReadDeadlinePassedBetweenReads(t *testing.T) {
 	assert.True(t, ne.Timeout())
 }
 
+// A deadline too far ahead for a time.Duration has not passed.
+func TestDeadlineFarAhead(t *testing.T) {
+	got := make(chan error, 2)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		far := time.Date(9999, time.January, 1, 0, 0, 0, 0, time.UTC)
+		require.NoError(t, c.SetReadDeadline(far))
+		require.NoError(t, c.SetWriteDeadline(far))
+		_, _, err := c.ReadMessage()
+		got <- err
+		got <- c.WriteMessage(TextMessage, []byte("reply"))
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("hi")))
+	require.NoError(t, receive(t, got))
+	require.NoError(t, receive(t, got))
+}
+
 // A deadline that passes while a read waits fails it with a timeout, and the
 // writes after it report that timeout rather than a closed connection.
 func TestReadDeadlineInterruptsRead(t *testing.T) {

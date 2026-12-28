@@ -1320,11 +1320,12 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 				kws.writeClose(code, reason)
 				kws.fireEvent(EventClose, nil, nil)
 				kws.disconnected(nil)
-				if conn != nil {
-					// The close frame goes out on a goroutine of its own, which Close waits for; the process may exit next.
-					_ = conn.Close()
-				}
 			})
+			if conn != nil {
+				// The close frame, also that of a Close elsewhere, goes out on a goroutine of its own, which this waits for;
+				// the process may exit next.
+				_ = conn.Close()
+			}
 		}(kws)
 	}
 
