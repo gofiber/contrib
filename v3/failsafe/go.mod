@@ -6,7 +6,7 @@ require (
 	github.com/failsafe-go/failsafe-go v0.9.9
 	github.com/gofiber/fiber/v3 v3.8.0
 	github.com/stretchr/testify v1.12.1
-	github.com/valyala/fasthttp v1.84.0
+	github.com/valyala/fasthttp v1.85.0
 )
 
 require (
