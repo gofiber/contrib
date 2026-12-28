@@ -1,5 +1,5 @@
-github.com/bits-and-blooms/bitset v1.30.1 h1:j8e6+BNhuBmK3P8ZCuxfanOP5jq+HDWBsSJcrbqUBt4=
-github.com/bits-and-blooms/bitset v1.30.1/go.mod h1:7hO7Gc7Pp1vODcmWvKMRA9BNmbv6a/7QIWpPxHddWR8=
+github.com/bits-and-blooms/bitset v1.30.2 h1:lwpQE0cUmO7zuh1BITmK6fLlZALkOQlS4gWJ5NM/wkk=
+github.com/bits-and-blooms/bitset v1.30.2/go.mod h1:7hO7Gc7Pp1vODcmWvKMRA9BNmbv6a/7QIWpPxHddWR8=
 github.com/failsafe-go/failsafe-go v0.9.9 h1:UrufRz2LwvuWQHntg4xM7DaOhOhQkoYLTdF7vEV/sNw=
 github.com/failsafe-go/failsafe-go v0.9.9/go.mod h1:wMKUFRbxxjWwvwhJttSiim9BaQssrlZV4lk0IwPkwUc=
 github.com/fxamacker/cbor/v2 v2.10.0 h1:HVF3T5vYwLqO81ebPirWEPNv2SMrUMD3HLnKgEr6uWE=

@@ -1,0 +1,1422 @@
+/* ---------- Colors ----------
+   Each layout has its own set of colors. The dark sets apply to screens only: a page
+   printed in dark mode still comes out dark on white. */
+
+/* Lines and bars: graphite */
+:root {
+  color-scheme: light;
+  --bg: #ffffff;
+  --panel: #f5f6f7;
+  --card: #ffffff;
+  --ink: #15181d;
+  --mute: #596170;
+  --edge: #d5d9df;
+  --hair: #e5e8ec;
+  --ctl: #ffffff;
+  --well: #ebedf0;
+  --sel: #15181d;
+  --onsel: #ffffff;
+  --up: #1c9e63;
+  --some: #e3630b;
+  --major: #c1123a;
+  --none: #7f8794;
+  --bad: #b30f35;
+  --tint: #fdf0f2;
+  --tint-edge: #f1c3cc;
+  --on-some: #ffffff;
+  --on-major: #ffffff;
+  --cell: #d9f0e3;
+  --cell-ink: #1d5d3f;
+  --cell-some-ink: #2b1300;
+  --shadow: rgb(21 24 29 / 0.16);
+}
+
+/* Calendar: green gray */
+:root[data-layout="calendar"] {
+  --bg: #f5f7f6;
+  --panel: #ffffff;
+  --ink: #17201c;
+  --mute: #56635c;
+  --edge: #d3dbd7;
+  --hair: #e3e8e5;
+  --well: #e6ebe8;
+  --sel: #17201c;
+  --none: #7b8780;
+  --tint: #fdeff1;
+  --tint-edge: #efb9c3;
+}
+
+/* Table: plum */
+:root[data-layout="table"] {
+  --panel: #f9f5fa;
+  --rail: #f6f1f8;
+  --ink: #26122f;
+  --mute: #6a5774;
+  --edge: #d9cbe0;
+  --hair: #e9e1ed;
+  --well: #ece4f0;
+  --sel: #4c1d62;
+  --up: #12997b;
+  --some: #e2650f;
+  --major: #c20f4c;
+  --none: #8c7e92;
+  --bad: #ad0b43;
+  --tint: #fdeef3;
+  --tint-edge: #f0c3d2;
+}
+
+/* Classic: blue gray and teal */
+:root[data-layout="classic"] {
+  --bg: #f3f6fa;
+  --panel: #fcfdfe;
+  --card: #fcfdfe;
+  --ink: #0f172a;
+  --mute: #52657f;
+  --edge: #c9d2de;
+  --hair: #dfe5ed;
+  --well: #e4eaf2;
+  --sel: #0e7490;
+  --up: #1aa075;
+  --some: #bf7b02;
+  --major: #cc2f4f;
+  --none: #76869d;
+  --bad: #bd2239;
+  --tint: #fdf1f3;
+  --tint-edge: #eebcc5;
+  --cell: #6ad2ac;
+  --accent: #0e7490;
+  --streak: #d9741a;
+}
+
+@media screen {
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0f1114;
+    --panel: #16191e;
+    --card: #16191e;
+    --ink: #eef0f3;
+    --mute: #9ba3b0;
+    --edge: #333945;
+    --hair: #252a32;
+    --ctl: #252a32;
+    --well: #1b1f25;
+    --sel: #eceef2;
+    --onsel: #0f1114;
+    --up: #41b47f;
+    --some: #d88a2c;
+    --major: #d63055;
+    --none: #727a88;
+    --bad: #ff8399;
+    --tint: #2a141a;
+    --tint-edge: #5f2635;
+    --on-some: #1d0f00;
+    --cell: #17382a;
+    --cell-ink: #8fdcb6;
+    --shadow: rgb(0 0 0 / 0.5);
+  }
+
+  :root[data-theme="dark"][data-layout="calendar"] {
+    --bg: #0e1311;
+    --panel: #161d1a;
+    --card: #161d1a;
+    --ink: #edf3f0;
+    --mute: #9baba3;
+    --edge: #2f3b36;
+    --hair: #24302b;
+    --ctl: #222c28;
+    --well: #1a2320;
+    --sel: #e6efea;
+    --onsel: #0e1311;
+    --none: #697870;
+    --bad: #ff8096;
+    --tint: #2a151b;
+    --tint-edge: #6b2a3a;
+  }
+
+  :root[data-theme="dark"][data-layout="table"] {
+    --bg: #160e1c;
+    --panel: #1e1427;
+    --card: #1e1427;
+    --rail: #20142a;
+    --ink: #f5eef8;
+    --mute: #b5a2c0;
+    --edge: #46314f;
+    --hair: #30213a;
+    --ctl: #35233f;
+    --well: #1a1021;
+    --sel: #e4cdf0;
+    --onsel: #26122f;
+    --up: #2bb59a;
+    --major: #e23b66;
+    --none: #816e8b;
+    --bad: #ff86a4;
+    --tint: #321527;
+    --tint-edge: #5a2440;
+  }
+
+  :root[data-theme="dark"][data-layout="classic"] {
+    --bg: #0c1118;
+    --panel: #121923;
+    --card: #121923;
+    --ink: #eef3f8;
+    --mute: #a5b4c3;
+    --edge: #35404e;
+    --hair: #232d39;
+    --ctl: #1c2633;
+    --well: #161f2a;
+    --sel: #1a6f8a;
+    --onsel: #ffffff;
+    --up: #249771;
+    --some: #c29439;
+    --major: #d04a65;
+    --none: #6d7c90;
+    --bad: #ff8a9d;
+    --tint: #24151d;
+    --tint-edge: #61303e;
+    --cell: #1d7759;
+    --accent: #67e8f9;
+    --streak: #38a3e8;
+  }
+
+  /* Without JavaScript no theme is set and the system setting decides. The page is
+     then the same plain table in every layout and needs only one dark set. */
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme]) {
+      color-scheme: dark;
+      --bg: #0f1114;
+      --card: #16191e;
+      --ink: #eef0f3;
+      --mute: #9ba3b0;
+      --edge: #333945;
+      --hair: #252a32;
+      --sel: #eceef2;
+      --onsel: #0f1114;
+      --bad: #ff8399;
+    }
+  }
+}
+
+/* More contrast in every set above, for visitors whose system asks for it. */
+@media (prefers-contrast: more) {
+  :root:root:root { --mute: var(--ink); --edge: var(--none); --hair: var(--none); --tint-edge: var(--major); }
+  :root:root:root[data-layout="classic"] { --cell: var(--up); }
+}
+
+/* ---------- Base ---------- */
+
+*,
+*::before,
+*::after { box-sizing: border-box; }
+
+html {
+  background: var(--bg);
+  color: var(--ink);
+  scrollbar-color: var(--none) transparent;
+  scrollbar-gutter: stable; /* The page does not shift when the scrollbar disappears. */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  font: 400 0.9375rem/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, p, ul, dl, dd, figure { margin: 0; padding: 0; }
+h1, h2, h3 { font-weight: 640; letter-spacing: -0.012em; text-wrap: balance; }
+ul { list-style: none; }
+button, input, select { font: inherit; color: inherit; letter-spacing: inherit; }
+button { cursor: pointer; }
+a { color: inherit; text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
+[hidden] { display: none !important; }
+::selection { background: var(--sel); color: var(--onsel); }
+
+:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.sprite { position: absolute; }
+.icon { flex: none; width: 1rem; height: 1rem; }
+.is-up { color: var(--up); }
+.is-some { color: var(--some); }
+.is-major { color: var(--major); }
+.is-none, .is-old { color: var(--mute); }
+.is-warn { color: var(--some); }
+dd, td, .now, .updated, .count, .axis, .answer p { font-variant-numeric: tabular-nums; }
+/* Names do not use tabular figures, which also widen the hyphen in "eu-north". */
+.answer p :is(a, bdi) { font-variant-numeric: normal; }
+
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+#announcer { position: fixed; } /* Otherwise it makes the page a pixel taller. */
+
+/* Names and texts from the configuration can be in any language. Each takes its
+   direction from its own first letter, but all of them are aligned to the left. */
+.brand :is(h1, p), .foot p, .svc-toggle, .svc-about, .detail-title, .tip dt,
+.plain tbody th, .plain small { unicode-bidi: plaintext; text-align: left; }
+.answer a { unicode-bidi: plaintext; }
+
+.skip {
+  position: fixed;
+  z-index: 30;
+  inset-block-start: 0.75rem;
+  inset-inline-start: 0.75rem;
+  padding: 0.5rem 0.875rem;
+  border-radius: 8px;
+  background: var(--sel);
+  color: var(--onsel);
+}
+.skip:not(:focus) { clip-path: inset(50%); }
+
+/* ---------- Page and header ---------- */
+
+.page {
+  width: calc(100% - 3rem);
+  max-width: 72.5rem;
+  margin-inline: auto;
+}
+[data-layout="calendar"] .page { max-width: 77.5rem; }
+[data-layout="classic"] .page { max-width: 85rem; }
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem 1.5rem;
+  padding: 1.25rem 0 1.125rem;
+}
+
+.brand { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.brand h1 { font-size: 1.1875rem; line-height: 1.35; }
+.brand p { max-width: 65ch; color: var(--mute); text-wrap: pretty; }
+
+.conn {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.875rem;
+  color: var(--mute);
+}
+/* This text changes with every refresh. The minimum width fits its longest version and
+   keeps everything else on the page in place. */
+.conn-state {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0 0.875rem;
+  min-width: 23.5rem;
+}
+.took { display: inline-block; min-width: 8ch; }
+.live {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--ink);
+  font-weight: 600;
+}
+.live .icon { width: 1.125rem; height: 1.125rem; color: var(--up); }
+.live[data-status="waiting"] .icon { color: var(--mute); }
+.live[data-status="stale"] .icon,
+.live[data-status="error"] .icon { color: var(--some); }
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  height: 2.25rem;
+  padding: 0 0.8125rem;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--ctl);
+  color: var(--ink);
+  font-weight: 560;
+  white-space: nowrap;
+}
+.button:active,
+.button[data-busy] { background: var(--well); }
+
+.seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--well);
+}
+.seg button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4375rem;
+  height: 1.875rem;
+  padding: 0 0.6875rem;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--mute);
+  font-size: 0.875rem;
+  font-weight: 560;
+  white-space: nowrap;
+}
+.seg button[aria-pressed="true"] {
+  background: var(--ctl);
+  color: var(--ink);
+  box-shadow: 0 0 0 1px var(--none);
+}
+.theme button { padding: 0 0.5625rem; }
+
+/* ---------- The headline ---------- */
+
+.answer { display: flex; align-items: center; gap: 1.125rem; }
+.answer > div { min-width: 0; overflow-wrap: anywhere; }
+.answer h2 { font-size: 1.875rem; line-height: 1.2; letter-spacing: -0.022em; }
+.answer p { margin-top: 0.25rem; font-size: 1.0625rem; text-wrap: pretty; }
+.answer h2 a { text-decoration-color: color-mix(in srgb, currentColor 55%, transparent); }
+@media (min-width: 23.75em) {
+  .word { white-space: nowrap; }
+}
+.answer-icon { width: 2.625rem; height: 2.625rem; }
+
+:is([data-layout="lines"], [data-layout="bars"], [data-layout="classic"]) .answer {
+  padding: 1.25rem 1.5rem;
+  border: 1px solid var(--hair);
+  border-radius: 12px;
+  background: var(--panel);
+}
+:is([data-layout="lines"], [data-layout="bars"], [data-layout="classic"]) .answer[data-tone="major"] {
+  border-color: var(--tint-edge);
+  background: var(--tint);
+}
+[data-layout="calendar"] .answer { padding: 0.375rem 0 0.25rem; }
+[data-layout="calendar"] .answer p { color: var(--mute); }
+
+.notices { display: grid; gap: 0.5rem; }
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.625rem;
+  margin-top: 0.75rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--card);
+}
+.notice .icon { width: 1.25rem; height: 1.25rem; margin-top: 0.0625rem; }
+.notice p { min-width: 0; max-width: 85ch; overflow-wrap: anywhere; }
+.notice button {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+
+/* ---------- Filters, key, layout switch ---------- */
+
+.tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.375rem;
+  padding: 1.25rem 0 0.75rem;
+}
+.board-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+.filters { display: inline-flex; flex-wrap: wrap; gap: 0.25rem; }
+.filters button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4375rem;
+  height: 2.125rem;
+  padding: 0 0.75rem;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--mute);
+  font-weight: 560;
+  white-space: nowrap;
+}
+.filters .count { font-weight: 450; }
+.filters button[aria-pressed="true"] { background: var(--sel); color: var(--onsel); }
+.long { display: none; }
+
+.key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem 1rem;
+  margin-inline-start: auto;
+  color: var(--mute);
+  font-size: 0.8125rem;
+}
+.key li { display: inline-flex; align-items: center; gap: 0.4375rem; }
+.key .icon { width: 0.9375rem; height: 0.9375rem; }
+.key .swatch { width: 0.875rem; height: 1rem; overflow: visible; }
+[data-layout="table"] .key .icon { display: none; }
+.key .day { height: 0.8125rem; border-radius: 4px; }
+.key .day-up { box-shadow: inset 0 0 0 1px var(--up); }
+.key + .layouts { margin-inline-start: 0; }
+
+.find {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.625rem 1rem;
+  padding-bottom: 0.75rem;
+}
+.search { position: relative; flex: 0 1 20rem; min-width: min(12rem, 100%); }
+.search .icon,
+.select .icon {
+  position: absolute;
+  inset-block-start: 50%;
+  color: var(--mute);
+  pointer-events: none;
+  transform: translateY(-50%);
+}
+.search .icon { inset-inline-start: 0.6875rem; }
+.select { position: relative; }
+.select .icon { inset-inline-end: 0.625rem; }
+.find input,
+.find select {
+  height: 2.25rem;
+  border: 1px solid var(--none);
+  border-radius: 8px;
+  background: var(--ctl);
+  color: var(--ink);
+}
+.find input { width: 100%; padding: 0 0.75rem 0 2.125rem; }
+.find input::placeholder { color: var(--mute); opacity: 1; }
+.find select { padding: 0 2rem 0 0.75rem; appearance: none; }
+.sort { display: inline-flex; align-items: center; gap: 0.5rem; color: var(--mute); }
+
+/* ---------- Histories: shapes shared by every layout ---------- */
+
+.hist { position: relative; z-index: 1; min-width: 0; border-radius: 4px; cursor: default; }
+.hist-plot { position: relative; touch-action: pan-y pinch-zoom; }
+.hist-plot svg { display: block; width: 100%; overflow: visible; }
+.hist:focus-within { outline: 2px solid var(--ink); outline-offset: 5px; }
+.hist-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* The day being read is marked on every service. */
+.hist-band {
+  position: absolute;
+  display: none;
+  inset-block: -5px;
+  inset-inline-start: calc(var(--read-from) * var(--unit) - var(--inset, 0px));
+  width: calc(var(--read-days) * var(--unit));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink) 12%, transparent);
+  box-shadow: inset 0 0 0 1px var(--mute);
+  pointer-events: none;
+}
+
+/* In print there is no tooltip, and no day is marked. */
+@media screen {
+  [data-reading] .hist-band { display: block; }
+}
+[data-layout="calendar"] .svc-main .hist-band { display: none; }
+
+.mark-up { fill: var(--up); }
+.mark-some { fill: var(--some); }
+.mark-major { fill: var(--major); }
+.mark-none { fill: none; stroke: var(--none); }
+.mark-dash { fill: var(--none); }
+.mark-gap { fill: none; stroke: var(--none); stroke-width: 2; stroke-dasharray: 0.1 6; stroke-linecap: round; }
+
+.axis { position: relative; height: 1.2rem; margin-top: 0.5rem; color: var(--mute); font-size: 0.8125rem; }
+.axis span { position: absolute; white-space: nowrap; transform: translateX(-50%); }
+.axis span:first-child { transform: none; }
+.axis span:last-child { transform: translateX(-100%); }
+
+.overview { padding: 0.375rem 0 1.125rem; }
+.overview figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.125rem 1.5rem;
+  margin-bottom: 0.6875rem;
+  color: var(--mute);
+  font-size: 0.875rem;
+}
+.overview figcaption strong { color: var(--ink); font-weight: 600; }
+.worst { fill: var(--ink); font-size: 0.875rem; font-weight: 600; }
+
+/* ---------- One service ---------- */
+
+.svc-main { position: relative; }
+.svc-name { font-size: 1rem; overflow-wrap: anywhere; }
+.svc-about { color: var(--mute); font-size: 0.875rem; overflow-wrap: anywhere; text-wrap: pretty; }
+.svc-toggle {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-weight: inherit;
+}
+/* The name is the button; its hit area covers the whole row. */
+.svc-toggle::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.svc-toggle:focus-visible { outline: none; }
+.svc-toggle:focus-visible::after { outline: 2px solid var(--ink); outline-offset: -2px; border-radius: 10px; }
+
+.chevron { width: 1rem; height: 1rem; color: var(--mute); transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1); }
+.svc.is-open .chevron { transform: rotate(180deg); }
+
+.state { display: inline-flex; align-items: center; gap: 0.5rem; white-space: nowrap; }
+.state .icon { width: 1.125rem; height: 1.125rem; }
+.svc[data-state="down"] .now .state { color: var(--bad); font-weight: 640; }
+.seen { color: var(--mute); font-size: 0.875rem; }
+/* Results that may be out of date should not look like a live alarm. */
+[data-old] .now .state .icon { color: var(--mute); }
+[data-old] .svc[data-state="down"] .now .state { color: var(--ink); }
+
+.facts dt { color: var(--mute); }
+.is-quiet { color: var(--mute); }
+
+/* Bars, and every layout on a narrow screen: a line of text, the history at
+   full width, then the numbers. */
+.svc-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 1rem;
+  grid-template-areas:
+    "id now chevron"
+    "hist hist hist"
+    "facts facts facts";
+  align-items: center;
+  gap: 0.625rem 0.875rem;
+  padding: 0.875rem 0;
+}
+.id { grid-area: id; min-width: 0; }
+.now { grid-area: now; display: grid; justify-items: start; }
+.now .seen { display: none; }
+.week { display: none; }
+.hist { grid-area: hist; }
+.facts { grid-area: facts; }
+.chevron { grid-area: chevron; }
+
+.facts {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 0 0.875rem;
+  color: var(--mute);
+  font-size: 0.8125rem;
+}
+.facts dl { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 1.125rem; }
+.facts dl > div { display: flex; gap: 0.375rem; }
+.facts dd { color: var(--ink); }
+/* The figures of an ongoing outage change their length all day. A hidden copy of the
+   longest text reserves room for them. Without it, everything around them would move. */
+.svc[data-state="down"] :is(.fact-downtime, .fact-seen) dd::after,
+:root[data-layout="calendar"] .fact-seen dd::after {
+  content: "23 h 59 min";
+  display: block;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  white-space: nowrap;
+}
+.svc[data-state="down"] .fact-seen dd::after { content: "May 30"; }
+:root[data-layout="calendar"] .fact-seen dd::after { content: "23 h 59 min ago"; }
+.from, .to { display: flex; align-items: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* A line that leads to the figures. It shrinks to make room for them, and disappears
+   when less than 1rem of it would be left. */
+.from::after,
+.to::before {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(var(--hair), var(--hair)) no-repeat 100% / clamp(0rem, (100% - 1.875rem) * 999, 100% - 0.875rem);
+}
+.to::before { background-position-x: 0; }
+
+/* Space at the sides of the text, for rows with a background color. */
+[data-layout="lines"] .svc-main,
+[data-layout="table"] .svc-main { margin-inline: -0.75rem; padding: 0.875rem 0.75rem; border-radius: 10px; }
+
+.svc { border-top: 1px solid var(--hair); }
+.services:focus { outline: none; }
+
+[data-layout="bars"] .services {
+  overflow: clip;
+  border: 1px solid var(--hair);
+  border-radius: 12px;
+}
+[data-layout="bars"] .svc:first-child { border-top: 0; }
+[data-layout="bars"] .svc-main { padding: 0.875rem 1.25rem; }
+[data-layout="bars"] .id { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.625rem; }
+
+/* The column titles stay visible above a long list. */
+.columns { display: none; position: sticky; z-index: 2; inset-block-start: 0; background: var(--bg); }
+.columns::after { content: ""; position: absolute; inset: auto 0.75rem -1px; height: 1px; background: var(--hair); }
+.columns .week { display: none; }
+.columns-hist { grid-area: hist; }
+.columns-facts { grid-area: facts; }
+
+/* Lines on a wide screen: one row per service, each value in its own column. */
+@media (min-width: 67.5em) {
+  [data-layout="lines"] .columns,
+  [data-layout="lines"] .svc-main {
+    display: grid;
+    grid-template: "id now hist facts chevron" / minmax(0, 332fr) 11.125rem minmax(0, 316fr) 17rem 1rem;
+    align-items: center;
+    column-gap: 1rem;
+    margin-inline: -0.75rem;
+    padding: 0.625rem 0.75rem;
+  }
+  [data-layout="lines"] .svc-main { min-height: 3.875rem; }
+  [data-layout="lines"] .columns-facts,
+  [data-layout="lines"] .facts dl {
+    display: grid;
+    grid-template-columns: 4.125rem 5.875rem minmax(0, 1fr);
+    gap: 1rem;
+    text-align: end;
+  }
+  [data-layout="lines"] .facts { display: block; font-size: 0.9375rem; }
+}
+
+.columns { color: var(--mute); font-size: 0.8125rem; }
+.columns-hist { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+
+/* ---------- Calendar ---------- */
+
+[data-layout="calendar"] .services {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 23rem), 1fr));
+  grid-auto-flow: dense;
+  gap: 1rem;
+}
+[data-layout="calendar"] .services:not([data-window="short"]) { grid-template-columns: repeat(auto-fill, minmax(min(100%, 36rem), 1fr)); }
+/* The figures beside a month always get the width that they need. When space is short,
+   the gap shrinks first, then the days. */
+[data-layout="calendar"] .services[data-window="short"] .svc-main {
+  grid-template-columns: auto minmax(min-content, 1fr);
+  column-gap: clamp(0.75rem, 100% - 20rem, 1.5rem);
+}
+/* The card and its details are separate grid items. Opening one leaves the cards
+   beside it in place. */
+[data-layout="calendar"] .svc { display: contents; }
+[data-layout="calendar"] .svc-main {
+  grid-template-columns: auto minmax(5.5rem, 1fr);
+  grid-template-rows: auto auto 1fr;
+  grid-template-areas:
+    "id id"
+    "hist now"
+    "hist facts";
+  align-items: start;
+  gap: 0.5rem 1.5rem;
+  padding: 1rem 1.125rem 1.125rem;
+  border: 1px solid var(--hair);
+  border-radius: 12px;
+  background: var(--card);
+}
+:root:not([data-old])[data-layout="calendar"] .svc[data-state="down"] .svc-main { border-color: var(--tint-edge); background: var(--tint); }
+[data-layout="calendar"] .detail-body { border: 1px solid var(--hair); border-radius: 12px; }
+[data-layout="calendar"] .svc.is-open .svc-main,
+[data-layout="calendar"] .svc.is-open .detail-body { border-color: var(--mute); }
+[data-layout="calendar"] .detail .detail-title { display: block; }
+[data-layout="calendar"] .svc-name { font-size: 1.0625rem; }
+[data-layout="calendar"] .id { padding-inline-end: 1.75rem; margin-bottom: 0.25rem; }
+[data-layout="calendar"] .chevron { position: absolute; inset-block-start: 1.1875rem; inset-inline-end: 1.125rem; }
+[data-layout="calendar"] .now .state { font-weight: 640; }
+[data-layout="calendar"] .facts { display: block; }
+[data-layout="calendar"] .from,
+[data-layout="calendar"] .to { display: none; }
+[data-layout="calendar"] .facts dl { display: grid; justify-content: start; gap: 0.4375rem; }
+[data-layout="calendar"] .fact-seen { order: -1; }
+[data-layout="calendar"] .facts dl > div { display: block; }
+[data-layout="calendar"] .facts dd { font-size: 0.9375rem; font-weight: 600; }
+
+.months { display: flex; flex-wrap: wrap; gap: 0.875rem 1.25rem; }
+.month { display: grid; grid-template-columns: repeat(7, minmax(0, 1.625rem)); grid-auto-rows: 1.375rem; gap: 3px; }
+.month > * { display: grid; place-items: center; font-size: 0.75rem; font-weight: 500; font-variant-numeric: tabular-nums; }
+.month-name { grid-column: 1 / -1; justify-items: start; color: var(--ink); font-weight: 600; }
+.weekday { height: 0.875rem; color: var(--mute); }
+.day { border-radius: 5px; }
+.day-up { background: var(--cell); color: var(--cell-ink); }
+.day-some { background: var(--some); color: var(--cell-some-ink); font-weight: 700; }
+/* Days with major downtime also have a folded corner, for visitors who cannot tell the
+   colors apart. */
+.day-major { background: linear-gradient(225deg, transparent 5px, var(--major) 5.6px); color: var(--on-major); font-weight: 700; }
+.day-none { border: 1px dashed var(--none); color: var(--mute); }
+.day-now { outline: 1.5px solid var(--ink); outline-offset: 1.5px; }
+@media screen {
+  .day.is-read { outline: 2.5px solid var(--ink); outline-offset: 1px; }
+}
+.range { margin-top: 0.5rem; color: var(--mute); font-size: 0.8125rem; }
+
+/* From 43 days on, the calendar is split into months that share the card's width. */
+.services:not([data-window="short"]) .months { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 12.25rem), 1fr)); }
+.services:not([data-window="short"]) .month { grid-template-columns: repeat(7, minmax(0, 1fr)); align-content: start; }
+[data-layout="calendar"] .services[data-window="long"] .svc-main { grid-template-columns: minmax(0, 1fr) 8.25rem; }
+[data-layout="calendar"] .services[data-window="long"] .facts dl { grid-template-columns: minmax(0, 1fr); }
+
+/* From 121 days on, each day is a square without a number. Days without downtime are
+   smaller squares, which makes the others stand out by size too. */
+.services[data-window="year"] .months { grid-template-columns: repeat(auto-fill, minmax(5.125rem, 1fr)); }
+.services[data-window="year"] .month { grid-auto-rows: auto; gap: 2px; }
+.services[data-window="year"] .month-name { height: 1.125rem; }
+.days-small .day { aspect-ratio: 1; border-radius: 2px; font-size: 0; }
+.days-small .day-up { border: 1.5px solid transparent; background: var(--up) padding-box; box-shadow: none; }
+.days-small .day-major { background: linear-gradient(225deg, transparent 3px, var(--major) 3.5px); }
+[data-layout="calendar"] .services[data-window="year"] .svc-main {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "id now"
+    "hist hist"
+    "facts facts";
+}
+[data-layout="calendar"] .services[data-window="year"] .now { padding-inline-end: 1.75rem; }
+[data-layout="calendar"] .services[data-window="year"] .id { padding: 0; }
+[data-layout="calendar"] .services[data-window="year"] .facts dl { display: flex; gap: 1.75rem; margin-top: 0.75rem; }
+
+/* ---------- Table with a side panel ---------- */
+
+:root:not([data-old])[data-layout="table"] .svc[data-state="down"] .svc-main { background: var(--tint); }
+:root:not([data-old])[data-layout="table"] .svc[data-state="down"],
+:root:not([data-old])[data-layout="table"] .svc[data-state="down"] + .svc { border-color: transparent; }
+[data-layout="table"] .now .state { font-weight: 600; }
+.week-days { display: flex; gap: 1px; }
+.week-days > * { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; }
+.week-days .icon { width: 1.125rem; height: 1.125rem; }
+.week-days .day-now { outline-width: 1.2px; outline-offset: -1px; }
+@media screen {
+  .week-days .is-read { outline: 2px solid var(--ink); outline-offset: 0; }
+}
+
+@media (min-width: 68.75em) {
+  [data-side] .page {
+    display: grid;
+    grid-template: "top main" 1fr "top foot" auto / 18.25rem minmax(0, 1fr);
+    width: auto;
+    max-width: none;
+    min-height: 100vh;
+    min-height: 100dvh;
+  }
+  [data-side] .top {
+    position: sticky;
+    inset-block-start: 0;
+    grid-area: top;
+    align-self: start;
+    display: flex;
+    flex-flow: column nowrap;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 0;
+    height: 100vh;
+    height: 100dvh;
+    overflow-y: auto;
+    padding: 1.625rem 1.5rem 1.5rem;
+    border-inline-end: 1px solid var(--hair);
+    background: var(--rail);
+  }
+  [data-side] .brand { flex: none; }
+  [data-side] .brand p { margin-top: 0.1875rem; font-size: 0.875rem; }
+  [data-side] .answer { display: block; margin-top: 2.125rem; }
+  [data-side] .answer-icon { display: block; margin-bottom: 0.875rem; }
+  [data-side] .answer h2 { font-size: 2rem; line-height: 1.14; letter-spacing: -0.024em; }
+  [data-side] .answer p { margin-top: 0.625rem; font-size: 1rem; }
+  [data-side] .filters { display: grid; gap: 2px; margin: 2rem -0.625rem 0; }
+  [data-side] .filters button { justify-content: space-between; height: 2.375rem; }
+  [data-side] .long { display: inline; }
+  [data-side] .conn { flex-wrap: wrap; margin-top: auto; padding-top: 2rem; }
+  [data-side] .conn-state { display: contents; }
+  [data-side] .live { flex: 1; }
+  [data-side] .updated { order: 1; flex: 1 0 100%; }
+  [data-side] .conn .button { order: 2; flex: 1 0 100%; }
+  [data-side] .main { grid-area: main; padding: 0.375rem 1.625rem 0; }
+  [data-side] .foot { grid-area: foot; padding-inline: 1.625rem; }
+  /* The title changes with the filter. A long one wraps onto two lines, which are no
+     taller than the switch beside it. Neither the switch nor the list moves. */
+  [data-side] .board-title {
+    position: static;
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    height: auto;
+    margin-block: -0.5625rem;
+    overflow: visible;
+    clip-path: none;
+    font-size: 1.375rem;
+    line-height: 1.2;
+  }
+
+  [data-side] .columns,
+  [data-side] .svc-main {
+    display: grid;
+    grid-template: "id now hist facts chevron" / minmax(0, 1fr) 11.125rem 9.125rem 10.375rem 1rem;
+    align-items: center;
+    column-gap: 1rem;
+    margin-inline: -0.75rem;
+    padding: 0.8125rem 0.75rem;
+  }
+  [data-side] .columns { padding-block: 0.375rem; }
+  [data-side] .svc-main { min-height: 4.5rem; }
+  /* The bars can reach 10px down. The same space above centers them in the row. */
+  [data-side] .svc-main .hist { margin-top: 10px; }
+  [data-side] .now .seen { display: block; }
+  [data-side] .facts dl > .fact-seen,
+  [data-side] .columns-facts > :nth-child(3) { display: none; }
+  [data-side] .columns-facts,
+  [data-side] .facts dl {
+    display: grid;
+    grid-template-columns: 3.875rem minmax(0, 1fr);
+    gap: 1rem;
+    text-align: end;
+  }
+  [data-side] .facts { display: block; font-size: 0.9375rem; }
+}
+
+@media (min-width: 85em) {
+  /* On wider screens the last week has its own column of icons, and the key explains
+     the icons instead of the bars. */
+  [data-side] .columns,
+  [data-side] .svc-main { grid-template: "id now week hist facts chevron" / minmax(0, 1fr) 11.125rem 10.875rem 9.125rem 10.375rem 1rem; }
+  [data-side] .week { grid-area: week; display: flex; position: relative; z-index: 1; }
+  [data-side] .key .icon { display: block; }
+  [data-side] .key .swatch { display: none; }
+}
+
+/* On screen the column titles replace the labels of the values. Screen readers still
+   get the labels. */
+@media (min-width: 67.5em) {
+  /* "Down for 23 h 59 min" may extend into the column gap to stay on one line. In a
+     wider font it wraps before it reaches the next column. */
+  :is([data-layout="lines"], [data-side]) .now { margin-inline-end: -0.75rem; }
+  :is([data-layout="lines"], [data-side]) .now .state { white-space: normal; text-wrap: balance; }
+  [data-layout="lines"] .facts dt,
+  [data-side] .facts dt { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  [data-layout="lines"] .facts dl > div,
+  [data-side] .facts dl > div { display: block; }
+  [data-layout="lines"] :is(.from, .to),
+  [data-side] :is(.from, .to) { display: none; }
+  /* Keeps focused elements from scrolling under the column titles. The focus ring of a
+     name goes around its whole row, so it needs more room. */
+  :root:is([data-layout="lines"], [data-side]) { scroll-padding-block-start: 3rem; }
+  :is([data-layout="lines"], [data-side]) .svc-toggle { scroll-margin-block-start: 1.25rem; }
+}
+
+/* ---------- Classic ---------- */
+
+/* The original design of this page: a large title above a line, then a framed card for
+   each service, with its days as squares. */
+[data-layout="classic"] .top { position: relative; margin-bottom: 1.25rem; }
+[data-layout="classic"] .top::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--streak) 12%, var(--edge) 30%, transparent);
+}
+[data-layout="classic"] .brand h1 { font-size: 2.25rem; line-height: 1.15; font-weight: 780; letter-spacing: -0.02em; }
+[data-layout="classic"] .brand p { margin-top: 0.25rem; }
+[data-layout="classic"] .answer { padding: 0.9375rem 1.125rem; border-radius: 8px; }
+[data-layout="classic"] .answer h2 { font-size: 1.5rem; }
+[data-layout="classic"] .answer-icon { width: 2.25rem; height: 2.25rem; }
+
+[data-layout="classic"] .svc {
+  --dot: var(--up);
+  border: 3px solid var(--edge);
+  border-radius: 8px;
+  background: var(--card);
+  box-shadow: 0 10px 26px color-mix(in srgb, var(--shadow) 45%, transparent);
+}
+[data-layout="classic"] .svc + .svc { margin-top: 0.875rem; }
+:root:not([data-old])[data-layout="classic"] .svc[data-state="down"] { --dot: var(--major); border-color: var(--tint-edge); }
+[data-old][data-layout="classic"] .svc { --dot: var(--none); }
+[data-layout="classic"] .svc-main { padding: 0.9375rem; border-radius: 5px; }
+/* Keeps the focus ring away from the frame. Side by side they would look like one
+   line. */
+[data-layout="classic"] .svc-toggle:focus-visible::after { inset: 2px; border-radius: 4px; }
+[data-layout="classic"] .svc-name { font-weight: 740; }
+
+/* These styles depend on color. High-contrast themes use the styles of the other
+   layouts. */
+@media (forced-colors: none) {
+  /* A dot in front of the name, and the state in words on the other side. */
+  [data-layout="classic"] .svc-name { display: flex; gap: 0.625rem; }
+  [data-layout="classic"] .svc-name::before {
+    content: "";
+    flex: none;
+    width: 0.625rem;
+    height: 0.625rem;
+    margin-top: 0.4rem;
+    border-radius: 50%;
+    background: var(--dot);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--dot) 20%, transparent);
+  }
+  [data-layout="classic"] .now .state .icon { display: none; }
+  /* Days without downtime have a pale fill and an edge with enough contrast. A day
+     that is too thin for an edge is filled with the edge color. */
+  [data-layout="classic"] path.mark-up { fill: var(--cell); stroke: var(--up); stroke-width: 1.5; }
+  [data-layout="classic"] path.mark-some { stroke: var(--some); stroke-width: 1.5; }
+  [data-layout="classic"] path.mark-major { stroke: var(--major); stroke-width: 1.5; }
+  [data-layout="classic"] .thin path { stroke: none; }
+  [data-layout="classic"] .thin .mark-up { fill: var(--up); }
+}
+
+@media (min-width: 53em) {
+  [data-layout="classic"] .svc-main {
+    grid-template: "id now chevron" auto "id hist hist" auto "id facts facts" 1fr / minmax(11.25rem, 16.875rem) minmax(32rem, 1fr) 1rem;
+    column-gap: 1.125rem;
+  }
+  [data-layout="classic"] :is(.id, .facts) { align-self: start; }
+  [data-layout="classic"] .svc-about { margin-top: 0.25rem; }
+  [data-layout="classic"] .now { justify-items: end; }
+}
+
+/* ---------- Details ---------- */
+
+.detail { container-type: inline-size; padding: 0.25rem 0 1.25rem; }
+.detail-body {
+  display: grid;
+  grid-template-columns: 18.5rem minmax(0, 1fr);
+  gap: 1.25rem 2.25rem;
+  padding: 1.125rem 1.25rem 1.25rem;
+  border-radius: 10px;
+  background: var(--panel);
+}
+/* The rows extend past the text on both sides, and so do their details. */
+:is([data-layout="lines"], [data-layout="table"]) .detail { margin-inline: -0.75rem; }
+:is([data-layout="lines"], [data-layout="table"]) .detail-body { padding-inline: 0.75rem; }
+[data-layout="bars"] .detail { padding: 0 1.25rem 1.25rem; }
+[data-layout="calendar"] .detail { grid-column: 1 / -1; padding: 0; }
+/* These details are already inside a frame. */
+[data-layout="classic"] .detail { padding: 0 0.9375rem 0.9375rem; }
+[data-layout="classic"] .detail-body { padding: 1.125rem 0 0; border-top: 1px solid var(--hair); border-radius: 0; }
+
+.detail h4 { margin: 0 0 0.625rem; font-size: 0.9375rem; font-weight: 640; }
+.detail .detail-title { display: none; grid-column: 1 / -1; margin: 0; font-size: 1.0625rem; overflow-wrap: anywhere; }
+.detail-note { color: var(--mute); font-size: 0.8125rem; }
+.figures > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.4375rem 0;
+  border-top: 1px solid var(--hair);
+}
+.figures > div:first-child { border-top: 0; padding-top: 0; }
+.figures dt { color: var(--mute); }
+.figures dd { font-weight: 600; text-align: end; }
+.detail-link { display: inline-block; margin-top: 0.625rem; padding: 0.125rem 0; color: var(--mute); font-size: 0.875rem; }
+.detail-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.375rem; min-width: 0; }
+/* Beside a side panel there is less room than the width of the window suggests. */
+@container (max-width: 56rem) {
+  .detail-body { grid-template-columns: minmax(0, 1fr); }
+}
+
+.trend { position: relative; margin-top: 1rem; padding-inline-start: 3.625rem; }
+.trend .hist-band { inset-block: 0; border-radius: 2px; }
+.trend-grid { stroke: var(--hair); stroke-width: 1; }
+.trend-line { fill: none; stroke: var(--mute); stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
+.trend-dot { stroke: var(--panel); stroke-width: 2; }
+[data-layout="classic"] .trend-line { stroke: var(--accent); }
+.trend-scale span {
+  position: absolute;
+  inset-inline-start: -3.625rem;
+  width: 3.125rem;
+  color: var(--mute);
+  font-size: 0.8125rem;
+  text-align: end;
+  transform: translateY(-50%);
+  font-variant-numeric: tabular-nums;
+}
+
+.days-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 1rem; }
+.text-button {
+  padding: 0.125rem 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font-size: 0.875rem;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+/* On a low screen the list leaves room for scrolling the page itself. */
+.days-scroll { max-height: min(21rem, 60vh); overflow: auto; }
+.days { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
+.days th, .days td { padding: 0.375rem 0.75rem 0.375rem 0; border-top: 1px solid var(--hair); text-align: start; white-space: nowrap; }
+.days thead th { position: sticky; inset-block-start: 0; border-top: 0; background: var(--panel); color: var(--mute); font-size: 0.8125rem; font-weight: 400; }
+.days tbody th { font-weight: 560; }
+.days :is(th, td):nth-child(n + 3) { text-align: end; }
+.days :is(th, td):last-child { padding-inline-end: 0; }
+.days .state { display: flex; gap: 0.4375rem; }
+.days .state .icon { width: 0.9375rem; height: 0.9375rem; }
+
+/* ---------- Tooltip ---------- */
+
+.tip {
+  position: fixed;
+  z-index: 20;
+  inset: 0 auto auto 0;
+  width: max-content;
+  max-width: min(18rem, 100vw - 1.5rem);
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--ctl);
+  color: var(--ink);
+  box-shadow: 0 3px 10px var(--shadow);
+  font-size: 0.8125rem;
+  pointer-events: none;
+}
+.tip strong { display: block; font-size: 0.875rem; font-weight: 640; }
+[data-layout="classic"] .tip strong { color: var(--accent); }
+.tip .state { margin: 0.125rem 0 0.25rem; gap: 0.375rem; }
+.tip .state .icon { width: 0.9375rem; height: 0.9375rem; }
+.tip dl > div { display: flex; justify-content: space-between; gap: 1.25rem; }
+.tip dt { color: var(--mute); }
+.tip dd { text-align: end; }
+.tip .also dt { min-width: 0; overflow-wrap: anywhere; }
+.tip .also dd { flex: none; }
+.tip .also { margin-top: 0.375rem; padding-top: 0.375rem; border-top: 1px solid var(--edge); color: var(--mute); }
+
+/* ---------- Empty results, footer ---------- */
+
+.empty { padding: 2rem 0 2.5rem; border-top: 1px solid var(--hair); }
+.empty p { max-width: 60ch; margin-bottom: 0.875rem; overflow-wrap: anywhere; }
+
+.foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem 1.5rem;
+  padding: 1.75rem 0 2rem;
+  color: var(--mute);
+  font-size: 0.875rem;
+}
+[data-layout="classic"] .foot { justify-content: center; }
+.foot p { max-width: 75ch; overflow-wrap: anywhere; }
+.to-top { padding: 0.125rem 0; }
+[data-layout="lines"] .services { border-bottom: 1px solid var(--hair); }
+
+/* ---------- Before the results are drawn, or without a script ---------- */
+
+/* The scripts report their progress in data-script. If it is missing, because scripts
+   are off, blocked, or have failed, a plain table replaces everything that needs them.
+   Old browsers end up here too. These rules only use selectors that they support. */
+:root:not([data-script]) .needs-js,
+:root:not([data-script]) .loading,
+[data-script] .plain-page { display: none; }
+/* Until the results are drawn, the page only has its title and a note, because
+   placeholders could be mistaken for results. The note is rarely needed and appears after
+   a short delay. */
+[data-script="loading"] .needs-js,
+[data-script="loading"] .foot { visibility: hidden; }
+.loading { position: absolute; margin-top: 1.5rem; color: var(--mute); animation: appear 300ms step-end; }
+@keyframes appear { from { visibility: hidden; } }
+
+.plain-answer { margin: 0.5rem 0 0.25rem; font-size: 1.5rem; line-height: 1.25; overflow-wrap: anywhere; }
+.notice + .plain-answer { margin-top: 1rem; }
+.plain-note { max-width: 75ch; margin-bottom: 1.25rem; color: var(--mute); }
+.plain-wrap { overflow-x: auto; }
+.plain { width: 100%; border-collapse: collapse; }
+.plain caption { padding-bottom: 0.5rem; color: var(--mute); text-align: start; }
+.plain :is(th, td) { padding: 0.625rem 1rem 0.625rem 0; border-top: 1px solid var(--hair); text-align: start; vertical-align: top; }
+.plain thead th { border-top: 0; color: var(--mute); font-size: 0.8125rem; font-weight: 400; }
+.plain tbody th { font-weight: 640; overflow-wrap: anywhere; }
+.plain small { display: block; color: var(--mute); font-size: 0.875rem; font-weight: 400; }
+.plain strong { color: var(--bad); }
+
+/* ---------- Pointer, narrow screens, motion, print, forced colors ---------- */
+
+/* Small controls also react just outside their edges, and a little further out on
+   touch screens. */
+.seg button, .filters button, .notice button, .text-button, .detail-link, .to-top { position: relative; }
+:is(.seg, .filters, .notice) button::after,
+:is(.text-button, .detail-link, .to-top)::after { content: ""; position: absolute; inset: -1px; }
+
+@media (hover: hover) {
+  .button:hover { border-color: var(--none); }
+  .seg button:hover,
+  .filters button:not([aria-pressed="true"]):hover { color: var(--ink); }
+  .filters button:not([aria-pressed="true"]):hover { background: var(--well); }
+  .svc-main:hover .chevron { color: var(--ink); }
+  [data-layout="lines"] .svc-main:hover,
+  [data-layout="bars"] .svc-main:hover,
+  [data-layout="table"] .svc:not([data-state="down"]) .svc-main:hover { background: var(--panel); }
+  [data-layout="calendar"] .svc:not([data-state="down"], .is-open) .svc-main:hover { border-color: var(--edge); }
+  [data-layout="classic"] .svc-main:hover { background: var(--bg); }
+  .answer h2 a:hover { text-decoration-color: currentColor; }
+}
+
+@media (pointer: coarse) {
+  .button, .find input, .find select, [data-side] .filters button { height: 2.75rem; }
+  .find input, .find select { font-size: 1rem; }
+  .seg button, .filters button { height: 2.5rem; }
+  .theme button { width: 2.75rem; padding: 0; }
+  .detail-link, .to-top, .text-button { padding-block: 0.5rem; }
+  .seg button::after, .filters button::after { inset: -2px -1px; }
+  .notice button::after { inset: -0.75rem -0.5rem; }
+  .text-button::after, .detail-link::after, .to-top::after { inset: -0.5rem -0.25rem -0.25rem; }
+}
+
+/* When the filters, key, and switch do not fit on one line, the key moves to the
+   next one. */
+@media (max-width: 79.9375em) {
+  :root:not([data-layout-fixed]) .key { order: 1; flex-basis: 100%; margin-inline-start: 0; }
+  .key + .layouts { margin-inline-start: auto; }
+}
+@media (max-width: 88.6875em) {
+  :root:not([data-layout-fixed])[data-side] .key { order: 1; flex-basis: 100%; margin-inline-start: 0; }
+  [data-side] .key + .layouts { margin-inline-start: auto; }
+}
+
+/* When the title and the connection do not fit side by side, the connection gets its
+   own line. */
+@media screen and (max-width: 63.9375em) {
+  .top { flex-wrap: wrap; }
+  .brand, .conn { flex: 1 1 100%; }
+  .conn-state { flex: 1; justify-content: space-between; column-gap: 0.625rem; min-width: 0; }
+  /* The same width for "Live" and "Updating" keeps a long date on its line while the
+     page updates. */
+  .live { min-width: 6.25rem; }
+}
+@media (max-width: 48.75em) {
+  .key + .layouts { margin-inline-start: 0; }
+}
+/* Reserves room for "Down for 23 h 59 min". Otherwise the text beside it would wrap
+   differently as an outage gets longer. Layouts with columns already have that room. */
+@media (min-width: 30.0625em) {
+  :is([data-layout="bars"], [data-layout="classic"], [data-layout="table"]:not([data-side])) .svc[data-state="down"] .now { justify-items: end; min-width: 11.875rem; }
+}
+@media (min-width: 30.0625em) and (max-width: 67.4375em) {
+  [data-layout="lines"] .svc[data-state="down"] .now { justify-items: end; min-width: 11.875rem; }
+}
+
+@media (max-width: 40em) {
+  .page { width: calc(100% - 2rem); }
+  /* The title shares a line with the buttons, and the connection gets its own. */
+  .top { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 0.25rem 0.625rem; padding: 0.75rem 0 1rem; }
+  .brand, .conn { display: contents; }
+  .brand h1 { grid-area: 1 / 1; }
+  .brand p { grid-area: 2 / 1 / auto / -1; }
+  .theme { grid-area: 1 / 2; }
+  .refresh { grid-area: 1 / 3; min-width: 2.75rem; }
+  .refresh span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .conn-state { grid-area: 3 / 1 / auto / -1; margin-top: 0.25rem; color: var(--mute); }
+  .answer { align-items: flex-start; gap: 0.875rem; }
+  .answer h2 { font-size: 1.5rem; }
+  .answer p { font-size: 1rem; }
+  /* The negative margin centers the icon on the first line of the headline. */
+  .answer .answer-icon { width: 2rem; height: 2rem; margin-top: -0.1rem; }
+  :is([data-layout="lines"], [data-layout="bars"], [data-layout="classic"]) .answer { padding: 1rem; }
+  .layouts { display: flex; flex-wrap: wrap; width: 100%; }
+  .layouts button { flex: 1 1 auto; padding: 0 0.25rem; }
+  .find > * { flex: 1 1 100%; }
+  .sort .select { flex: 1; }
+  .sort select { width: 100%; }
+
+  /* The description goes below the name and state, at full width. */
+  .svc-main {
+    grid-template-areas:
+      "name now chevron"
+      "about about about"
+      "hist hist hist"
+      "facts facts facts";
+    gap: 0.375rem 0.75rem;
+  }
+  .id, [data-layout="bars"] .id { display: contents; }
+  [data-layout="classic"] .brand h1 { font-size: 1.375rem; }
+  .svc-name { grid-area: name; }
+  .svc-about { grid-area: about; }
+  .svc-main .hist { margin-top: 0.25rem; }
+  [data-layout="bars"] .svc-main { padding: 0.875rem 1rem; }
+  [data-layout="bars"] .detail { padding: 0 0.75rem 0.75rem; }
+  [data-layout="calendar"] .svc-main { grid-template-areas: "id id" "hist now" "hist facts"; }
+  [data-layout="calendar"] .services[data-window="long"] .svc-main { grid-template-columns: minmax(0, 1fr) 6.375rem; gap: 0.5rem 1rem; }
+  /* This figure goes last, because "10 h 25 min ago" takes two lines here and would
+     move anything below it. */
+  [data-layout="calendar"] .services[data-window="long"] .fact-seen { order: 0; }
+  [data-layout="calendar"] .id { display: block; }
+  .facts { grid-template-columns: 1fr 1fr; gap: 0.375rem 0.875rem; }
+  .facts dl { font-size: 0.9375rem; }
+  .facts dt { font-size: 0.8125rem; }
+  .facts dl > div { display: block; }
+  /* The middle column fits the longest downtime, measured in digits of the font. */
+  :root:not([data-layout="calendar"]) .facts dl {
+    display: grid;
+    grid-area: 2 / 1 / auto / -1;
+    grid-template-columns: minmax(min-content, 1fr) minmax(9.75ch, 1fr) minmax(min-content, 1fr);
+    gap: 0.375rem 0.5rem;
+  }
+  .from::after, .to::before { display: none; }
+  .to { justify-content: flex-end; }
+  .detail-body { padding: 0.875rem; }
+  /* Each day takes two lines: the day and its status, then three figures. */
+  .days, .days :is(thead, tbody) { display: block; }
+  .days tr { display: grid; grid-template-columns: 1fr 1fr 1.6fr; gap: 0 0.375rem; padding: 0.4375rem 0; border-top: 1px solid var(--hair); }
+  .days thead tr { position: sticky; inset-block-start: 0; padding-top: 0; border-top: 0; background: var(--panel); }
+  .days :is(th, td):nth-child(n) { position: static; padding: 0; border: 0; text-align: start; white-space: normal; }
+  .days :is(th, td):nth-child(n):last-child { text-align: end; }
+  .days tbody th { grid-column: 1 / 3; }
+  .days .state { justify-content: flex-end; }
+  .days thead th:nth-child(-n + 2) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+@media (max-width: 30em) {
+  [data-layout="calendar"] .services[data-window] .svc-main { padding-inline: 0.75rem; }
+  [data-layout="calendar"] .facts dd { font-size: 0.875rem; }
+  /* Beside "Down for 11 h 45 min" there would only be room for a few letters of the
+     name per line. */
+  :root:not([data-layout="calendar"]) .svc[data-state="down"] .svc-main {
+    grid-template-areas:
+      "name name chevron"
+      "now now now"
+      "about about about"
+      "hist hist hist"
+      "facts facts facts";
+  }
+}
+@media (max-width: 40em) {
+  /* Without JavaScript each service becomes a short list of figures. */
+  .plain, .plain :is(caption, tbody, tr, th) { display: block; }
+  .plain thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .plain tbody tr { padding: 0.75rem 0; border-top: 1px solid var(--hair); }
+  .plain tbody :is(th, td) { padding: 0; border: 0; }
+  .plain tbody th { margin-bottom: 0.375rem; }
+  .plain td { display: flex; justify-content: space-between; gap: 1rem; padding-block: 0.125rem; }
+  .plain td[data-label]::before { content: attr(data-label); color: var(--mute); }
+}
+/* Limits the room reserved for the figures beside a month. In a wide font the days
+   would otherwise become too small to touch. */
+@media (min-width: 22.5em) and (max-width: 40em) {
+  [data-layout="calendar"] .services[data-window="short"] .fact-seen dd::after { max-width: calc(100vw - 15.5rem); }
+}
+/* On the narrowest phones the figures do not fit beside a calendar, and the connection
+   does not fit on one line. */
+@media (max-width: 22.4375em) {
+  .conn-state { flex-direction: column; }
+  [data-layout="calendar"] .services[data-window] .svc-main { grid-template: "id" "now" "facts" "hist" / minmax(0, 1fr); }
+  [data-layout="calendar"] .services[data-window] .id { padding-inline-end: 1.75rem; }
+  [data-layout="calendar"] .services[data-window] .now { padding: 0; }
+  [data-layout="calendar"] .services[data-window] .facts dl { display: flex; gap: 0.4375rem 0.5rem; margin: 0; }
+  .services[data-window="short"] .months { display: grid; }
+  .services[data-window="short"] .month { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+}
+@media (max-width: 18em) {
+  /* Very large text on a small screen: names and titles need the whole line. */
+  :root:not([data-layout="calendar"]) .svc-main {
+    grid-template-areas:
+      "name name chevron"
+      "now now now"
+      "about about about"
+      "hist hist hist"
+      "facts facts facts";
+  }
+  :root:not([data-layout="calendar"]) .facts dl { grid-template-columns: repeat(auto-fit, minmax(9.75ch, 1fr)); }
+  .now .state, .from, .to { white-space: normal; }
+  .filters button { height: auto; min-height: 2.5rem; padding-inline: 0.5rem; text-align: start; white-space: normal; }
+  [data-layout="calendar"] .svc-main { padding: 0.75rem; }
+  .day, .weekday { font-size: min(0.75rem, 6vw); }
+  .figures > div { flex-wrap: wrap; gap: 0 0.75rem; }
+  .figures dd { margin-inline-start: auto; }
+  .brand h1 { grid-column: 1 / -1; }
+  .brand p { grid-row: 2; }
+  .conn-state { grid-row: 3; }
+  .theme { grid-area: 4 / 1; justify-self: start; margin-top: 0.375rem; }
+  .refresh { grid-area: 4 / 3; margin-top: 0.375rem; }
+  .answer { display: block; }
+}
+@media (max-width: 19.9375em) {
+  /* The three figures of a day do not fit side by side. */
+  .days tr { grid-template-columns: 1fr 1fr; }
+  .days tbody th { grid-column: 1 / -1; }
+  .days .state { justify-content: flex-start; }
+  .days :is(th, td):nth-child(n):is(:nth-child(2), :last-child) { grid-column: 1 / -1; text-align: start; }
+}
+@media (max-width: 23.6875em) {
+  .page { width: calc(100% - 1.5rem); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .button, .seg button, .filters button, .svc-main, .text-button { transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out; }
+  .detail:not([hidden]) .detail-body { animation: reveal 180ms cubic-bezier(0.22, 1, 0.36, 1); }
+  .button[data-busy] .icon { animation: turn 700ms cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+  @keyframes reveal { from { opacity: 0; transform: translateY(-4px); } }
+  @keyframes turn { to { transform: rotate(360deg); } }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chevron { transition: none; }
+}
+
+@media print {
+  .needs-js.conn .seg, .conn .button, .layouts, .filters, .find, .chevron, .to-top, .detail-link, .text-button, .tip { display: none !important; }
+  .conn-state { min-width: 0; }
+  .svc-main, .figures > div, .trend, .days tr { break-inside: avoid; }
+  .svc.is-open .svc-main, .detail h4, .days-head { break-after: avoid; }
+  /* These are blocks in print. A long list of days repeats its column titles on every
+     page, and a grid does not account for that: what follows would be printed over the
+     last rows. */
+  .detail-body, .detail-main { display: block; }
+  .detail .detail-title { margin-bottom: 0.75rem; }
+  .detail-main { margin-top: 1.25rem; }
+  .detail-main > * + * { margin-top: 1.375rem; }
+  /* In a grid, Firefox drops the icons and column titles of a list that continues on
+     the next page. */
+  [data-layout="calendar"] .services:has(.is-open) { display: block; }
+  [data-layout="calendar"] .services:has(.is-open) > .svc > * { margin-bottom: 1rem; }
+  /* Without the arrow, the state of a service can end where its history does. */
+  .svc-main { grid-template-columns: minmax(0, 1fr) auto 0; column-gap: 0; }
+  .id { padding-inline-end: 1rem; }
+  :root[data-layout] { --bg: #ffffff; --card: #ffffff; }
+  :root[data-layout="classic"] { --panel: #ffffff; }
+  /* In print the two parts of a card have the frame. If the card had it, Firefox would
+     leave an empty frame behind when the content moves to the next page. */
+  [data-layout="classic"] .svc { border-width: 0; box-shadow: none; }
+  [data-layout="classic"] .svc > * { border: 3px solid; border-color: inherit; border-radius: 8px; }
+  [data-layout="classic"] .svc.is-open > .svc-main { border-bottom: 0; border-radius: 8px 8px 0 0; }
+  [data-layout="classic"] .svc > .detail { margin-top: -1px; border-top: 0; border-radius: 0 0 8px 8px; }
+  * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  .days-scroll { max-height: none; }
+  .hist-plot svg { height: auto; }
+  [data-side] .page { display: block; }
+  [data-side] .top { position: static; flex-wrap: wrap; height: auto; overflow: visible; border: 0; background: none; }
+  [data-side] .brand { flex: 1 1 100%; }
+  .columns { position: static; }
+}
+
+@media print and (min-width: 53em) {
+  [data-layout="classic"] .svc-main { grid-template-columns: minmax(11.25rem, 16.875rem) minmax(0, 1fr) 0; column-gap: 0; }
+}
+
+/* High-contrast themes replace backgrounds. System colors, outlines, and shapes show
+   the states instead. */
+@media (forced-colors: active) {
+  :root:root:root {
+    --ink: CanvasText;
+    --mute: CanvasText;
+    --hair: GrayText;
+    --edge: ButtonBorder;
+    --none: GrayText;
+    --up: CanvasText;
+    --some: LinkText;
+    --major: Highlight;
+    --bad: CanvasText;
+    --accent: CanvasText;
+    --on-some: Canvas;
+    --on-major: HighlightText;
+  }
+  .seg button[aria-pressed="true"],
+  .filters button[aria-pressed="true"] { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  .hist-band { forced-color-adjust: none; background: none; border: 2px solid Highlight; }
+  .from::after, .to::before { forced-color-adjust: none; }
+  .day-up { border: 1px solid GrayText; }
+  .day-some { forced-color-adjust: none; border: 2px solid LinkText; background: Canvas; color: LinkText; }
+  .day-major { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  :is([data-layout="lines"], [data-layout="bars"], [data-layout="classic"]) .answer,
+  :root:not([data-layout="classic"]) .detail-body,
+  .notice, .tip { border: 1px solid CanvasText; }
+}

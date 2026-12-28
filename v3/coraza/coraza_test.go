@@ -1,6 +1,7 @@
 package coraza
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"errors"
@@ -531,6 +532,40 @@ func TestEngineMiddlewareKeepsTheDecodedBodyBufferWithTheRequest(t *testing.T) {
 		if ctx.Request.KeepBodyBuffer {
 			t.Fatal("expected KeepBodyBuffer to be left as it was")
 		}
+	}
+}
+
+// Behind a proxy that appends X-Forwarded-For, the last line is the trusted one.
+func TestEngineMiddlewareKeepsRepeatedHeaderOrderWhenDecodingBody(t *testing.T) {
+	engine, err := newTestEngineWithRules(t, "SecRuleEngine On\nSecRequestBodyAccess On")
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+
+	app := fiber.New()
+	app.Use(engine.Middleware())
+	app.Post("/", func(c fiber.Ctx) error {
+		return c.SendString(strings.Join(c.GetReqHeaders()["X-Forwarded-For"], ",") + "|" + string(c.Body()))
+	})
+
+	body := string(fasthttp.AppendGzipBytes(nil, []byte("hello")))
+	for name, framed := range map[string]string{
+		"content-length": fmt.Sprintf("Content-Length: %d\r\nX-Forwarded-For: c\r\n\r\n%s", len(body), body),
+		"chunked":        fmt.Sprintf("Transfer-Encoding: chunked\r\nX-Forwarded-For: c\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(body), body),
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Encoding: gzip\r\n" +
+				"X-Forwarded-For: a\r\nContent-Encoding: identity\r\nX-Forwarded-For: b\r\n" + framed
+
+			var ctx fasthttp.RequestCtx
+			if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+				t.Fatalf("failed to read request: %v", err)
+			}
+			app.Handler()(&ctx)
+			if got, want := string(ctx.Response.Body()), "a,b,c|hello"; got != want {
+				t.Fatalf("expected %q, got %q", want, got)
+			}
+		})
 	}
 }
 

@@ -66,7 +66,7 @@ type Config struct {
 
 	// ChartJSURL is retained for source compatibility and has no effect.
 	//
-	// Deprecated: the embedded dashboard uses dependency-free Canvas charts.
+	// Deprecated: the embedded dashboard draws its own charts.
 	ChartJSURL string
 }
 

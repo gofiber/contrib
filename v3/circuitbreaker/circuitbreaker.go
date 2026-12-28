@@ -31,8 +31,8 @@ type Config struct {
 	SuccessThreshold int
 	// Maximum concurrent requests allowed in half-open state
 	HalfOpenMaxConcurrent int
-	// Interval for resetting failure counts in closed state.
-	// Zero means failures accumulate until the circuit opens.
+	// Interval for resetting failure counts in closed state; successes do not reset them.
+	// Zero means a success resets the count, so only failures in a row open the circuit.
 	Interval time.Duration
 	// Custom failure detector function (return true if response should count as failure).
 	// An outcome it does not count that ends with a 4xx status or a request bind error is
@@ -467,10 +467,14 @@ func (cb *CircuitBreaker) recordFailure(now time.Time, adm admission) {
 // Only a probe of the current half-open window vouches for recovery, by the
 // same matching rule the failure path uses.
 func (cb *CircuitBreaker) recordSuccess(now time.Time, adm admission) bool {
-	// A closed circuit records no successes, so the path that carries the
-	// traffic needs no more than the read lock.
+	// A closed circuit counts no successes. Without an Interval, one ends the
+	// run of failures; with one, they age out instead. The read lock is enough:
+	// no failure is counted meanwhile, and the load avoids a contended write.
 	cb.mutex.RLock()
 	closed := cb.state == StateClosed
+	if closed && cb.interval <= 0 && adm.current(cb.gen) && cb.failureCount.Load() != 0 {
+		cb.failureCount.Store(0)
+	}
 	cb.mutex.RUnlock()
 
 	if closed {

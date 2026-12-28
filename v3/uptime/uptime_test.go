@@ -40,6 +40,38 @@ func TestConfigDefaults(t *testing.T) {
 	requireEqual(t, "", cfg.UI.FaviconURL)
 	requireEqual(t, defaultGreenThreshold, cfg.UI.GreenThreshold)
 	requireEqual(t, defaultYellowThreshold, cfg.UI.YellowThreshold)
+	requireEqual(t, LayoutLines, cfg.UI.Layout)
+	requireEqual(t, false, cfg.UI.DisableLayoutSwitch)
+	requireEqual(t, ConfigDefault.UI.Layout, cfg.UI.Layout)
+}
+
+func TestConfigLayouts(t *testing.T) {
+	t.Parallel()
+
+	for _, layout := range []Layout{LayoutLines, LayoutBars, LayoutCalendar, LayoutTable, LayoutClassic} {
+		cfg := normalizedTestConfig(t, Config{
+			ServiceID: "api",
+			UI:        UIConfig{Layout: layout, DisableLayoutSwitch: true},
+		})
+		requireEqual(t, layout, cfg.UI.Layout)
+		requireEqual(t, true, cfg.UI.DisableLayoutSwitch)
+	}
+
+	// Only the exact values are accepted, so that a typo is noticed at startup.
+	for _, layout := range []Layout{"grid", "Lines", " table"} {
+		_, err := Config{App: fiber.New(), ServiceID: "api", UI: UIConfig{Layout: layout}}.normalized()
+		requireError(t, err)
+		requireContains(t, err.Error(), "uptime: ui layout must be")
+	}
+}
+
+func TestUIConfigStaysComparable(t *testing.T) {
+	t.Parallel()
+
+	// Callers may compare UIConfig values, so a slice, map, or func field would
+	// be a breaking change.
+	requireEqual(t, UIConfig{Layout: LayoutTable}, UIConfig{Layout: LayoutTable})
+	requireNotEqual(t, UIConfig{}, UIConfig{Layout: LayoutTable})
 }
 
 func TestConfigZeroThresholdsUseDefaults(t *testing.T) {
@@ -331,22 +363,23 @@ func TestHandlerDashboardHTML(t *testing.T) {
 	requireContains(t, html.UnescapeString(bodyText), `<link rel="icon" href="`+defaultUIFaviconURL+`">`)
 	requireContains(t, bodyText, `const apiPath = "/uptime/api/status";`)
 	requireContains(t, bodyText, `id="summary-services"`)
-	requireContains(t, bodyText, `id="summary-up"`)
 	requireContains(t, bodyText, `id="summary-down"`)
+	requireContains(t, bodyText, `id="summary-troubled"`)
 	requireContains(t, bodyText, `const refreshMS =`)
 	requireContains(t, bodyText, `10000`)
 	requireContains(t, bodyText, `date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate())`)
 	requireContains(t, bodyText, `if (isZeroTime(value)) return "Never";`)
-	requireContains(t, bodyText, `aria-label="Scroll up; scroll progress 0%"`)
+	requireContains(t, bodyText, `id="to-top"`)
 	requireContains(t, bodyText, `let refreshInFlight = false;`)
 	requireContains(t, bodyText, `signal: controller.signal`)
-	requireContains(t, bodyText, `.bar:focus-visible`)
+	requireContains(t, bodyText, `.hist:focus-within`)
 	requireContains(t, bodyText, `@media (prefers-color-scheme: dark)`)
 	requireContains(t, bodyText, up.config.ServiceID)
-	requireNotContains(t, bodyText, `data-theme=`)
+	requireContains(t, bodyText, `<html lang="en" data-layout="lines">`)
+	requireContains(t, bodyText, `data-theme-choice="light"`)
+	requireContains(t, bodyText, `data-theme-choice="dark"`)
 	requireNotContains(t, bodyText, `data-background=`)
 	requireNotContains(t, bodyText, `lang-toggle`)
-	requireNotContains(t, bodyText, `theme-toggle`)
 }
 
 func TestHandlerDashboardCustomFaviconURL(t *testing.T) {

@@ -5,6 +5,9 @@ import (
 	"io"
 	"math"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -483,4 +486,26 @@ func Test_CPULoadCriteria_MetricCancelledContext(t *testing.T) {
 	metric, err := criteria.Metric(ctx)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, float64(0), metric)
+}
+
+func Test_DefaultCPUPercentGetter_IOWaitIsNotBusy(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("iowait is only reported on Linux")
+	}
+
+	dir := t.TempDir()
+	t.Setenv("HOST_PROC", dir)
+	// Fields: user nice system idle iowait irq softirq steal guest guest_nice
+	measure := func(stat string) float64 {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o600))
+		// A zero interval measures against the previous call.
+		got, err := (&DefaultCPUPercentGetter{}).PercentWithContext(context.Background(), 0, false)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		return got[0]
+	}
+
+	measure("cpu  100 0 100 1000 100 0 0 0 0 0\n")
+	assert.InDelta(t, 10, measure("cpu  105 0 105 1000 190 0 0 0 0 0\n"), 0.001)
 }

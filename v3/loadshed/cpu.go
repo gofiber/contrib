@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/shirou/gopsutil/cpu"
+	"github.com/shirou/gopsutil/v4/cpu"
 )
 
 // LoadCriteria interface for different types of load metrics.
@@ -172,6 +172,8 @@ type CPUPercentGetter interface {
 	PercentWithContext(ctx context.Context, interval time.Duration, percpu bool) ([]float64, error)
 }
 
+// DefaultCPUPercentGetter leaves out the time a CPU idles while a task waits for I/O (Linux iowait), as it
+// could run other work.
 type DefaultCPUPercentGetter struct{}
 
 func (*DefaultCPUPercentGetter) PercentWithContext(ctx context.Context, interval time.Duration, percpu bool) ([]float64, error) {
