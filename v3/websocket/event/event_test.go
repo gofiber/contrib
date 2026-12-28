@@ -539,11 +539,16 @@ func TestCloseAllClosesBeforeItReturns(t *testing.T) {
 // CloseAll also waits for the close frame of a connection that Close is closing already.
 func TestCloseAllWaitsForAnotherClose(t *testing.T) {
 	resetState()
-	accepted := make(chan *Websocket, 1)
+	accepted := make(chan *Websocket, 2)
 	closing, release := make(chan struct{}), make(chan struct{})
+	var events atomic.Int32
 	On(EventClose, func(*EventPayload) {
-		close(closing)
-		<-release
+		if events.Add(1) == 1 {
+			close(closing)
+			<-release
+		} else {
+			close(release) // by CloseAll for the other connection, so it has listed both
+		}
 	})
 	app := fiber.New()
 	ln := fasthttputil.NewInmemoryListener()
@@ -556,16 +561,19 @@ func TestCloseAllWaitsForAnotherClose(t *testing.T) {
 	go func() { _ = app.Listener(ln) }()
 
 	dialer := &websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) { return ln.Dial() }}
-	client, _, err := dialWithRetry(dialer, "ws://"+ln.Addr().String())
+	silent, _, err := dialWithRetry(dialer, "ws://"+ln.Addr().String())
 	require.NoError(t, err)
-	defer client.Close()
+	defer silent.Close()
 	kws := <-accepted
+	other, _, err := dialWithRetry(dialer, "ws://"+ln.Addr().String())
+	require.NoError(t, err)
+	defer other.Close()
+	go func() { _, _, _ = other.ReadMessage() }() // answers the close frame, so that CloseAll need not wait for it
 	conn := kws.Conn.NetConn()
-	require.Eventually(t, func() bool { return len(pool.snapshot()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return len(pool.snapshot()) == 2 }, 2*time.Second, 10*time.Millisecond)
 
 	go kws.Close()
 	<-closing
-	time.AfterFunc(20*time.Millisecond, func() { close(release) }) // CloseAll finds the connection in the pool by then
 	require.NoError(t, CloseAll(context.Background(), websocket.CloseGoingAway, "bye"))
 	// As above: a moment for the other goroutine, but less than the wait for the peer's reply.
 	require.Eventually(t, func() bool {
