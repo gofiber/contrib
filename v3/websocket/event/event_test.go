@@ -485,7 +485,10 @@ func TestCloseAllSendsGoingAway(t *testing.T) {
 
 // CloseAll returns once each connection is closed, also when no peer answers, and waits for them together.
 func TestCloseAllClosesBeforeItReturns(t *testing.T) {
-	for name, expired := range map[string]bool{"in time": false, "expired": true} {
+	for name, timeout := range map[string]time.Duration{
+		"in time": 5 * time.Second,
+		"expired": 10 * time.Millisecond, // the connections left the pool by then, but still wait for their peers
+	} {
 		t.Run(name, func(t *testing.T) {
 			resetState()
 			const numConn = 20
@@ -510,23 +513,25 @@ func TestCloseAllClosesBeforeItReturns(t *testing.T) {
 			}
 			require.Eventually(t, func() bool { return len(pool.snapshot()) == numConn }, 2*time.Second, 10*time.Millisecond)
 
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
-			if expired {
-				cancel()
-			}
 			start := time.Now()
 			err := CloseAll(ctx, websocket.CloseGoingAway, "bye")
 			require.Less(t, time.Since(start), time.Second)
-			if expired {
-				require.ErrorIs(t, err, context.Canceled)
-				return
+			if name == "expired" {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			} else {
+				require.NoError(t, err)
 			}
-			require.NoError(t, err)
-			for _, conn := range conns {
-				_, err := conn.Write([]byte("x"))
-				require.Error(t, err, "the connection is still open")
-			}
+			// A moment for a close already under way on another goroutine, but less than the wait for the peer's reply.
+			require.Eventually(t, func() bool {
+				for _, conn := range conns {
+					if _, err := conn.Write([]byte("x")); err == nil {
+						return false
+					}
+				}
+				return true
+			}, 50*time.Millisecond, time.Millisecond, "a connection is still open")
 		})
 	}
 }

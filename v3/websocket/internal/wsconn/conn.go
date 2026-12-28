@@ -690,7 +690,13 @@ func (d *deadline) set(t time.Time) {
 			d.timer.Stop()
 		}
 	case d.timer == nil:
-		d.timer = time.AfterFunc(time.Until(t), d.fire)
+		// Weak, so that a deadline far ahead does not keep the connection from Detach's cleanup.
+		w := weak.Make(d)
+		d.timer = time.AfterFunc(time.Until(t), func() {
+			if d := w.Value(); d != nil {
+				d.fire()
+			}
+		})
 	default:
 		d.timer.Reset(time.Until(t))
 	}

@@ -1302,17 +1302,21 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 	}
 
 	var wg sync.WaitGroup
+	open := make([]*websocket.Conn, 0, len(conns)) // kept here, as a connection that winds down lets go of its own
 	for _, c := range conns {
 		kws, ok := c.(*Websocket)
 		if !ok {
 			continue
+		}
+		conn := kws.conn()
+		if conn != nil {
+			open = append(open, conn)
 		}
 		wg.Add(1)
 		go func(kws *Websocket) {
 			defer wg.Done()
 			kws.closeOnce.Do(func() {
 				kws.closing.Store(true)
-				conn := kws.conn()
 				kws.writeClose(code, reason)
 				kws.fireEvent(EventClose, nil, nil)
 				kws.disconnected(nil)
@@ -1345,6 +1349,10 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 			kws.disconnected(ctx.Err())
 			// Together, since each may wait a moment for its close frame.
 			closing.Go(kws.closeConn)
+		}
+		// Those that left the pool may still be waiting for theirs.
+		for _, conn := range open {
+			closing.Go(func() { _ = conn.Close() })
 		}
 		closing.Wait()
 		return ctx.Err()

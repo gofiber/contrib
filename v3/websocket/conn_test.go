@@ -570,6 +570,8 @@ func TestAbandonedConnectionIsClosed(t *testing.T) {
 		}
 		// Nothing reads the Pong, so this one is still waiting when the handler is gone.
 		_ = c.WriteControl(PingMessage, nil, time.Time{})
+		_ = c.SetReadDeadline(time.Now().Add(time.Hour))
+		_ = c.SetWriteDeadline(time.Now().Add(time.Hour))
 	})
 	defer app.Shutdown()
 
