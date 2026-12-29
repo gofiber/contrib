@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -276,6 +278,30 @@ func TestWithExtraKeys(t *testing.T) {
 
 	assert.True(t, ok)
 	assert.Equal(t, value, "123")
+}
+
+func TestWithExtraKeysCaller(t *testing.T) {
+	buf := new(bytes.Buffer)
+	logger := NewLogger(LoggerConfig{
+		ExtraKeys: []string{"requestId"},
+	})
+	logger.SetOutput(buf)
+	log.SetLogger[*zap.Logger](logger)
+	ctx := context.WithValue(context.Background(), "requestId", "123")
+
+	_, _, line, ok := runtime.Caller(0)
+	log.WithContext(ctx).Info("test")
+	log.WithContext(ctx).Infof("%s", "test")
+	log.WithContext(ctx).Infow("test", "key", "value")
+	assert.True(t, ok)
+
+	decoder := json.NewDecoder(buf)
+	for i := 1; i <= 3; i++ {
+		var entry map[string]any
+		assert.NoError(t, decoder.Decode(&entry))
+		assert.Equal(t, "123", entry["requestId"])
+		assert.Equal(t, fmt.Sprintf("zap/logger_test.go:%d", line+i), entry["caller"])
+	}
 }
 
 func BenchmarkNormal(b *testing.B) {

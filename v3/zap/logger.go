@@ -45,7 +45,7 @@ func (l *LoggerConfig) WithContext(ctx any) fiberlog.CommonLogger {
 	newLogger := &LoggerConfig{logger: loggerOptions}
 
 	if c, ok := ctx.(context.Context); ok && len(l.ExtraKeys) > 0 {
-		sugar := l.logger.Sugar()
+		sugar := loggerOptions.Sugar()
 		for _, k := range l.ExtraKeys {
 			value := c.Value(k)
 			sugar = sugar.With(k, value)
