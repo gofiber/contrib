@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"path"
 	"strings"
-	"sync"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
@@ -34,17 +33,16 @@ func New(config ...Config) fiber.Handler {
 		panic(fmt.Errorf("fiber: swagger middleware error -> %w", err))
 	}
 
-	var (
-		basePrefix string
-		once       sync.Once
-	)
-
 	return func(c fiber.Ctx) error {
-		once.Do(func() {
-			basePrefix = strings.ReplaceAll(c.Route().Path, "*", "")
-		})
+		p := utils.CopyString(c.Params("*"))
 
-		prefix := basePrefix
+		// The route's path is a pattern, so take the prefix from the request.
+		prefix := c.Route().Path
+		if strings.HasSuffix(prefix, "*") {
+			prefix = strings.TrimSuffix(c.Path(), p)
+		}
+		prefix = escapePath(prefix, c.App().Config().UnescapePath)
+
 		forwardedPrefix := getForwardedPrefix(c)
 		if forwardedPrefix != "" {
 			prefix = forwardedPrefix + prefix
@@ -54,8 +52,6 @@ func New(config ...Config) fiber.Handler {
 		if len(cfgCopy.URL) == 0 {
 			cfgCopy.URL = path.Join(prefix, defaultDocURL)
 		}
-
-		p := utils.CopyString(c.Params("*"))
 
 		// The pages load assets by relative URL, which a browser resolves against the path as sent.
 		// An escape in its last segment can be a slash only the router decodes (UnescapePath).
@@ -166,7 +162,36 @@ func sanitizeForwardedPrefix(prefix string) string {
 			return ""
 		}
 	}
-	return path.Clean(prefix)
+	return escapePath(path.Clean(prefix), false)
+}
+
+// escapePath percent-encodes the bytes RFC 3986 Section 3.3 does not allow in a
+// path. The escapes p already has are kept, unless p is decoded.
+func escapePath(p string, decoded bool) string {
+	const upperHex = "0123456789ABCDEF"
+
+	var escaped strings.Builder
+	start := 0
+	for i := 0; i < len(p); i++ {
+		ch := p[i]
+		if ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
+			strings.IndexByte("/-._~!$&'()*+,;=:@", ch) >= 0 ||
+			ch == '%' && !decoded && i+2 < len(p) && isHex(p[i+1]) && isHex(p[i+2]) {
+			continue
+		}
+		escaped.WriteString(p[start:i])
+		escaped.Write([]byte{'%', upperHex[ch>>4], upperHex[ch&0x0F]})
+		start = i + 1
+	}
+	if start == 0 {
+		return p
+	}
+	escaped.WriteString(p[start:])
+	return escaped.String()
+}
+
+func isHex(ch byte) bool {
+	return ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F'
 }
 
 // setForwardedPrefixCaching marks the responses that embed the prefix. Caches key

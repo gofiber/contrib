@@ -142,7 +142,6 @@ func Test_Swagger_Proxy_Redirect(t *testing.T) {
 		swag.Register(swag.Name, &mockedSwag{})
 	})
 
-	// Use new handler since the prefix is created only once per handler
 	app.Get("/swag/*", New())
 
 	statusCode := 301
@@ -387,5 +386,78 @@ func Test_Swagger_Escaped_Last_Segment(t *testing.T) {
 		if resp.StatusCode != statusCode {
 			t.Fatalf("%s: got %d, expected %d", url, resp.StatusCode, statusCode)
 		}
+	}
+}
+
+// RFC 9110 Section 10.2.2: Location is a URI-reference, so its path holds only
+// the characters of RFC 3986 Section 3.3.
+func Test_Swagger_Redirect_Location_Is_URI_Reference(t *testing.T) {
+	tests := []struct {
+		name     string
+		unescape bool
+		route    string
+		url      string
+		prefix   string
+		location string
+	}{
+		{name: "prefix with characters no URI has", route: "/swag/*", url: "/swag/", prefix: "/a[^`{|}]", location: "/a%5B%5E%60%7B%7C%7D%5D/swag/index.html"},
+		{name: "prefix with stray percent", route: "/swag/*", url: "/swag/", prefix: "/a%zz%", location: "/a%25zz%25/swag/index.html"},
+		{name: "prefix with escapes", route: "/swag/*", url: "/swag/", prefix: "/a%20b%2Fc:@", location: "/a%20b%2Fc:@/swag/index.html"},
+		{name: "route path", route: "/a[b]/*", url: "/a[b]/", location: "/a%5Bb%5D/index.html"},
+		{name: "decoded route path", unescape: true, route: "/a#b 100%25/*", url: "/a%23b%20100%2525/", location: "/a%23b%20100%2525/index.html"},
+		{name: "path of another authority", route: "/:a?/:b/*", url: "http://localhost//other.example/", location: "/other.example/index.html"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := trustTestProxy
+			cfg.UnescapePath = tt.unescape
+			app := fiber.New(cfg)
+			app.Get(tt.route, New())
+
+			resp, _ := swaggerRequest(t, app, tt.url, tt.prefix)
+			if location := resp.Header.Get("Location"); location != tt.location {
+				t.Fatalf(`Location: got %q - expected %q`, location, tt.location)
+			}
+		})
+	}
+}
+
+// RFC 9110 Section 15.4.2: Location refers to the new URI of the target
+// resource, which the route pattern is not.
+func Test_Swagger_Redirect_Location_Keeps_Route_Parameters(t *testing.T) {
+	registrationOnce.Do(func() {
+		swag.Register(swag.Name, &mockedSwag{})
+	})
+
+	tests := []struct {
+		route string
+		url   string
+		base  string
+	}{
+		{route: "/:version/swag/*", url: "/v1/swag/", base: "/v1/swag/"},
+		{route: "/:version/swag/*", url: "/v1/swag", base: "/v1/swag/"},
+		{route: "/:version?/swag/*", url: "/v1/swag/", base: "/v1/swag/"},
+		{route: "/:id<int>/swag/*", url: "/7/swag/", base: "/7/swag/"},
+		{route: `/a\:b/*`, url: "/a:b/", base: "/a:b/"},
+	}
+
+	handler := New()
+	for _, tt := range tests {
+		t.Run(tt.route+" "+tt.url, func(t *testing.T) {
+			app := fiber.New()
+			app.Get(tt.route, handler)
+
+			resp, _ := swaggerRequest(t, app, "http://localhost"+tt.url, "")
+			location := resp.Header.Get("Location")
+			if location != tt.base+"index.html" {
+				t.Fatalf(`Location: got %q - expected %q`, location, tt.base+"index.html")
+			}
+
+			resp, body := swaggerRequest(t, app, location, "")
+			if resp.StatusCode != fiber.StatusOK || !strings.Contains(body, `"url":"`+tt.base+`doc.json"`) {
+				t.Fatalf(`%s: got status %d or a spec URL other than %sdoc.json`, location, resp.StatusCode, tt.base)
+			}
+		})
 	}
 }
