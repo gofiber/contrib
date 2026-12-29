@@ -185,6 +185,7 @@ Check the path for every method, as the example does, because tus clients may se
 - `POST` creates an upload and answers with its URL in the `Location` header. `PATCH` sends the next part, `HEAD` asks how much has arrived, and `DELETE` removes the upload.
 - `GET`, and `HEAD` without a `Tus-Resumable` header, go to the next handler. Whether files can be downloaded is up to the app.
 - Mount it with `app.Use("/files", ...)`. An app that sets `SkipUnmatchedRoutes` needs `app.All("/files/*", ...)` instead, because Fiber then runs middleware only for paths that have a route. Don't put the upload ID into the route as a parameter: with `app.All("/files/:id", ...)` it counts as part of the mount path, and every `PATCH` gets a 405.
+- If the mount path contains characters a URL path has to escape, such as `[` or `|`, set `UnescapePath: true` in `fiber.Config`: `Location` escapes them, and Fiber matches the escaped path only then.
 
 ### Interruptions
 

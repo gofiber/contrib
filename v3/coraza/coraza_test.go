@@ -655,6 +655,22 @@ SecRule REQUEST_BODY "@contains attack" "id:1002,phase:2,deny,status:403,msg:'bo
 	}
 }
 
+func TestEngineMiddlewareAnswersMalformedRequestWithBadRequest(t *testing.T) {
+	engine, err := newTestEngine(t)
+	if err != nil {
+		t.Fatalf("expected engine to initialize, got error: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.URL.Opaque = "/a%"
+	resp := performRequest(t, newInstanceApp(engine, MiddlewareConfig{}), req)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected status %d, got %d", http.StatusBadRequest, resp.StatusCode)
+	}
+}
+
 func TestEngineMiddlewareInspectsTheMultipartFormHandlersRead(t *testing.T) {
 	uploadRules := `SecRuleEngine On
 SecRequestBodyAccess On

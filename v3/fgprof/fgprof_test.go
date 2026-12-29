@@ -248,3 +248,14 @@ func Test_Fgprof_ConfigDefault_Prefix(t *testing.T) {
 	assert.Equal(t, nil, err)
 	assert.Equal(t, 200, resp.StatusCode)
 }
+
+// go test -run Test_Fgprof_Connect
+func Test_Fgprof_Connect(t *testing.T) {
+	app := fiber.New()
+	app.Use(New())
+
+	// RFC 9110, 9.3.6: a 2xx would announce a tunnel
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodConnect, "/debug/fgprof?seconds=1", nil), fiber.TestConfig{Timeout: 5 * time.Second})
+	assert.Equal(t, nil, err)
+	assert.Equal(t, 404, resp.StatusCode)
+}

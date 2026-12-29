@@ -212,7 +212,7 @@ All messages are exchanged as Socket.IO events.
 | Client → Server | `socket.emit("message", obj)` | fires `EventMessage` with `obj` |
 | Client → Server | `socket.emit("custom", obj)`  | fires the `"custom"` event     |
 
-> **Note:** `Emit`, `EmitEvent`, `EmitArgs`, and ack-emitting variants pass valid JSON through unchanged. Raw text bytes are encoded as JSON strings for compatibility with older examples.
+> **Note:** `Emit`, `EmitEvent`, `EmitArgs`, and ack-emitting variants pass valid JSON through unchanged, except that invalid UTF-8 inside its strings is replaced with U+FFFD. Raw text bytes are encoded as JSON strings for compatibility with older examples.
 
 ### Acks, namespaces, handshake auth
 

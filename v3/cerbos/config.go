@@ -45,7 +45,8 @@ type Config struct {
 
 	// Unauthorized handles a request without a principal.
 	//
-	// Optional. Default: 401 Unauthorized
+	// Optional. Default: 401 Unauthorized, with a Bearer challenge in the
+	// WWW-Authenticate header unless the response already has a challenge.
 	Unauthorized fiber.Handler
 
 	// Forbidden handles a request Cerbos denies.
@@ -80,7 +81,13 @@ func configDefault(cfg Config) Config {
 		}
 	}
 	if cfg.Unauthorized == nil {
-		cfg.Unauthorized = func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusUnauthorized) }
+		cfg.Unauthorized = func(c fiber.Ctx) error {
+			// RFC 9110 Section 15.5.2: a 401 must carry a challenge.
+			if len(c.Response().Header.Peek(fiber.HeaderWWWAuthenticate)) == 0 {
+				c.Set(fiber.HeaderWWWAuthenticate, `Bearer realm="Restricted"`)
+			}
+			return c.SendStatus(fiber.StatusUnauthorized)
+		}
 	}
 	if cfg.Forbidden == nil {
 		cfg.Forbidden = func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusForbidden) }

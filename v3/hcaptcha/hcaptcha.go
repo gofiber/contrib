@@ -78,6 +78,11 @@ func (h *HCaptcha) Validate(c fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusInternalServerError, "error decoding HCaptcha API response")
 	}
 
+	// Only a 2xx status means that the request succeeded (RFC 9110, section 15).
+	if statusCode := res.StatusCode(); statusCode < 200 || statusCode > 299 {
+		o.Success = false
+	}
+
 	// Execute custom validation if ValidateFunc is defined.
 	// ValidateFunc receives the siteverify result and should return an error on validation failure.
 	// If ValidateFunc is nil, default behavior rejects unsuccessful verification.

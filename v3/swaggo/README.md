@@ -77,6 +77,8 @@ func main() {
 
 ### Behind a reverse proxy
 
+If the route itself contains characters a URL path has to escape, such as `[` or `|`, set `UnescapePath: true` in `fiber.Config`: the redirect and the spec URL escape them, and Fiber matches the escaped path only then.
+
 A proxy that strips a path prefix before forwarding can send it in `X-Forwarded-Prefix` (for example `/api`); the redirect and the spec URL in `index.html` are then prefixed with it. Like Fiber's other `X-Forwarded-*` handling, the header is honored only from a trusted proxy, so enable `TrustProxy` and list the proxy in `TrustProxyConfig`:
 
 ```go

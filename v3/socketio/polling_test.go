@@ -2638,3 +2638,20 @@ func TestPollingHonorsConfigOrigins(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.EqualValues(t, 3, callbacks.Load())
 }
+
+// TestPollingRejectsLineBreaksInBase64 verifies that a binary packet with
+// CR or LF in its base64 is rejected like any other character outside the
+// alphabet (RFC 4648 section 3.3): encoding/base64 skips those two.
+func TestPollingRejectsLineBreaksInBase64(t *testing.T) {
+	resetSIOGlobals(t)
+	var decodeErr error
+	On(EventMessage, func(ep *EventPayload) { t.Errorf("listener got %q", ep.Data) })
+	On(EventError, func(ep *EventPayload) { decodeErr = ep.Error })
+	_, client, teardown := newPollingTestServer(t, func(*Websocket) {})
+	defer teardown()
+
+	sid, _, _ := pollOpen(t, client)
+	_, status := pollPost(t, client, sid, []byte("40\x1ebAQ\r\nID"))
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, base64.CorruptInputError(2), decodeErr)
+}

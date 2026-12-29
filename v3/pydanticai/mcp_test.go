@@ -1884,6 +1884,7 @@ func ExampleMCP() {
 		Deps: func(c fiber.Ctx) (supportDeps, error) {
 			user, ok := c.Locals("user").(string) // set by your authentication middleware
 			if !ok {
+				c.Set(fiber.HeaderWWWAuthenticate, `Bearer realm="mcp"`) // the scheme of your middleware
 				return supportDeps{}, fiber.ErrUnauthorized
 			}
 			return supportDeps{UserID: user}, nil

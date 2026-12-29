@@ -100,12 +100,26 @@ var ConfigDefault = Config{
 }
 
 func defaultErrorHandler(c fiber.Ctx, err error) error {
-	// default to badRequest if error is ErrMissingToken or any paseto decryption error
-	errorStatus := fiber.StatusBadRequest
-	if errors.Is(err, ErrDataUnmarshal) || errors.Is(err, ErrExpiredToken) || errors.Is(err, ErrTokenNotYetValid) {
-		errorStatus = fiber.StatusUnauthorized
+	// RFC 6750 Section 3.1: a token that fails for any reason is a 401
+	errorStatus := fiber.StatusUnauthorized
+	if errors.Is(err, ErrMissingToken) {
+		errorStatus = fiber.StatusBadRequest
 	}
 	return c.Status(errorStatus).SendString(err.Error())
+}
+
+// authChallenge returns the WWW-Authenticate challenge RFC 9110 Section 15.5.2 and
+// RFC 6750 Section 3 require, for the first scheme the extractor accepts or Bearer.
+func authChallenge(e extractors.Extractor) string {
+	scheme := "Bearer"
+	e.Walk(func(candidate extractors.Extractor) bool {
+		if candidate.AuthScheme == "" {
+			return true
+		}
+		scheme = candidate.AuthScheme
+		return false
+	})
+	return scheme + ` realm="Restricted"`
 }
 
 func defaultValidateFunc(data []byte) (any, error) {
