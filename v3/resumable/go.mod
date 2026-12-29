@@ -6,7 +6,7 @@ require (
 	github.com/gofiber/fiber/v3 v3.8.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tus/tusd/v2 v2.10.4
-	github.com/valyala/fasthttp v1.84.0
+	github.com/valyala/fasthttp v1.85.0
 	golang.org/x/exp v0.0.0-20260813180055-c1d0aacb2297
 )
 
