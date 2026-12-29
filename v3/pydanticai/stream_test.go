@@ -1526,7 +1526,7 @@ func requestCases(valid string) []requestCase {
 		{name: "longer media type", method: post, contentType: "application/jsonp", body: valid, status: fiber.StatusUnsupportedMediaType},
 		{name: "json patch", method: post, contentType: "application/json-patch+json", body: valid, status: fiber.StatusUnsupportedMediaType},
 		{name: "form", method: post, contentType: fiber.MIMEApplicationForm, body: valid, status: fiber.StatusUnsupportedMediaType},
-		{name: "malformed media type", method: post, contentType: "application/json;;", body: valid, status: fiber.StatusUnsupportedMediaType},
+		{name: "malformed media type", method: post, contentType: "application/json x", body: valid, status: fiber.StatusUnsupportedMediaType},
 		{name: "get", method: fiber.MethodGet, contentType: json, body: valid, status: fiber.StatusMethodNotAllowed},
 		{name: "put", method: fiber.MethodPut, contentType: json, body: valid, status: fiber.StatusMethodNotAllowed},
 		{name: "delete", method: fiber.MethodDelete, contentType: json, body: valid, status: fiber.StatusMethodNotAllowed},
@@ -1627,7 +1627,7 @@ func checkEncodedBodies(t *testing.T, app *fiber.App, path, body string, resolve
 		resp, _ := send(t, app, request)
 		return resp.StatusCode
 	}
-	for _, encoding := range []string{"gzip", "br", "deflate", "zstd", "unknown", "identity, gzip", "identitz", "identit"} {
+	for _, encoding := range []string{"gzip", "br", "deflate", "zstd", "unknown", "identity, gzip", "identity,,gzip", "identitz", "identit"} {
 		require.Equal(t, fiber.StatusUnsupportedMediaType, status(encoding), encoding)
 	}
 	// The encodings can be listed over several lines of the header.
@@ -1637,10 +1637,12 @@ func checkEncodedBodies(t *testing.T, app *fiber.App, path, body string, resolve
 	require.Equal(t, fiber.StatusUnsupportedMediaType, resp.StatusCode, "identity and gzip on two lines")
 	require.Zero(t, resolved.Load(), "Deps must not run for a body that is not read")
 
-	for _, encoding := range []string{"identity", "Identity", "IDENTITY", "idENTITy"} {
+	// The header is a list, whose empty elements are ignored (RFC 9110 Section 5.6.1.2).
+	accepted := []string{"identity", "Identity", "IDENTITY", "idENTITy", "identity, identity", "identity,", ", ,identity", ","}
+	for _, encoding := range accepted {
 		require.Equal(t, fiber.StatusOK, status(encoding), encoding)
 	}
-	require.EqualValues(t, 4, resolved.Load())
+	require.EqualValues(t, len(accepted), resolved.Load())
 }
 
 func Test_Stream_RejectsEncodedBodiesBeforeResolvingDeps(t *testing.T) {

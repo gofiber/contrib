@@ -111,6 +111,7 @@ app.Post("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[Deps]{
     Deps: func(c fiber.Ctx) (Deps, error) {
         user, ok := c.Locals("user").(string) // set by your authentication middleware
         if !ok {
+            c.Set(fiber.HeaderWWWAuthenticate, `Bearer realm="chat"`) // the scheme of your middleware
             return Deps{}, fiber.ErrUnauthorized
         }
         return Deps{UserID: user}, nil
@@ -299,6 +300,7 @@ app.Post("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[Deps]{
     RunOptions: func(c fiber.Ctx) ([]ai.RunOption, error) {
         token, ok := c.Locals("mcp-token").(string) // set by your authentication middleware
         if !ok {
+            c.Set(fiber.HeaderWWWAuthenticate, `Bearer realm="chat"`) // the scheme of your middleware
             return nil, fiber.ErrUnauthorized
         }
         catalog := aimcp.NewHTTPToolset[Deps](aimcp.HTTPToolsetConfig{

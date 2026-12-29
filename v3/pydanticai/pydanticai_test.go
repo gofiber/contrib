@@ -779,12 +779,13 @@ func Benchmark_admit(b *testing.B) {
 	}
 }
 
-// parsedContentTypeAllows is the reference verdict: the header is parsed, as pydantic-ai-go does.
+// parsedContentTypeAllows is the reference verdict: the media type is parsed, without its parameters.
 func parsedContentTypeAllows(contentTypes []string, header string) bool {
 	if contentTypes == nil {
 		contentTypes = defaultContentTypes
 	}
-	mediaType, _, err := mime.ParseMediaType(header)
+	essence, _, _ := strings.Cut(header, ";")
+	mediaType, _, err := mime.ParseMediaType(essence)
 	return err == nil && slices.ContainsFunc(contentTypes, func(candidate string) bool {
 		return strings.EqualFold(strings.TrimSpace(candidate), mediaType)
 	})
@@ -857,6 +858,17 @@ func Test_requestLimits_allowsContentType(t *testing.T) {
 			require.NotZero(t, accepted, "%q", list)
 		}
 		require.Less(t, accepted, len(headers), "%q", list)
+	}
+}
+
+// Parameters can be empty (RFC 9110 Section 5.6.6), and none of them changes the media type.
+func Test_Run_AcceptsAnyParametersOfTheContentType(t *testing.T) {
+	t.Parallel()
+
+	app := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel())))
+	for _, parameters := range []string{";;", ";;charset=utf-8", "; ; charset=utf-8", ";charset=utf-8;;", "; a=1; a=2"} {
+		resp, body := send(t, app, newRequest(fiber.MethodPost, "/ask", fiber.MIMEApplicationJSON+parameters, runBody))
+		require.Equal(t, fiber.StatusOK, resp.StatusCode, "%q: %s", parameters, body)
 	}
 }
 
