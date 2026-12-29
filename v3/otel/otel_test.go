@@ -3284,6 +3284,9 @@ func TestMiddleware_SkipBodyResponseReportsNoBody(t *testing.T) {
 
 		return nil
 	})
+	app.Get("/reset", func(c fiber.Ctx) error {
+		return c.Status(http.StatusResetContent).Send(make([]byte, payloadSize))
+	})
 
 	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/stream", nil))
 	require.NoError(t, err)
@@ -3294,6 +3297,11 @@ func TestMiddleware_SkipBodyResponseReportsNoBody(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	require.NoError(t, resp.Body.Close())
 	require.Empty(t, body, "fasthttp must not write a body when SkipBody is set")
+
+	resp, err = app.Test(httptest.NewRequest(http.MethodGet, "/reset", nil))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusResetContent, resp.StatusCode)
+	require.Zero(t, resp.ContentLength, "Fiber must drop the body of a 205")
 
 	metrics := metricdata.ResourceMetrics{}
 	require.NoError(t, reader.Collect(context.Background(), &metrics))
@@ -3306,8 +3314,10 @@ func TestMiddleware_SkipBodyResponseReportsNoBody(t *testing.T) {
 
 			histogram, ok := m.Data.(metricdata.Histogram[int64])
 			require.True(t, ok)
-			require.Len(t, histogram.DataPoints, 1)
-			require.Zero(t, histogram.DataPoints[0].Sum, "skipped response reported a body it never sent")
+			require.Len(t, histogram.DataPoints, 2)
+			for _, point := range histogram.DataPoints {
+				require.Zero(t, point.Sum, "skipped response reported a body it never sent")
+			}
 
 			return
 		}

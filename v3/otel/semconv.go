@@ -378,16 +378,17 @@ func bodyStreamSize(stream io.Reader) (int64, bool) {
 	return 0, false
 }
 
-// responseBodySuppressed mirrors fasthttp's mustSkipBody: only headers are sent.
+// responseBodySuppressed mirrors fasthttp's mustSkipBody, and Fiber, which drops a 205's body: only headers are sent.
 func responseBodySuppressed(c fiber.Ctx, response *fasthttp.Response) bool {
 	if c.Method() == fiber.MethodHead || response.SkipBody {
 		return true
 	}
 
-	// 1xx, 204 and 304 responses must not include a message body.
+	// 1xx, 204, 205 and 304 responses must not include a message body.
 	status := response.StatusCode()
 
-	return (status >= 100 && status < 200) || status == fiber.StatusNoContent || status == fiber.StatusNotModified
+	return (status >= 100 && status < 200) || status == fiber.StatusNoContent ||
+		status == fiber.StatusResetContent || status == fiber.StatusNotModified
 }
 
 // serverErrorTypes are the precomputed error.type attributes of 5xx statuses.
