@@ -53,7 +53,7 @@ cerbos.New(config cerbos.Config) fiber.Handler
 ## How a request is handled
 
 1. If `Next` returns true, the request skips the check.
-2. `Principal` runs. A nil principal goes to `Unauthorized`, without asking Cerbos.
+2. `Principal` runs. A nil principal goes to `Unauthorized`, without asking Cerbos. The default answers `401` with `WWW-Authenticate: Bearer realm="Restricted"`, unless the response already has a challenge.
 3. `Resource` runs, and `Action` names the action. The default is the HTTP method, with `HEAD` checked as `GET` because Fiber serves `HEAD` on every `GET` route.
 4. Cerbos is asked. If it allows the action the next handler runs, and otherwise the request goes to `Forbidden`.
 
@@ -204,6 +204,8 @@ authz := cerbos.New(cerbos.Config{
 	Principal: currentUser,
 	Resource:  storedPost,
 	Unauthorized: func(c fiber.Ctx) error {
+		// A 401 needs a challenge that names your authentication scheme.
+		c.Set(fiber.HeaderWWWAuthenticate, `Bearer realm="Restricted"`)
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "sign in first"})
 	},
 	Forbidden: func(c fiber.Ctx) error {
