@@ -89,7 +89,7 @@ func main() {
       Getter:         &loadshed.DefaultCPUPercentGetter{},
     },
     OnShed: func(ctx fiber.Ctx) error {
-      if ctx.Method() == fiber.MethodGet {
+      if ctx.Method() == fiber.MethodGet || ctx.Method() == fiber.MethodHead {
         return ctx.
           Status(fiber.StatusTooManyRequests).
           Send([]byte{})
