@@ -74,7 +74,7 @@ func convertRequest(c fiber.Ctx) (*http.Request, []byte, error) {
 	uri := fasthttp.AcquireURI()
 	req.URI().CopyTo(uri)
 	defer func() {
-		req.SetRequestURIBytes(target)
+		req.Header.SetRequestURIBytes(target)
 		req.SetURI(uri)
 		fasthttp.ReleaseURI(uri)
 	}()
