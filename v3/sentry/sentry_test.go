@@ -24,6 +24,7 @@ type testCase struct {
 	body    string
 	handler fiber.Handler
 	event   *sentry.Event
+	status  int // 0 means 200
 }
 
 func testCasesBeforeRegister(t *testing.T) []testCase {
@@ -67,6 +68,7 @@ var testCasesAfterRegister = []testCase{
 		handler: func(c fiber.Ctx) error {
 			panic("test")
 		},
+		status: http.StatusInternalServerError,
 		event: &sentry.Event{
 			Level:   sentry.LevelFatal,
 			Message: "test",
@@ -209,7 +211,11 @@ func Test_Sentry(t *testing.T) {
 			}
 			resp.Body.Close()
 
-			if resp.StatusCode != http.StatusOK {
+			wantStatus := tC.status
+			if wantStatus == 0 {
+				wantStatus = http.StatusOK
+			}
+			if resp.StatusCode != wantStatus {
 				t.Fatalf("Status code = %d", resp.StatusCode)
 			}
 		})
