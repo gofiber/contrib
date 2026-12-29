@@ -23,7 +23,7 @@ func New(config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
 
 	// Return new handler
-	return func(c fiber.Ctx) error {
+	return func(c fiber.Ctx) (retErr error) {
 		// Convert fiber request to http request
 		r, err := adaptor.ConvertRequest(c, true)
 		if err != nil {
@@ -66,6 +66,9 @@ func New(config ...Config) fiber.Handler {
 				if cfg.Repanic {
 					panic(err)
 				}
+
+				// The request failed: let the ErrorHandler answer it instead of sending a 200.
+				retErr = fiber.ErrInternalServerError
 			}
 		}()
 
