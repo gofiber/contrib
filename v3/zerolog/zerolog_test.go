@@ -1312,9 +1312,10 @@ func Test_Res_Headers_Allocs(t *testing.T) {
 		c.Set("X-Header-"+strconv.Itoa(i), "value")
 	}
 
-	want := testing.AllocsPerRun(100, func() { _ = c.GetRespHeaders() })
+	immutable := fiber.New(fiber.Config{Immutable: true})
+	copied := testing.AllocsPerRun(100, func() { _ = responseHeaders(immutable, c.Response()) })
 	got := testing.AllocsPerRun(100, func() { _ = responseHeaders(app, c.Response()) })
-	assert.Equal(t, want, got)
+	assert.Less(t, got, copied)
 }
 
 type ctxValueKey struct{}

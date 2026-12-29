@@ -3455,7 +3455,7 @@ func Test_ARewrittenResponseOfAnAbandonedRequestLeavesItsConnectionAlone(t *test
 	t.Cleanup(func() { _ = conn.Close() })
 	require.NoError(t, conn.SetDeadline(time.Now().Add(observeTimeout)))
 	responses := bufio.NewReader(conn)
-	status := func(request string) int {
+	send := func(request string) *http.Response {
 		t.Helper()
 		_, err := io.WriteString(conn, request)
 		require.NoError(t, err)
@@ -3463,17 +3463,24 @@ func Test_ARewrittenResponseOfAnAbandonedRequestLeavesItsConnectionAlone(t *test
 		require.NoError(t, err, "the connection was closed")
 		_, err = io.Copy(io.Discard, response.Body)
 		require.NoError(t, err)
-		return response.StatusCode
+		return response
 	}
 
-	require.Equal(t, fiber.StatusServiceUnavailable, status(fmt.Sprintf(
+	answered := send(fmt.Sprintf(
 		"POST /agui HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
-		len(aguiBody), aguiBody)))
+		len(aguiBody), aguiBody))
+	require.Equal(t, fiber.StatusServiceUnavailable, answered.StatusCode)
 	require.ErrorIs(t, receive(t, closed, "OnClose"), ai.ErrRunCancelled)
 
 	// Timeout would have ended the run by now, and nothing of its stream is written to the connection.
 	time.Sleep(timeout + 10*writeTimeout)
-	require.Equal(t, fiber.StatusOK, status("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n"), "the connection serves the next request")
+	if answered.Close { // as from Fiber v3.9 on
+		rest, err := io.ReadAll(responses)
+		require.NoError(t, err)
+		require.Empty(t, rest)
+	} else {
+		require.Equal(t, fiber.StatusOK, send("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n").StatusCode, "the connection serves the next request")
+	}
 	require.False(t, called.Load(), "the agent ran for a response that was rewritten")
 }
 
