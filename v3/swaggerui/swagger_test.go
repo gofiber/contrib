@@ -270,6 +270,18 @@ func TestNew(t *testing.T) {
 	})
 }
 
+func TestNegativeCacheAge(t *testing.T) {
+	for _, spec := range [][]byte{swaggerJSON, swaggerYAML} {
+		app := fiber.New()
+		app.Use(New(Config{FileContent: spec, CacheAge: -1}))
+
+		resp := performRequest("GET", "/swagger.json", app)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "public, max-age=0", resp.Header.Get("Cache-Control"))
+	}
+}
+
 func TestNewWithFileContent(t *testing.T) {
 	t.Run("YAML with the default spec path", func(t *testing.T) {
 		app := fiber.New()
