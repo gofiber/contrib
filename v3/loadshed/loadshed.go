@@ -16,8 +16,9 @@ type Config struct {
 	// OnShed defines a custom handler that will be executed if a request should
 	// be rejected.
 	//
-	// Returning `nil` without writing to the response context allows the
-	// request to proceed to the next handler
+	// Its result is the answer to the request: returning `nil` without writing
+	// to the response sends an empty 200. Return `c.Next()` to let the request
+	// proceed to the next handler.
 	OnShed func(c fiber.Ctx) error
 }
 
