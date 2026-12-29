@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	"go.uber.org/zap"
@@ -304,13 +305,12 @@ func (l *LoggerConfig) Log(level fiberlog.Level, kvs ...any) {
 }
 
 func (l *LoggerConfig) Logw(level fiberlog.Level, msg string, keyvals ...any) {
-	keylen := len(keyvals)
-	if keylen == 0 || keylen%2 != 0 {
-		l.Logger().Warn(fmt.Sprint("Keyvalues must appear in pairs: ", keyvals))
-		return
+	if len(keyvals)%2 != 0 {
+		// Marked as in Fiber's default logger; clipped, so the caller's array is not written.
+		keyvals = append(slices.Clip(keyvals), "KEYVALS UNPAIRED")
 	}
-	data := make([]zap.Field, 0, (keylen/2)+1)
-	for i := 0; i < keylen; i += 2 {
+	data := make([]zap.Field, 0, len(keyvals)/2)
+	for i := 0; i < len(keyvals); i += 2 {
 		data = append(data, zap.Any(fmt.Sprint(keyvals[i]), keyvals[i+1]))
 	}
 	switch level {
