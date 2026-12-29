@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,9 @@ var (
 	errBodyRead     = errors.New("resumable: a handler in front has read the body, and may not have got all of it")
 	errParamMissing = errors.New("resumable: uploads need every parameter in the path, optional ones too")
 )
+
+// pathEscapes finds the escapes in a path, and what RFC 3986 allows only as an escape.
+var pathEscapes = regexp.MustCompile(`%[0-9A-Fa-f]{2}|[^/0-9A-Za-z._~!$&'()*+,;=:@-]`)
 
 // New returns a middleware that takes resumable uploads.
 // It panics if config has no Store, and in a prefork process if it has no Locker.
@@ -79,6 +83,10 @@ func newMiddleware(config Config, tus handler.Config) fiber.Handler {
 	if err != nil {
 		panic("resumable: " + err.Error())
 	}
+	allow := "HEAD, PATCH" // GET is up to the app
+	if tus.StoreComposer.UsesTerminater {
+		allow += ", DELETE"
+	}
 
 	return func(c fiber.Ctx) error {
 		if isDownload(c) || (cfg.Next != nil && cfg.Next(c)) {
@@ -98,7 +106,12 @@ func newMiddleware(config Config, tus handler.Config) fiber.Handler {
 		if !isCanonical(id) {
 			return fiber.ErrNotFound
 		}
-		return serve(c, tusd, base, id)
+		err = serve(c, tusd, base, id)
+		// tusd names every method, even those that it refuses.
+		if err == nil && id != "" && c.Response().StatusCode() == fiber.StatusMethodNotAllowed {
+			c.Set(fiber.HeaderAllow, allow)
+		}
+		return err
 	}
 }
 
@@ -110,14 +123,22 @@ func isDownload(c fiber.Ctx) bool {
 
 // splitPath splits the path of the request into the path the middleware is
 // mounted on, with a slash at the end, and the ID of the upload. The base is
-// spelled as in a URL, even if UnescapePath has decoded the path.
+// spelled as in a URL, even if UnescapePath has decoded the path or the client did not escape it.
 func splitPath(c fiber.Ctx) (base, id string, err error) {
-	if c.App().Config().UnescapePath {
-		defer func() { base = (&url.URL{Path: base}).EscapedPath() }()
-	}
+	defer func() {
+		if c.App().Config().UnescapePath {
+			base = (&url.URL{Path: base}).EscapedPath()
+		}
+		base = pathEscapes.ReplaceAllStringFunc(base, func(s string) string {
+			if len(s) == 3 && s[0] == '%' {
+				return s
+			}
+			return url.PathEscape(s)
+		})
+	}()
 	n := strings.Count(strings.TrimRight(c.Route().Path, "/*+"), "/") + 1
 	parts := strings.SplitN(c.Path(), "/", n+1)
-	if len(parts) < n {
+	if len(parts) < n || (n > 1 && parts[1] == "") { // a URL that starts with // names a host
 		return "", "", errParamMissing
 	}
 	if len(parts) == n {
@@ -166,6 +187,11 @@ func serve(c fiber.Ctx, tusd http.Handler, base, id string) error {
 	}
 	tusd.ServeHTTP(x, r.WithContext(ctx))
 
+	if c.Method() == fiber.MethodHead {
+		// Content-Length would have to be that of a GET, which is up to the app. tusd sends the size of the upload.
+		x.header.Del(fiber.HeaderContentLength)
+		x.body.Reset()
+	}
 	for name, values := range x.header {
 		c.Set(name, strings.ReplaceAll(strings.Join(values, ", "), tusdURL, base))
 	}
