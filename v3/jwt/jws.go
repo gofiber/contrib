@@ -98,7 +98,9 @@ func requiredKeySize(alg string, key any) int {
 			required = 512
 		}
 	case *rsa.PublicKey:
-		size = key.N.BitLen()
+		if key.N != nil {
+			size = key.N.BitLen()
+		}
 		switch alg {
 		case RS256, RS384, RS512, PS256, PS384, PS512, "":
 			required = 2048

@@ -95,6 +95,7 @@ func TestUndersizedKeys(t *testing.T) {
 		{method: jwt.SigningMethodRS256, sign: small, verify: &small.PublicKey, status: 401, unpinned: true},
 		{method: jwt.SigningMethodRS256, sign: large, verify: &large.PublicKey, status: 200},
 		{method: jwt.SigningMethodPS256, sign: small, verify: &small.PublicKey, status: 401, unpinned: true},
+		{method: jwt.SigningMethodRS256, sign: large, verify: &stdrsa.PublicKey{}, status: 401, unpinned: true},
 	} {
 		alg := tc.method.Alg()
 		token := "Bearer " + signRaw(t, tc.method, tc.sign, `{"alg":"`+alg+`","kid":"k"}`, `{}`)
