@@ -128,7 +128,7 @@ func (m *middleware) serveMonitor(c fiber.Ctx) error {
 		c.Set(headerAllow, "GET, HEAD")
 		return fiber.ErrMethodNotAllowed
 	}
-	if m.apiOnly || c.Accepts(fiber.MIMETextHTML, fiber.MIMEApplicationJSON) == fiber.MIMEApplicationJSON {
+	if m.apiOnly || c.Accepts(fiber.MIMETextHTMLCharsetUTF8, fiber.MIMEApplicationJSONCharsetUTF8) == fiber.MIMEApplicationJSONCharsetUTF8 {
 		return m.serveJSON(c)
 	}
 	return m.serveHTML(c)
