@@ -99,7 +99,7 @@ func New(cfg Config) fiber.Handler {
 		defer txn.End()
 
 		var (
-			host   = utils.CopyString(c.Hostname())
+			host   = utils.CopyString(c.Host())
 			method = utils.CopyString(c.Method())
 		)
 
@@ -272,13 +272,19 @@ func transport(schema string) newrelic.TransportType {
 }
 
 // DefaultErrorStatusCodeHandler returns the code of the *fiber.Error that err
-// is or wraps, found with errors.As, and otherwise the response's status code.
-// The middleware calls it before the ErrorHandler runs, so for any other error
-// that is the status the handler set, 200 if it set none.
+// is or wraps, found with errors.As, and 500 for any other error, as Fiber's
+// default ErrorHandler answers it. The middleware calls it before the
+// ErrorHandler runs, so an app whose ErrorHandler maps errors to other statuses
+// has to map them in Config.ErrorStatusCodeHandler too.
+// Without an error it returns the response's status code.
 func DefaultErrorStatusCodeHandler(c fiber.Ctx, err error) int {
+	if err == nil {
+		return c.RequestCtx().Response.StatusCode()
+	}
+
 	if fiberErr, ok := errors.AsType[*fiber.Error](err); ok && fiberErr != nil {
 		return fiberErr.Code
 	}
 
-	return c.RequestCtx().Response.StatusCode()
+	return fiber.StatusInternalServerError
 }
