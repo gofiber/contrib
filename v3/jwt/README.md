@@ -358,9 +358,9 @@ func login(c fiber.Ctx) error {
  user := c.FormValue("user")
  pass := c.FormValue("pass")
 
- // Throws Unauthorized error
+ // Throws Forbidden error
  if user != "john" || pass != "doe" {
-  return c.SendStatus(fiber.StatusUnauthorized)
+  return c.SendStatus(fiber.StatusForbidden)
  }
 
  // Create the Claims
@@ -515,9 +515,9 @@ func login(c fiber.Ctx) error {
  user := c.FormValue("user")
  pass := c.FormValue("pass")
 
- // Throws Unauthorized error
+ // Throws Forbidden error
  if user != "john" || pass != "doe" {
-  return c.SendStatus(fiber.StatusUnauthorized)
+  return c.SendStatus(fiber.StatusForbidden)
  }
 
  // Create the Claims
