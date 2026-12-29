@@ -13,7 +13,7 @@ PASETO returns a Web Token (PASETO) auth middleware supporting PASETO v2, v3, an
 - For valid token, it sets the payload data in Ctx.Locals (and in the underlying `context.Context` when `PassLocalsToContext` is enabled) and calls next handler.
 - For invalid token, it returns "401 - Unauthorized" error.
 - For missing token, it returns "400 - BadRequest" error.
-- Both carry a `WWW-Authenticate` challenge, such as `Bearer realm="Restricted", error="invalid_token"`. It is set before `ErrorHandler` runs, which can replace it.
+- Both carry a `WWW-Authenticate` challenge, such as `Bearer realm="Restricted", error="invalid_token"`. It is set before `ErrorHandler` runs, which can replace it. An `ErrorHandler` that lets the request through or redirects has to remove it if that response should not carry it.
 
 
 **Compatible with Fiber v3.**
