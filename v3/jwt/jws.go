@@ -3,6 +3,7 @@ package jwtware
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -25,10 +26,7 @@ func tokenGuard(next jwt.Keyfunc) jwt.Keyfunc {
 		if err != nil {
 			return nil, err
 		}
-		if method, ok := token.Method.(*jwt.SigningMethodECDSA); ok {
-			return checkCurve(method, key)
-		}
-		return key, nil
+		return checkKey(token.Method, key)
 	}
 }
 
@@ -64,24 +62,76 @@ func decodeSegment(dst []byte, segment string) ([]byte, error) {
 	return base64.RawURLEncoding.AppendDecode(dst, []byte(strings.TrimRight(segment, "=")))
 }
 
-// checkCurve refuses an ECDSA key on another curve than the one RFC 7518
-// Section 3.4 ties the algorithm to. In a key set only that key is left out.
-func checkCurve(method *jwt.SigningMethodECDSA, key any) (any, error) {
-	mismatched := func(key jwt.VerificationKey) bool {
-		public, ok := key.(*ecdsa.PublicKey)
-		return ok && public.Curve.Params().BitSize != method.CurveBits
+// checkKey refuses a key RFC 7518 does not allow with the algorithm. In a key
+// set only that key is left out.
+func checkKey(method jwt.SigningMethod, key any) (any, error) {
+	unfit := func(key jwt.VerificationKey) bool {
+		return requiredKeySize(method.Alg(), key) > 0 || !onCurve(method, key)
 	}
 	if set, ok := key.(jwt.VerificationKeySet); ok {
-		if slices.ContainsFunc(set.Keys, mismatched) {
-			set.Keys = slices.DeleteFunc(slices.Clone(set.Keys), mismatched)
+		if slices.ContainsFunc(set.Keys, unfit) {
+			set.Keys = slices.DeleteFunc(slices.Clone(set.Keys), unfit)
 			return set, nil
 		}
 		return key, nil
 	}
-	if mismatched(key) {
-		return nil, fmt.Errorf("%w: the key is not on the curve %s requires", jwt.ErrInvalidKey, method.Alg())
+	if unfit(key) {
+		return nil, fmt.Errorf("%w: the key is too small or on the wrong curve for %s", jwt.ErrInvalidKey, method.Alg())
 	}
 	return key, nil
+}
+
+// requiredKeySize returns the size in bits RFC 7518 Sections 3.2, 3.3 and 3.5
+// require of the key when it is smaller than that, and 0 when it is not. With
+// no algorithm it goes by the least any of them requires.
+func requiredKeySize(alg string, key any) int {
+	var size, required int
+	switch key := key.(type) {
+	case []byte:
+		size = len(key) * 8
+		switch alg {
+		case HS256, "":
+			required = 256
+		case HS384:
+			required = 384
+		case HS512:
+			required = 512
+		}
+	case *rsa.PublicKey:
+		size = key.N.BitLen()
+		switch alg {
+		case RS256, RS384, RS512, PS256, PS384, PS512, "":
+			required = 2048
+		}
+	}
+	if size < required {
+		return required
+	}
+	return 0
+}
+
+// requireKeySize panics when a configured key is too small to be used.
+func requireKeySize(key SigningKey) {
+	keys := []jwt.VerificationKey{key.Key}
+	if set, ok := key.Key.(jwt.VerificationKeySet); ok {
+		keys = set.Keys
+	}
+	for _, k := range keys {
+		if bits := requiredKeySize(key.JWTAlg, k); bits > 0 {
+			panic(fmt.Sprintf("Fiber: JWT middleware configuration: SigningKey.Key is too small: RFC 7518 requires at least %d bits", bits))
+		}
+	}
+}
+
+// onCurve reports whether an ECDSA key is on the curve RFC 7518 Section 3.4
+// ties the algorithm to.
+func onCurve(method jwt.SigningMethod, key any) bool {
+	ecdsaMethod, ok := method.(*jwt.SigningMethodECDSA)
+	if !ok {
+		return true
+	}
+	public, ok := key.(*ecdsa.PublicKey)
+	return !ok || public.Curve.Params().BitSize == ecdsaMethod.CurveBits
 }
 
 // jwkMembers are the JWK members keyfunc reads.

@@ -248,7 +248,7 @@ func Benchmark_Middleware_JWT_KeySource(b *testing.B) {
 		h := benchHandler(b, jwtware.Config{
 			SigningKeys: map[string]jwtware.SigningKey{
 				"one": {JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
-				"two": {JWTAlg: jwtware.HS256, Key: []byte("another-secret")},
+				"two": {JWTAlg: jwtware.HS256, Key: []byte("another-" + defaultSigningKey)},
 			},
 		})
 

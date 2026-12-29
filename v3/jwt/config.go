@@ -125,6 +125,10 @@ type SigningKey struct {
 	JWTAlg string
 	// Key is the cryptographic key used to sign JWTs. For supported types, please see
 	// https://github.com/golang-jwt/jwt.
+	//
+	// RFC 7518 requires an HMAC key of at least 256, 384 or 512 bits for HS256,
+	// HS384 and HS512, and an RSA key of at least 2048 bits. New panics for a
+	// smaller one.
 	Key any
 }
 
@@ -191,6 +195,7 @@ func makeCfg(config []Config) (cfg Config) {
 			if cfg.SigningKeys != nil {
 				givenKeys = make(map[string]keyfunc.GivenKey, len(cfg.SigningKeys))
 				for kid, key := range cfg.SigningKeys {
+					requireKeySize(key)
 					givenKeys[kid] = keyfunc.NewGivenCustom(key.Key, keyfunc.GivenKeyOptions{
 						Algorithm: key.JWTAlg,
 					})
@@ -206,6 +211,7 @@ func makeCfg(config []Config) (cfg Config) {
 				cfg.KeyFunc = keyfunc.NewGiven(givenKeys).Keyfunc
 			}
 		} else {
+			requireKeySize(cfg.SigningKey)
 			cfg.KeyFunc = signingKeyFunc(cfg.SigningKey)
 		}
 	}

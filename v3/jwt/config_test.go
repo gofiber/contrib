@@ -36,7 +36,7 @@ func TestDefaultConfiguration(t *testing.T) {
 
 	// Arrange
 	config := append(make([]Config, 0), Config{
-		SigningKey: SigningKey{Key: []byte("")},
+		SigningKey: SigningKey{Key: make([]byte, 32)},
 	})
 
 	// Act
@@ -55,7 +55,7 @@ func TestCustomExtractor(t *testing.T) {
 	// Arrange
 	extractor := extractors.FromHeader("X-Auth-Token")
 	config := append(make([]Config, 0), Config{
-		SigningKey: SigningKey{Key: []byte("")},
+		SigningKey: SigningKey{Key: make([]byte, 32)},
 		Extractor:  extractor,
 	})
 
@@ -129,7 +129,7 @@ func TestCustomClaims(t *testing.T) {
 	// Arrange
 	customClaims := jwt.MapClaims{"custom": "claims"}
 	config := append(make([]Config, 0), Config{
-		SigningKey: SigningKey{Key: []byte("")},
+		SigningKey: SigningKey{Key: make([]byte, 32)},
 		Claims:     customClaims,
 	})
 
@@ -150,7 +150,7 @@ func TestTokenProcessorFunc_Configured(t *testing.T) {
 
 	// Arrange
 	config := append(make([]Config, 0), Config{
-		SigningKey: SigningKey{Key: []byte("")},
+		SigningKey: SigningKey{Key: make([]byte, 32)},
 		TokenProcessorFunc: func(token string) (string, error) {
 			return "", fmt.Errorf("processing failed")
 		},
@@ -181,7 +181,7 @@ func TestPanicOnUnprocessableCriticalHeader(t *testing.T) {
 	t.Parallel()
 
 	config := []Config{{
-		SigningKey:           SigningKey{JWTAlg: HS256, Key: []byte("secret")},
+		SigningKey:           SigningKey{JWTAlg: HS256, Key: make([]byte, 32)},
 		KnownCriticalHeaders: []string{"b64"},
 	}}
 	require.PanicsWithValue(

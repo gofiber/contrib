@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	stdrsa "crypto/rsa"
 	"crypto/sha512"
 	"encoding/base64"
 	"io"
@@ -66,6 +67,63 @@ func TestTokenJSONIsValidated(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestUndersizedKeys covers RFC 7518 Sections 3.2, 3.3 and 3.5: an HMAC key is
+// at least as long as the hash output, and an RSA key has at least 2048 bits.
+func TestUndersizedKeys(t *testing.T) {
+	t.Parallel()
+
+	small, err := stdrsa.GenerateKey(rand.Reader, 1024)
+	require.NoError(t, err)
+	large, err := stdrsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		method   jwt.SigningMethod
+		sign     any
+		verify   any
+		status   int
+		unpinned bool // too small for the other algorithms of its kind as well
+	}{
+		{method: jwt.SigningMethodHS256, sign: make([]byte, 31), verify: make([]byte, 31), status: 401, unpinned: true},
+		{method: jwt.SigningMethodHS256, sign: make([]byte, 32), verify: make([]byte, 32), status: 200},
+		{method: jwt.SigningMethodHS384, sign: make([]byte, 47), verify: make([]byte, 47), status: 401},
+		{method: jwt.SigningMethodHS384, sign: make([]byte, 48), verify: make([]byte, 48), status: 200},
+		{method: jwt.SigningMethodHS512, sign: make([]byte, 63), verify: make([]byte, 63), status: 401},
+		{method: jwt.SigningMethodHS512, sign: make([]byte, 64), verify: make([]byte, 64), status: 200},
+		{method: jwt.SigningMethodRS256, sign: small, verify: &small.PublicKey, status: 401, unpinned: true},
+		{method: jwt.SigningMethodRS256, sign: large, verify: &large.PublicKey, status: 200},
+		{method: jwt.SigningMethodPS256, sign: small, verify: &small.PublicKey, status: 401, unpinned: true},
+	} {
+		alg := tc.method.Alg()
+		token := "Bearer " + signRaw(t, tc.method, tc.sign, `{"alg":"`+alg+`","kid":"k"}`, `{}`)
+
+		// A key that only turns up with a request, as one from a JWK Set does.
+		app := protectedApp(jwtware.Config{KeyFunc: func(*jwt.Token) (any, error) { return tc.verify, nil }})
+		require.Equal(t, tc.status, doGet(t, app, token).StatusCode, alg)
+
+		for _, key := range []jwtware.SigningKey{{JWTAlg: alg, Key: tc.verify}, {Key: tc.verify}} {
+			for _, cfg := range []jwtware.Config{
+				{SigningKey: key},
+				{SigningKeys: map[string]jwtware.SigningKey{"k": key}},
+			} {
+				if tc.unpinned || (tc.status == 401 && key.JWTAlg != "") {
+					require.Panics(t, func() { jwtware.New(cfg) }, alg)
+					continue
+				}
+				require.Equal(t, tc.status, doGet(t, protectedApp(cfg), token).StatusCode, alg)
+			}
+		}
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"keys":[{"kty":"oct","kid":"k","k":"c2VjcmV0"}]}`)
+	}))
+	defer server.Close()
+	token := signRaw(t, jwt.SigningMethodHS256, []byte("secret"), `{"alg":"HS256","kid":"k"}`, `{}`)
+	app := protectedApp(jwtware.Config{JWKSetURLs: []string{server.URL}})
+	require.Equal(t, fiber.StatusUnauthorized, doGet(t, app, "Bearer "+token).StatusCode)
 }
 
 // TestECDSACurveMatchesAlgorithm covers RFC 7518 Section 3.4: ES512 is ECDSA

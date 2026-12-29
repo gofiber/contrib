@@ -125,6 +125,15 @@ For an overview and additional examples, see the Fiber Extractors guide:
   be declared: it changes how the payload is encoded, which the parser has
   already settled before your code sees the token, so naming it panics at `New`
   and tokens carrying it are always rejected.
+- **Undersized keys are refused**, as [RFC 7518 Sections
+  3.2, 3.3 and 3.5](https://www.rfc-editor.org/rfc/rfc7518#section-3.2) require:
+  an HMAC key needs at least 256 bits (32 bytes) for `HS256`, 384 (48 bytes) for
+  `HS384` and 512 (64 bytes) for `HS512`, and an RSA key at least 2048 bits. `New`
+  panics when a key in `SigningKey` or `SigningKeys` is too small for its `JWTAlg`,
+  or without a `JWTAlg` for every algorithm it could serve. A token verified by a
+  smaller key from `JWKSetURLs` or `KeyFunc` gets a 401. **This is a breaking
+  change**: earlier versions accepted such keys, so replace a short secret and
+  reissue its tokens before you upgrade.
 - **`exp` and `nbf`** are validated by default on every request by
   `github.com/golang-jwt/jwt/v5` ([RFC 7519 Sections 4.1.4 and
   4.1.5](https://www.rfc-editor.org/rfc/rfc7519#section-4.1.4)). Use
@@ -335,7 +344,7 @@ func main() {
 
  // JWT Middleware
  app.Use(jwtware.New(jwtware.Config{
-  SigningKey: jwtware.SigningKey{Key: []byte("secret")},
+  SigningKey: jwtware.SigningKey{Key: []byte("replace-with-32-or-more-random-bytes")},
   Extractor:  extractors.FromAuthHeader("Bearer"),
  }))
 
@@ -365,7 +374,7 @@ func login(c fiber.Ctx) error {
  token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 
  // Generate encoded token and send it as response.
- t, err := token.SignedString([]byte("secret"))
+ t, err := token.SignedString([]byte("replace-with-32-or-more-random-bytes"))
  if err != nil {
   return c.SendStatus(fiber.StatusInternalServerError)
  }
@@ -403,7 +412,7 @@ func main() {
 
  // JWT Middleware with cookie extractor
  app.Use(jwtware.New(jwtware.Config{
-  SigningKey: jwtware.SigningKey{Key: []byte("secret")},
+  SigningKey: jwtware.SigningKey{Key: []byte("replace-with-32-or-more-random-bytes")},
   Extractor:  extractors.FromCookie("token"),
  }))
 
@@ -608,7 +617,7 @@ func customKeyFunc() jwt.Keyfunc {
   }
 
   // TODO custom implementation of loading signing key like from a database
-    signingKey := "secret"
+    signingKey := "replace-with-32-or-more-random-bytes"
 
   return []byte(signingKey), nil
  }
