@@ -70,9 +70,7 @@ func New(cfg Config) fiber.Handler {
 				// Readers pick different lines of a repeated field, so it is refused; Cookie lines form one list.
 				if lines := c.GetAll(header); len(lines) > 1 || headerLines(c, header, canonical) > 1 {
 					if !utils.EqualFold(header, fiber.HeaderCookie) {
-						c.Response().SetStatusCode(cfg.DeniedStatusCode)
-						c.Response().SetBodyString(cfg.DeniedResponseMessage)
-						return nil
+						return cfg.deny(c)
 					}
 					headers[header] = strings.Join(lines, "; ")
 					continue
@@ -99,13 +97,29 @@ func New(cfg Config) fiber.Handler {
 		}
 
 		if !res.Allowed() {
-			c.Response().SetStatusCode(cfg.DeniedStatusCode)
-			c.Response().SetBodyString(cfg.DeniedResponseMessage)
-			return nil
+			return cfg.deny(c)
 		}
 
 		return c.Next()
 	}
+}
+
+// deny answers with DeniedStatusCode. RFC 9110 requires a challenge in a 401 (Section 15.5.2)
+// and a 407 (Section 15.5.8), so one is added unless the response already has it.
+func (c *Config) deny(ctx fiber.Ctx) error {
+	header := ""
+	switch c.DeniedStatusCode {
+	case fiber.StatusUnauthorized:
+		header = fiber.HeaderWWWAuthenticate
+	case fiber.StatusProxyAuthRequired:
+		header = fiber.HeaderProxyAuthenticate
+	}
+	if header != "" && len(ctx.Response().Header.Peek(header)) == 0 {
+		ctx.Set(header, `Bearer realm="Restricted"`)
+	}
+	ctx.Response().SetStatusCode(c.DeniedStatusCode)
+	ctx.Response().SetBodyString(c.DeniedResponseMessage)
+	return nil
 }
 
 // routerInputs returns copies of input with each other path spelling, if input carries c.Path(),
