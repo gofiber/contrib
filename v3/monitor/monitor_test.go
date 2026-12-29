@@ -55,6 +55,43 @@ func TestMonitorRouteAndNegotiation(t *testing.T) {
 	assert.Zero(t, m.requests.Load(), "monitor endpoint requests must not be counted")
 }
 
+func TestAcceptSelectsRepresentation(t *testing.T) {
+	app := fiber.New()
+	app.Get("/metrics", New())
+
+	const (
+		htmlType = fiber.MIMETextHTMLCharsetUTF8
+		jsonType = fiber.MIMEApplicationJSONCharsetUTF8
+	)
+	for accept, want := range map[string]string{
+		"":                                htmlType,
+		"*/*":                             htmlType,
+		"text/html":                       htmlType,
+		"text/*":                          htmlType,
+		"text/html;charset=utf-8":         htmlType,
+		"text/html, application/json":     htmlType,
+		"application/json;q=0.5, */*":     htmlType,
+		"image/png":                       htmlType,
+		"application/json":                jsonType,
+		"application/*":                   jsonType,
+		"application/json; charset=utf-8": jsonType,
+		"application/json;charset=UTF-8, */*;q=0.1":                       jsonType,
+		"text/html;q=0.5, application/json":                               jsonType,
+		"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8": htmlType,
+	} {
+		t.Run(accept, func(t *testing.T) {
+			req := httptest.NewRequest(fiber.MethodGet, "/metrics", nil)
+			if accept != "" {
+				req.Header.Set(fiber.HeaderAccept, accept)
+			}
+			resp, err := app.Test(req)
+			require.NoError(t, err)
+			assert.NoError(t, resp.Body.Close())
+			assert.Equal(t, want, resp.Header.Get(fiber.HeaderContentType))
+		})
+	}
+}
+
 func TestJSONUsesFinalSnapshotShape(t *testing.T) {
 	m, err := newMiddleware()
 	require.NoError(t, err)
