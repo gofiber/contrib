@@ -110,6 +110,14 @@ The first probe runs when `New` is called, before `app.Listen` has opened the
 port. Endpoints pointing at the app's own routes therefore miss their first
 slot or two on startup.
 
+`New` panics if the settings of an endpoint would make its probe break RFC 9110:
+
+- `Expect: 100-continue`, because probes have no content.
+- `TE` for an `http` URL without `Connection: TE`.
+- `Upgrade` without `Connection: Upgrade`.
+- The `TRACE` method with credentials: a user name or password in the URL, or an
+  `Authorization`, `Proxy-Authorization`, or `Cookie` header.
+
 ### Probe result hook
 
 Set `OnProbeResult` to observe completed endpoint checks, including the initial
