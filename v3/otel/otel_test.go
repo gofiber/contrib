@@ -662,6 +662,12 @@ func TestHasBasicAuth(t *testing.T) {
 			valid: true,
 		},
 		{
+			desc:  "several spaces after the scheme",
+			auth:  "Basic  dXNlcjpwYXNzd29yZA==",
+			user:  "user",
+			valid: true,
+		},
+		{
 			desc: "invalid header",
 			auth: "Bas",
 		},
@@ -1612,6 +1618,29 @@ func TestTraceResponseHeader(t *testing.T) {
 	require.Len(t, spans, 1)
 
 	assert.Equal(t, spans[0].SpanContext().TraceID().String(), resp.Header.Get("X-Trace-Id"))
+}
+
+// Field names are case-insensitive, so another spelling would be a second line of the same field.
+func TestTraceHeadersReplaceOtherSpellings(t *testing.T) {
+	t.Parallel()
+
+	app, sr := newTracedApp(t, fiber.Config{DisableHeaderNormalizing: true},
+		WithPropagators(propagation.TraceContext{}),
+		WithTraceResponseHeader("x-trace-id"),
+	)
+	app.Get("/proxied", func(c fiber.Ctx) error {
+		c.Set("Traceparent", "upstream")
+		c.Set("X-Trace-Id", "upstream")
+		return c.SendStatus(http.StatusNoContent)
+	})
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/proxied", nil))
+	require.NoError(t, err)
+
+	require.Len(t, sr.Ended(), 1)
+	sc := sr.Ended()[0].SpanContext()
+	assert.Equal(t, []string{"00-" + sc.TraceID().String() + "-" + sc.SpanID().String() + "-01"}, resp.Header.Values("traceparent"))
+	assert.Equal(t, []string{sc.TraceID().String()}, resp.Header.Values("x-trace-id"))
 }
 
 func TestTraceResponseHeaderDisabledByDefault(t *testing.T) {

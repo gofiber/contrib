@@ -93,6 +93,27 @@ func (c *responseCarrier) Keys() []string {
 	return keys
 }
 
+// foldingResponseCarrier replaces names case-insensitively, for apps with DisableHeaderNormalizing.
+type foldingResponseCarrier struct{ *responseCarrier }
+
+func (c foldingResponseCarrier) Set(key, value string) {
+	deleteOtherSpellings((*fasthttp.ResponseHeader)(c.responseCarrier), key)
+	c.responseCarrier.Set(key, value)
+}
+
+// deleteOtherSpellings removes the lines that would repeat key's field in another case.
+func deleteOtherSpellings(header *fasthttp.ResponseHeader, key string) {
+	var others []string
+	for name := range header.All() {
+		if string(name) != key && utils.EqualFold(utils.UnsafeString(name), key) {
+			others = append(others, string(name))
+		}
+	}
+	for _, name := range others {
+		header.Del(name)
+	}
+}
+
 func headerKeys(header *fasthttp.RequestHeader) []string {
 	keys := make([]string, 0, header.Len())
 	for name := range header.All() {

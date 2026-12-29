@@ -486,8 +486,8 @@ func HasBasicAuth(auth string) (string, bool) {
 		return "", false
 	}
 
-	// Decode the header contents
-	raw, err := base64.StdEncoding.DecodeString(auth[6:])
+	// Decode the header contents, which one or more spaces separate from the scheme.
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimLeft(auth[6:], " "))
 	if err != nil {
 		return "", false
 	}
