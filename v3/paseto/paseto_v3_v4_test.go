@@ -131,7 +131,7 @@ func Test_PASETO_V4_LocalToken(t *testing.T) {
 		reqBad.Header.Set(fiber.HeaderAuthorization, "Bearer "+badToken)
 		respBad, err := app.Test(reqBad)
 		require.NoError(t, err)
-		require.Equal(t, fiber.StatusBadRequest, respBad.StatusCode)
+		require.Equal(t, fiber.StatusUnauthorized, respBad.StatusCode)
 	})
 
 	t.Run("v2 token rejected when Version4 configured", func(t *testing.T) {
@@ -149,7 +149,7 @@ func Test_PASETO_V4_LocalToken(t *testing.T) {
 		req.Header.Set(fiber.HeaderAuthorization, "Bearer "+v2Token)
 		resp, err := app.Test(req)
 		require.NoError(t, err)
-		require.Equal(t, fiber.StatusBadRequest, resp.StatusCode)
+		require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
 	})
 }
 
@@ -209,7 +209,7 @@ func Test_PASETO_V4_PublicToken(t *testing.T) {
 		reqBad.Header.Set(fiber.HeaderAuthorization, "Bearer "+badToken)
 		respBad, err := app.Test(reqBad)
 		require.NoError(t, err)
-		require.Equal(t, fiber.StatusBadRequest, respBad.StatusCode)
+		require.Equal(t, fiber.StatusUnauthorized, respBad.StatusCode)
 	})
 }
 
@@ -298,7 +298,7 @@ func Test_PASETO_V3_LocalAndPublicTokens(t *testing.T) {
 		reqBad.Header.Set(fiber.HeaderAuthorization, "Bearer "+badToken)
 		respBad, err := app.Test(reqBad)
 		require.NoError(t, err)
-		require.Equal(t, fiber.StatusBadRequest, respBad.StatusCode)
+		require.Equal(t, fiber.StatusUnauthorized, respBad.StatusCode)
 	})
 
 	t.Run("Non-P-384 PKCS#8 key returns error without panicking", func(t *testing.T) {
