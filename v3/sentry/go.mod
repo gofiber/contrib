@@ -10,7 +10,7 @@ require (
 )
 
 require (
-	github.com/gofiber/schema v1.11.4 // indirect
+	github.com/gofiber/schema v1.11.5 // indirect
 	github.com/molecule-man/go-brrr v1.3.2-0.20261101111244-7f3bd1ff320b // indirect
 	github.com/philhofer/fwd v1.2.1 // indirect
 	github.com/tinylib/msgp v1.6.5 // indirect
