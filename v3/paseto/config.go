@@ -37,8 +37,20 @@ type Config struct {
 	//
 	// The middleware only decrypts or verifies the token before calling
 	// Validate; it checks no time claims. A custom Validate must reject
-	// expired tokens itself, otherwise they are accepted.
+	// expired tokens itself, otherwise they are accepted, unless
+	// CheckTimeClaims is set.
 	Validate PayloadValidator
+
+	// CheckTimeClaims makes the middleware check the registered `exp` and
+	// `nbf` claims of the payload before it calls Validate, whatever the
+	// validator. A token whose `exp` has passed is refused with
+	// ErrExpiredToken, and one whose `nbf` is still ahead with
+	// ErrTokenNotYetValid. A claim that is absent is not checked. The payload
+	// must then be a JSON object, and a malformed `exp` or `nbf` is refused
+	// with ErrDataUnmarshal.
+	//
+	// Optional. Default: false
+	CheckTimeClaims bool
 
 	// SymmetricKey to validate local tokens.
 	// If it's set the middleware will use local tokens

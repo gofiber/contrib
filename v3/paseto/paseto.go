@@ -2,6 +2,7 @@ package pasetoware
 
 import (
 	"errors"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
@@ -56,6 +57,12 @@ func New(authConfigs ...Config) fiber.Handler {
 		}
 		if err != nil {
 			return reject(c, invalidChallenge, err)
+		}
+
+		if config.CheckTimeClaims {
+			if err := checkTimeClaims(outData, time.Now()); err != nil {
+				return reject(c, invalidChallenge, err)
+			}
 		}
 
 		payload, err := config.Validate(outData)
