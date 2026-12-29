@@ -720,6 +720,10 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 		if packet[0] == 'b' {
 			decoded := make([]byte, base64.StdEncoding.DecodedLen(len(packet)-1))
 			n, decErr := base64.StdEncoding.Decode(decoded, packet[1:])
+			// Decode skips CR and LF, which RFC 4648 section 3.3 requires rejecting.
+			if i := bytes.IndexAny(packet, "\r\n"); i > 0 && decErr == nil {
+				decErr = base64.CorruptInputError(i - 1)
+			}
 			if decErr != nil {
 				kws.fireEvent(EventError, packet, decErr)
 				continue

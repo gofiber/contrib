@@ -624,3 +624,42 @@ func TestSocketIOEmitWithAckArgsDistinguishesArrayArg(t *testing.T) {
 		})
 	}
 }
+
+// TestSocketIOInvalidUTF8TextFailsConnection verifies that a text message
+// that is not valid UTF-8 ends the connection with close code 1007 before
+// any listener sees it, during the handshake and after it (RFC 6455
+// sections 5.6 and 8.1).
+func TestSocketIOInvalidUTF8TextFailsConnection(t *testing.T) {
+	for name, connected := range map[string]bool{"handshake": false, "established": true} {
+		t.Run(name, func(t *testing.T) {
+			resetSIOGlobals(t)
+			On("evt", func(*EventPayload) { t.Error("listener ran for an invalid message") })
+			ln, teardown := newSIOTestServer(t, func(*Websocket) {})
+			defer teardown()
+			conn := dialSIO(t, ln)
+			defer conn.Close()
+
+			invalid := "40{\"token\":\"\xff\"}"
+			if connected {
+				require.NoError(t, sioHandshake(t, conn))
+				invalid = "42[\"evt\",\"\xff\"]"
+			}
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(invalid)))
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+			var err error
+			for err == nil {
+				_, _, err = conn.ReadMessage()
+			}
+			require.True(t, websocket.IsCloseError(err, websocket.CloseInvalidFramePayloadData), "got %v", err)
+		})
+	}
+}
+
+// TestBuildSIOInvalidUTF8JSONArg verifies that an argument json.Valid
+// accepts despite invalid UTF-8 in a string leaves as valid UTF-8 (RFC 6455
+// section 5.6, RFC 8259 section 8.1).
+func TestBuildSIOInvalidUTF8JSONArg(t *testing.T) {
+	arg := []byte("{\"k\":\"a\xffb\"}")
+	require.Equal(t, "42[\"evt\",{\"k\":\"a\uFFFDb\"}]", string(buildSIOEvent(nil, "evt", arg)))
+	require.Equal(t, "431[{\"k\":\"a\uFFFDb\"}]", string(buildSIOAck(nil, 1, [][]byte{arg})))
+}
