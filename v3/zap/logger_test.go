@@ -168,6 +168,75 @@ func TestZapOptions(t *testing.T) {
 	assert.True(t, strings.Contains(buf.String(), "caller"))
 }
 
+func TestPanicLevel(t *testing.T) {
+	buf := new(bytes.Buffer)
+	logger := NewLogger()
+	defer func() {
+		_ = logger.Sync()
+	}()
+	logger.SetOutput(buf)
+	log.SetLogger[*zap.Logger](logger)
+
+	for name, logPanic := range map[string]func(){
+		"Panic":  func() { log.Panic("no database") },
+		"Panicf": func() { log.Panicf("no %s", "database") },
+		"Panicw": func() { log.Panicw("no database", "host", "db1") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			buf.Reset()
+			assert.PanicsWithValue(t, "no database", logPanic)
+
+			var entry map[string]any
+			assert.NoError(t, json.Unmarshal(buf.Bytes(), &entry))
+			assert.Equal(t, "panic", entry["level"])
+			assert.Equal(t, "no database", entry["msg"])
+		})
+	}
+}
+
+func TestLogwWithoutPairs(t *testing.T) {
+	buf := new(bytes.Buffer)
+	logger := NewLogger(LoggerConfig{
+		ZapOptions: []zap.Option{zap.WithFatalHook(zapcore.WriteThenPanic)}, // instead of an exit
+	})
+	defer func() {
+		_ = logger.Sync()
+	}()
+	logger.SetOutput(buf)
+
+	for _, tc := range []struct {
+		name    string
+		level   string
+		logw    func(msg string, keyvals ...any)
+		aborts  bool
+		keyvals []any
+	}{
+		{name: "info, no pair", level: "info", logw: logger.Infow},
+		{name: "info, odd", level: "info", logw: logger.Infow, keyvals: []any{"host", "db1", "port"}},
+		{name: "panic, no pair", level: "panic", logw: logger.Panicw, aborts: true},
+		{name: "panic, odd", level: "panic", logw: logger.Panicw, aborts: true, keyvals: []any{"port"}},
+		{name: "fatal, no pair", level: "fatal", logw: logger.Fatalw, aborts: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf.Reset()
+			logw := func() { tc.logw("no database", tc.keyvals...) }
+			if tc.aborts {
+				assert.Panics(t, logw)
+			} else {
+				logw()
+			}
+
+			var entry map[string]any
+			assert.NoError(t, json.Unmarshal(buf.Bytes(), &entry))
+			assert.Equal(t, tc.level, entry["level"])
+			assert.Equal(t, "no database", entry["msg"])
+			if len(tc.keyvals) > 0 {
+				assert.Equal(t, "KEYVALS UNPAIRED", entry["port"])
+			}
+		})
+	}
+}
+
 func TestWithContextCaller(t *testing.T) {
 	buf := new(bytes.Buffer)
 	logger := NewLogger(LoggerConfig{
