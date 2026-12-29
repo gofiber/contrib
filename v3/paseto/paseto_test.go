@@ -651,3 +651,119 @@ func Test_PASETO_FromContext_PassLocalsToContext(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, fiber.StatusOK, resp.StatusCode)
 }
+
+func Test_PASETO_CheckTimeClaims(t *testing.T) {
+	key := []byte(symmetricKey)
+	// acceptAll ignores the time claims, as a custom Validate often does.
+	acceptAll := func(decrypted []byte) (any, error) {
+		return string(decrypted), nil
+	}
+	claimsToken := func(claims map[string]string) func() (string, error) {
+		return func() (string, error) {
+			return pasetoObject.Encrypt(key, claims, nil)
+		}
+	}
+	rfc3339 := func(d time.Duration) string {
+		return time.Now().Add(d).UTC().Format(time.RFC3339)
+	}
+
+	tests := []struct {
+		name  string
+		check bool
+		token func() (string, error)
+		want  int
+	}{
+		{
+			name:  "valid CreateToken token",
+			check: true,
+			token: func() (string, error) { return CreateToken(key, testMessage, time.Hour, PurposeLocal) },
+			want:  fiber.StatusOK,
+		},
+		{
+			name:  "expired CreateToken token",
+			check: true,
+			token: func() (string, error) { return CreateToken(key, testMessage, -time.Hour, PurposeLocal) },
+			want:  fiber.StatusUnauthorized,
+		},
+		{
+			name:  "expired token accepted when the option is off",
+			check: false,
+			token: func() (string, error) { return CreateToken(key, testMessage, -time.Hour, PurposeLocal) },
+			want:  fiber.StatusOK,
+		},
+		{
+			name:  "nbf in the future",
+			check: true,
+			token: claimsToken(map[string]string{"exp": rfc3339(2 * time.Hour), "nbf": rfc3339(time.Hour)}),
+			want:  fiber.StatusUnauthorized,
+		},
+		{
+			name:  "nbf in the past",
+			check: true,
+			token: claimsToken(map[string]string{"exp": rfc3339(time.Hour), "nbf": rfc3339(-time.Hour)}),
+			want:  fiber.StatusOK,
+		},
+		{
+			name:  "no time claims",
+			check: true,
+			token: claimsToken(map[string]string{"data": testMessage}),
+			want:  fiber.StatusOK,
+		},
+		{
+			name:  "malformed exp",
+			check: true,
+			token: claimsToken(map[string]string{"exp": "tomorrow"}),
+			want:  fiber.StatusUnauthorized,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := fiber.New()
+			app.Use(New(Config{SymmetricKey: key, Validate: acceptAll, CheckTimeClaims: tt.check}))
+			app.Get("/", func(ctx fiber.Ctx) error {
+				return ctx.SendStatus(fiber.StatusOK)
+			})
+
+			token, err := tt.token()
+			assert.NoError(t, err)
+			request := httptest.NewRequest("GET", "/", nil)
+			request.Header.Set(fiber.HeaderAuthorization, "Bearer "+token)
+			resp, err := app.Test(request)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, resp.StatusCode)
+		})
+	}
+}
+
+func Test_checkTimeClaims(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name    string
+		payload string
+		want    error
+	}{
+		{name: "no claims", payload: `{"data":"x"}`, want: nil},
+		{name: "exp ahead", payload: `{"exp":"2026-12-26T13:00:00Z"}`, want: nil},
+		{name: "exp passed", payload: `{"exp":"2026-12-26T11:00:00Z"}`, want: ErrExpiredToken},
+		{name: "exp now", payload: `{"exp":"2026-12-26T12:00:00Z"}`, want: ErrExpiredToken},
+		{name: "exp with offset", payload: `{"exp":"2026-12-26T17:00:00+05:30"}`, want: ErrExpiredToken},
+		{name: "nbf ahead", payload: `{"nbf":"2026-12-26T12:00:01Z"}`, want: ErrTokenNotYetValid},
+		{name: "nbf now", payload: `{"nbf":"2026-12-26T12:00:00Z"}`, want: nil},
+		{name: "malformed exp", payload: `{"exp":"soon"}`, want: ErrDataUnmarshal},
+		{name: "malformed nbf", payload: `{"nbf":42}`, want: ErrDataUnmarshal},
+		{name: "not an object", payload: `"just a string"`, want: ErrDataUnmarshal},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkTimeClaims([]byte(tt.payload), now)
+			if tt.want == nil {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorIs(t, err, tt.want)
+		})
+	}
+}
