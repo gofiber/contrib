@@ -1849,7 +1849,9 @@ func Test_AGUI_AStreamedBodyThatDoesNotArriveIsABadRequest(t *testing.T) {
 		leave   bool
 		message string
 	}{
-		{"the client leaves", true, "invalid AG-UI request"},
+		// Since fasthttp v1.85.0, a request stream that ends before its
+		// Content-Length reports io.ErrUnexpectedEOF instead of io.EOF.
+		{"the client leaves", true, "read request body"},
 		{"the client stalls", false, "read request body"},
 	}
 	for _, test := range tests {
