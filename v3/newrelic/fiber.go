@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 
 	"github.com/gofiber/utils/v2"
@@ -145,6 +146,11 @@ func (e *noticedError) StackTrace() []uintptr { return e.stack }
 
 // newNoticedError looks where the agent does: on err, then on its deepest cause.
 func newNoticedError(err error) *noticedError {
+	if isNilPointer(err) {
+		// Not kept: the agent would call methods on it too. fmt prints "<nil>" if Error panics on it.
+		return &noticedError{msg: fmt.Sprint(err), class: fmt.Sprintf("%T", err)}
+	}
+
 	noticed := &noticedError{err: err, msg: utils.CopyString(err.Error())}
 
 	for _, e := range [...]error{err, errorCause(err)} {
@@ -177,6 +183,12 @@ func copyAttributes(attributes map[string]any) map[string]any {
 	}
 
 	return owned
+}
+
+// isNilPointer reports whether err holds a nil pointer, whose methods may panic.
+func isNilPointer(err error) bool {
+	v := reflect.ValueOf(err)
+	return v.Kind() == reflect.Pointer && v.IsNil()
 }
 
 func errorCause(err error) error {
@@ -280,6 +292,10 @@ func transport(schema string) newrelic.TransportType {
 func DefaultErrorStatusCodeHandler(c fiber.Ctx, err error) int {
 	if err == nil {
 		return c.RequestCtx().Response.StatusCode()
+	}
+
+	if isNilPointer(err) {
+		return fiber.StatusInternalServerError
 	}
 
 	if fiberErr, ok := errors.AsType[*fiber.Error](err); ok && fiberErr != nil {

@@ -692,3 +692,19 @@ func TestReportedStatusOfPlainError(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
 	assert.Equal(t, "500", reported.GetHttpResponseCode())
 }
+
+func TestNilPointerErrorDoesNotPanic(t *testing.T) {
+	for class, handlerErr := range map[string]error{
+		"*fiber.Error":     (*fiber.Error)(nil),
+		"*fiber.BindError": (*fiber.BindError)(nil), // its Unwrap panics too
+	} {
+		t.Run(class, func(t *testing.T) {
+			app, noticed := newReportingApp(t, handlerErr)
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+			assert.NoError(t, err)
+			assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+			assert.Equal(t, "500", noticed.GetHttpResponseCode())
+		})
+	}
+}
