@@ -373,6 +373,9 @@ func normalizeEndpoints(serviceID string, endpoints []EndpointConfig, sampleInte
 			return nil, err
 		}
 		endpoint.URL = endpointURL
+		if err := validateEndpointHeaders(endpoint); err != nil {
+			return nil, err
+		}
 		if endpoint.Interval == 0 {
 			endpoint.Interval = sampleInterval
 		}
@@ -430,6 +433,41 @@ func normalizeEndpointURL(rawURL, method string) (string, error) {
 	parsed.RawPath = escapeURLPart(parsed.RawPath)
 	parsed.RawQuery = escapeURLPart(parsed.RawQuery)
 	return parsed.String(), nil
+}
+
+// validateEndpointHeaders refuses headers that RFC 9110 does not allow in a probe.
+func validateEndpointHeaders(endpoint EndpointConfig) error {
+	parsed, err := url.Parse(endpoint.URL)
+	if err != nil {
+		return errors.New("uptime: endpoint url is invalid")
+	}
+	header := make(http.Header, len(endpoint.Headers))
+	for key, value := range endpoint.Headers {
+		header.Set(key, value)
+	}
+	has := func(key string) bool { return len(header[key]) > 0 }
+	switch {
+	case headerHasToken(header, "Expect", "100-continue"):
+		return errors.New("uptime: endpoint header Expect: 100-continue needs a request with content")
+	// HTTP/2 allows TE and forbids Connection, and an https probe may use it.
+	case has("Te") && parsed.Scheme == "http" && !headerHasToken(header, "Connection", "TE"):
+		return errors.New("uptime: endpoint header TE needs Connection: TE")
+	case has("Upgrade") && !headerHasToken(header, "Connection", "Upgrade"):
+		return errors.New("uptime: endpoint header Upgrade needs Connection: Upgrade")
+	case endpoint.Method == http.MethodTrace &&
+		(parsed.User != nil || has("Authorization") || has("Proxy-Authorization") || has("Cookie")):
+		return errors.New("uptime: endpoint method TRACE must not send credentials")
+	}
+	return nil
+}
+
+func headerHasToken(header http.Header, key, token string) bool {
+	for part := range strings.SplitSeq(header.Get(key), ",") {
+		if strings.EqualFold(strings.TrimSpace(part), token) {
+			return true
+		}
+	}
+	return false
 }
 
 // escapeURLPart percent-encodes what RFC 3986 does not allow in a path or query.

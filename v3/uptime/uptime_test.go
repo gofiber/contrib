@@ -1361,6 +1361,33 @@ func TestEndpointProbeRequestTarget(t *testing.T) {
 	}
 }
 
+func TestConfigEndpointHeaders(t *testing.T) {
+	tests := []struct {
+		name, method, url string
+		headers           map[string]string
+		valid             bool
+	}{
+		{"expect", "POST", "http://example.com", map[string]string{"expect": "100-Continue"}, false},
+		{"te", "GET", "http://example.com", map[string]string{"te": "trailers", "Connection": "close"}, false},
+		{"te with connection", "GET", "http://example.com", map[string]string{"TE": "trailers", "connection": "close, te"}, true},
+		{"te over https", "GET", "https://example.com", map[string]string{"TE": "trailers"}, true},
+		{"upgrade", "GET", "https://example.com", map[string]string{"Upgrade": "websocket"}, false},
+		{"upgrade with connection", "GET", "http://example.com", map[string]string{"Upgrade": "websocket", "Connection": "Upgrade"}, true},
+		{"trace with userinfo", "TRACE", "http://user:pass@example.com", nil, false},
+		{"trace with authorization", "TRACE", "http://example.com", map[string]string{"authorization": "Bearer x"}, false},
+		{"trace with proxy authorization", "TRACE", "http://example.com", map[string]string{"Proxy-Authorization": "Basic x"}, false},
+		{"trace with cookie", "TRACE", "http://example.com", map[string]string{"Cookie": "a=b"}, false},
+		{"trace", "TRACE", "http://example.com", map[string]string{"X-Probe": "uptime"}, true},
+		{"credentials", "GET", "http://user:pass@example.com", map[string]string{"Cookie": "a=b"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := normalizeEndpoints("", []EndpointConfig{{ID: "api", Method: tt.method, URL: tt.url, Headers: tt.headers}}, time.Second)
+			requireEqual(t, tt.valid, err == nil)
+		})
+	}
+}
+
 func TestEndpointProbeDoesNotFollowRedirects(t *testing.T) {
 	t.Parallel()
 
