@@ -344,6 +344,64 @@ func TestDownloadsGoToTheNextHandler(t *testing.T) {
 	require.NotContains(t, text, "hello")
 }
 
+// RFC 9110, section 8.6: Content-Length must be what a GET would send, and GET is up to the app.
+func TestHeadHasNoContentLength(t *testing.T) {
+	t.Parallel()
+	s := listen(t, newApp(), New(Config{Store: filestore.New(t.TempDir())}))
+
+	header, _ := s.do(fiber.StatusOK, fiber.MethodHead, s.create("/files", 5), "")
+	require.Equal(t, "5", header.Get("Upload-Length"))
+	require.NotContains(t, header, "Content-Length")
+	header, _ = s.do(fiber.StatusMethodNotAllowed, fiber.MethodHead, "/files", "")
+	require.NotContains(t, header, "Content-Length")
+}
+
+// RFC 9110, section 15.5.6: Allow lists the methods that the resource supports.
+func TestAllowNamesOnlySupportedMethods(t *testing.T) {
+	t.Parallel()
+	store := filestore.New(t.TempDir())
+	app := newApp()
+	app.Use("/keep", New(Config{Store: &lateStore{FileStore: store}})) // cannot delete
+	s := listen(t, app, New(Config{Store: store}))
+
+	header, _ := s.do(fiber.StatusMethodNotAllowed, fiber.MethodPut, s.create("/files", 5), "")
+	require.Equal(t, "HEAD, PATCH, DELETE", header.Get("Allow"))
+	header, _ = s.do(fiber.StatusMethodNotAllowed, fiber.MethodDelete, s.create("/keep", 5), "")
+	require.Equal(t, "HEAD, PATCH", header.Get("Allow"))
+	header, _ = s.do(fiber.StatusMethodNotAllowed, fiber.MethodPut, "/files", "")
+	require.Equal(t, "POST", header.Get("Allow"))
+}
+
+// RFC 9110, section 10.2.2: Location is a URI reference, even if the client sent a path that is not one.
+func TestLocationIsAURIReference(t *testing.T) {
+	t.Parallel()
+	app := newApp()
+	app.Use("/:team?/files", New(Config{Store: filestore.New(t.TempDir())}))
+	s := listen(t, app)
+	create := func(path string) *http.Response {
+		conn := s.raw("POST %s HTTP/1.1\r\nHost: a\r\nTus-Resumable: 1.0.0\r\nUpload-Length: 5\r\nUpload-Concat: partial\r\nContent-Length: 0\r\n\r\n", path)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		require.NoError(t, err)
+		return res
+	}
+
+	for team, want := range map[string]string{
+		"m\u00fcller": "m%C3%BCller",
+		"a|[b]%2Fc":   "a%7C%5Bb%5D%2Fc",
+		"100%":        "100%25",
+		"a;b=1,c@d":   "a;b=1,c@d",
+	} {
+		url := create("/" + team + "/files").Header.Get("Location")
+		require.Equal(t, "/"+want+"/files/"+id(url), url)
+		s.patch(fiber.StatusNoContent, url, 0, "hello")
+		s.do(fiber.StatusCreated, fiber.MethodPost, "/"+want+"/files", "", "Upload-Concat", "final;"+url)
+	}
+
+	// A client would take //files/<id> for an upload on the host "files".
+	require.Equal(t, fiber.StatusInternalServerError, create("//files").StatusCode)
+}
+
 func TestNext(t *testing.T) {
 	t.Parallel()
 	app := newApp()
