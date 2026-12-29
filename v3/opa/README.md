@@ -73,6 +73,8 @@ A header listed in `IncludeHeaders` that the request carries on more than one li
 
 With `DeniedStatusCode` 401, a denial carries `WWW-Authenticate: Bearer realm="Restricted"`, and with 407 the same challenge in `Proxy-Authenticate`, unless the response already has one. If your app uses another authentication scheme, set your own challenge in a handler before this middleware.
 
+With `DeniedStatusCode` 405, a denial carries `Allow`, unless the response already has it. To fill it, the policy is evaluated again with `method` set to each of the app's `RequestMethods`, and the ones it allows are listed, also when no route serves them; the list is empty if it allows none or the request is refused for a repeated header. This needs an input whose `method` is `ctx.Method()`. With an `InputCreationMethod` that leaves it out, set `Allow` yourself in a handler before this middleware.
+
 When the policy cannot be evaluated, the client gets a 500 with `Error evaluating rego policy` and the `ErrorHandler` gets a `*fiber.Error` with the same text. OPA's error can quote values the policy computed, so it is only logged.
 
 ```go

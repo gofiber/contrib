@@ -687,3 +687,71 @@ func TestOpaDenialCarriesChallenge(t *testing.T) {
 		assert.Equal(t, tC.want, resp.Header.Values(tC.header), tC.desc)
 	}
 }
+
+func TestOpaDenialOf405ListsAllowedMethods(t *testing.T) {
+	module := `
+package example.authz
+
+default allow := false
+
+allow if {
+	input.method in {"GET", "POST"}
+	input.path != "/closed"
+}
+
+allow if {
+	input.method in {"HEAD", "PUT"}
+	input.path == "/head"
+}
+`
+
+	testCases := []struct {
+		desc    string
+		input   InputCreationFunc
+		method  string
+		path    string
+		allow   string
+		tenants []string
+		want    []string
+	}{
+		{desc: "methods the policy allows", method: "DELETE", path: "/open", want: []string{"GET, POST"}},
+		{desc: "HEAD allowed with GET", method: "DELETE", path: "/head", want: []string{"GET, HEAD, POST, PUT"}},
+		{desc: "HEAD request", method: "HEAD", path: "/open", want: []string{"GET, POST"}},
+		{desc: "path refused in the router's spelling", method: "DELETE", path: "/CLOSED/", want: []string{""}},
+		{desc: "no method allowed", method: "GET", path: "/closed", want: []string{""}},
+		{desc: "repeated header", method: "GET", path: "/open", tenants: []string{"a", "b"}, want: []string{""}},
+		{desc: "Allow of the app", method: "DELETE", path: "/open", allow: "PATCH", want: []string{"PATCH"}},
+		{
+			desc: "input without the method", method: "DELETE", path: "/open",
+			input: func(fiber.Ctx) (map[string]any, error) { return map[string]any{"verb": "x"}, nil },
+		},
+	}
+
+	for _, tC := range testCases {
+		app := fiber.New()
+		app.Use(func(ctx fiber.Ctx) error {
+			if tC.allow != "" {
+				ctx.Set("Allow", tC.allow)
+			}
+			return ctx.Next()
+		})
+		app.Use(New(Config{
+			RegoQuery:           "data.example.authz.allow",
+			RegoPolicy:          bytes.NewBufferString(module),
+			IncludeHeaders:      []string{"X-Tenant"},
+			DeniedStatusCode:    fiber.StatusMethodNotAllowed,
+			InputCreationMethod: tC.input,
+		}))
+		app.All("/*", func(ctx fiber.Ctx) error {
+			return ctx.SendStatus(200)
+		})
+
+		r := httptest.NewRequest(tC.method, tC.path, nil)
+		r.Header["X-Tenant"] = tC.tenants
+		resp, err := app.Test(r, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+
+		assert.NoError(t, err)
+		assert.Equal(t, fiber.StatusMethodNotAllowed, resp.StatusCode, tC.desc)
+		assert.Equal(t, tC.want, resp.Header.Values("Allow"), tC.desc)
+	}
+}

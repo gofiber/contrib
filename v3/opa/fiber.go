@@ -70,7 +70,8 @@ func New(cfg Config) fiber.Handler {
 				// Readers pick different lines of a repeated field, so it is refused; Cookie lines form one list.
 				if lines := c.GetAll(header); len(lines) > 1 || headerLines(c, header, canonical) > 1 {
 					if !utils.EqualFold(header, fiber.HeaderCookie) {
-						return cfg.deny(c)
+						// No method gets this request through, so an Allow would be empty.
+						return cfg.deny(c, func() (string, bool) { return "", true })
 					}
 					headers[header] = strings.Join(lines, "; ")
 					continue
@@ -79,15 +80,7 @@ func New(cfg Config) fiber.Handler {
 			}
 			input["headers"] = headers
 		}
-		res, err := query.Eval(context.Background(), rego.EvalInput(input))
-		// The router serves other readings of the request alike, so the policy has to allow those too.
-		if err == nil && res.Allowed() {
-			for _, in := range routerInputs(c, input) {
-				if res, err = query.Eval(context.Background(), rego.EvalInput(in)); err != nil || !res.Allowed() {
-					break
-				}
-			}
-		}
+		allowed, err := evaluate(c, query, input, c.Method())
 		if err != nil {
 			// OPA errors can quote values the policy computed, so they go to the log, not the client.
 			log.Errorf("opa: error evaluating rego policy: %v", err)
@@ -96,35 +89,79 @@ func New(cfg Config) fiber.Handler {
 			return fiber.NewError(fiber.StatusInternalServerError, evalErrorMessage)
 		}
 
-		if !res.Allowed() {
-			return cfg.deny(c)
+		if !allowed {
+			return cfg.deny(c, func() (string, bool) { return allowedMethods(c, query, input) })
 		}
 
 		return c.Next()
 	}
 }
 
-// deny answers with DeniedStatusCode. RFC 9110 requires a challenge in a 401 (Section 15.5.2)
-// and a 407 (Section 15.5.8), so one is added unless the response already has it.
-func (c *Config) deny(ctx fiber.Ctx) error {
-	header := ""
+// deny answers with DeniedStatusCode and the header RFC 9110 requires with it, unless the response
+// already has that: a challenge in a 401 (Section 15.5.2) and a 407 (Section 15.5.8), and Allow in
+// a 405 (Section 15.5.6), which allow returns if it is known.
+func (c *Config) deny(ctx fiber.Ctx, allow func() (string, bool)) error {
+	const challenge = `Bearer realm="Restricted"`
+	header := &ctx.Response().Header
 	switch c.DeniedStatusCode {
 	case fiber.StatusUnauthorized:
-		header = fiber.HeaderWWWAuthenticate
+		if len(header.Peek(fiber.HeaderWWWAuthenticate)) == 0 {
+			ctx.Set(fiber.HeaderWWWAuthenticate, challenge)
+		}
 	case fiber.StatusProxyAuthRequired:
-		header = fiber.HeaderProxyAuthenticate
-	}
-	if header != "" && len(ctx.Response().Header.Peek(header)) == 0 {
-		ctx.Set(header, `Bearer realm="Restricted"`)
+		if len(header.Peek(fiber.HeaderProxyAuthenticate)) == 0 {
+			ctx.Set(fiber.HeaderProxyAuthenticate, challenge)
+		}
+	case fiber.StatusMethodNotAllowed:
+		if len(header.PeekAll(fiber.HeaderAllow)) == 0 {
+			if methods, ok := allow(); ok {
+				ctx.Set(fiber.HeaderAllow, methods)
+			}
+		}
 	}
 	ctx.Response().SetStatusCode(c.DeniedStatusCode)
 	ctx.Response().SetBodyString(c.DeniedResponseMessage)
 	return nil
 }
 
+// allowedMethods lists the methods the policy allows for the request. It reports false
+// if input does not carry c.Method(), as the policy cannot be asked about another one then.
+func allowedMethods(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any) (string, bool) {
+	if input["method"] != c.Method() {
+		return "", false
+	}
+	var methods []string
+	for _, method := range c.App().Config().RequestMethods {
+		if method == c.Method() {
+			continue
+		}
+		in := maps.Clone(input)
+		in["method"] = method
+		if allowed, err := evaluate(c, query, in, method); err == nil && allowed {
+			methods = append(methods, method)
+		}
+	}
+	return strings.Join(methods, ", "), true
+}
+
+// evaluate reports whether the policy allows input, the input for a request with method.
+// The router serves other readings of the request alike, so the policy has to allow those too.
+func evaluate(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any, method string) (bool, error) {
+	res, err := query.Eval(context.Background(), rego.EvalInput(input))
+	if err != nil || !res.Allowed() {
+		return false, err
+	}
+	for _, in := range routerInputs(c, input, method) {
+		if res, err = query.Eval(context.Background(), rego.EvalInput(in)); err != nil || !res.Allowed() {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // routerInputs returns copies of input with each other path spelling, if input carries c.Path(),
 // and with GET for HEAD, which the router answers with GET handlers unless DisableHeadAutoRegister.
-func routerInputs(c fiber.Ctx, input map[string]any) []map[string]any {
+func routerInputs(c fiber.Ctx, input map[string]any, method string) []map[string]any {
 	var inputs []map[string]any
 	if input["path"] == c.Path() {
 		for _, path := range routerPaths(c) {
@@ -133,7 +170,7 @@ func routerInputs(c fiber.Ctx, input map[string]any) []map[string]any {
 			inputs = append(inputs, in)
 		}
 	}
-	if method := c.Method(); method == fiber.MethodHead && input["method"] == method && !c.App().Config().DisableHeadAutoRegister {
+	if method == fiber.MethodHead && input["method"] == method && !c.App().Config().DisableHeadAutoRegister {
 		for _, in := range append([]map[string]any{input}, inputs...) {
 			in = maps.Clone(in)
 			in["method"] = fiber.MethodGet
