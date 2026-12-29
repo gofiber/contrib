@@ -439,6 +439,21 @@ func TestLocalizeAcceptLanguageHeader(t *testing.T) {
 	}
 }
 
+func TestLocalizeAcceptLanguageRepeatedLines(t *testing.T) {
+	t.Parallel()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+	require.NoError(t, err)
+	req.Header.Add(fiber.HeaderAcceptLanguage, "en;q=0.5")
+	req.Header.Add(fiber.HeaderAcceptLanguage, "zh")
+	resp, err := i18nApp.Test(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, "你好", string(body))
+}
+
 func TestLocalizeFallsBackToDefaultLanguage(t *testing.T) {
 	t.Parallel()
 
