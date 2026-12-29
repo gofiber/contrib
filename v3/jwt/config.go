@@ -223,7 +223,7 @@ func makeCfg(config []Config) (cfg Config) {
 	// understood before the JWS is accepted, and github.com/golang-jwt/jwt does
 	// not check them. The guard wraps a caller supplied key function too, so the
 	// rule holds however the keys are resolved.
-	cfg.KeyFunc = criticalHeaderGuard(cfg.KeyFunc, knownCriticalHeaders(cfg.KnownCriticalHeaders))
+	cfg.KeyFunc = criticalHeaderGuard(tokenGuard(cfg.KeyFunc), knownCriticalHeaders(cfg.KnownCriticalHeaders))
 
 	return cfg
 }
@@ -318,7 +318,8 @@ func keyfuncOptions() keyfunc.Options {
 // maxJWKSetSize bounds a JWK Set after decompression; real ones are a few KB.
 const maxJWKSetSize = 1 << 20
 
-// extractJWKSet is keyfunc.ResponseExtractorStatusOK with a size limit.
+// extractJWKSet is keyfunc.ResponseExtractorStatusOK with a size limit, and
+// hands on only what understoodKeys leaves of the set.
 func extractJWKSet(_ context.Context, resp *http.Response) (json.RawMessage, error) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
@@ -331,7 +332,7 @@ func extractJWKSet(_ context.Context, resp *http.Response) (json.RawMessage, err
 	if len(body) > maxJWKSetSize {
 		return nil, fmt.Errorf("JWK Set is larger than %d bytes", maxJWKSetSize)
 	}
-	return body, nil
+	return understoodKeys(body)
 }
 
 // signingKeyFunc returns the key function for a single configured key. A key

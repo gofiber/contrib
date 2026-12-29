@@ -1,0 +1,139 @@
+package jwtware_test
+
+import (
+	stdecdsa "crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha512"
+	"encoding/base64"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/stretchr/testify/require"
+
+	jwtware "github.com/gofiber/contrib/v3/jwt"
+)
+
+// signRaw signs a header and a payload exactly as given.
+func signRaw(tb testing.TB, method jwt.SigningMethod, key any, header, payload string) string {
+	tb.Helper()
+
+	text := base64.RawURLEncoding.EncodeToString([]byte(header)) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte(payload))
+	sig, err := method.Sign(text, key)
+	require.NoError(tb, err)
+	return text + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+// TestTokenJSONIsValidated covers RFC 7519 Section 7.2 steps 4 and 10 and
+// RFC 7515 Section 10.12: the header and the claims set have to be UTF-8, and
+// the claims set one complete JSON object with nothing after it.
+func TestTokenJSONIsValidated(t *testing.T) {
+	t.Parallel()
+
+	const header = `{"alg":"HS256"}`
+	for _, tc := range []struct {
+		name, header, payload string
+		options               []jwt.ParserOption
+		status                int
+	}{
+		{name: "object", header: header, payload: " {\"name\":\"é\"}\n", status: fiber.StatusOK},
+		{name: "null claims", header: header, payload: `null`, status: fiber.StatusUnauthorized},
+		{name: "claims not UTF-8", header: header, payload: "{\"name\":\"\xff\"}", status: fiber.StatusUnauthorized},
+		{name: "header not UTF-8", header: "{\"alg\":\"HS256\",\"x\":\"\xff\"}", payload: `{}`, status: fiber.StatusUnauthorized},
+		{
+			name: "data after the claims", header: header, payload: `{"name":"a"}ABCD`,
+			options: []jwt.ParserOption{jwt.WithJSONNumber()}, status: fiber.StatusUnauthorized,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			app := protectedApp(jwtware.Config{
+				SigningKey:    jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
+				ParserOptions: tc.options,
+			})
+			token := signRaw(t, jwt.SigningMethodHS256, []byte(defaultSigningKey), tc.header, tc.payload)
+			resp := doGet(t, app, "Bearer "+token)
+			require.Equal(t, tc.status, resp.StatusCode)
+			if tc.status != fiber.StatusOK {
+				require.Contains(t, resp.Header.Get(fiber.HeaderWWWAuthenticate), "The access token is malformed")
+			}
+		})
+	}
+}
+
+// TestECDSACurveMatchesAlgorithm covers RFC 7518 Section 3.4: ES512 is ECDSA
+// using P-521, so a signature made with a P-256 key is not one.
+func TestECDSACurveMatchesAlgorithm(t *testing.T) {
+	t.Parallel()
+
+	small, err := stdecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	right, err := stdecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	require.NoError(t, err)
+
+	// The jwt package refuses to sign this, so it is put together by hand.
+	text := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES512"}`)) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte(`{}`))
+	digest := sha512.Sum512([]byte(text))
+	r, s, err := stdecdsa.Sign(rand.Reader, small, digest[:])
+	require.NoError(t, err)
+	sig := make([]byte, 132)
+	r.FillBytes(sig[:66])
+	s.FillBytes(sig[66:])
+	mismatched := "Bearer " + text + "." + base64.RawURLEncoding.EncodeToString(sig)
+
+	app := protectedApp(jwtware.Config{SigningKey: jwtware.SigningKey{JWTAlg: jwtware.ES512, Key: &small.PublicKey}})
+	require.Equal(t, fiber.StatusUnauthorized, doGet(t, app, mismatched).StatusCode)
+
+	// In a key set only the key on the wrong curve is left out.
+	app = protectedApp(jwtware.Config{SigningKey: jwtware.SigningKey{Key: jwt.VerificationKeySet{
+		Keys: []jwt.VerificationKey{&small.PublicKey, &right.PublicKey},
+	}}})
+	require.Equal(t, fiber.StatusUnauthorized, doGet(t, app, mismatched).StatusCode)
+	valid := signRaw(t, jwt.SigningMethodES512, right, `{"alg":"ES512"}`, `{}`)
+	require.Equal(t, fiber.StatusOK, doGet(t, app, "Bearer "+valid).StatusCode)
+}
+
+// TestJWKSetMembers covers RFC 8037 Section 3.2, whose key agreement subtypes
+// must not be used for signing, and RFC 7517 Section 4, by which a member that
+// is not understood is ignored.
+func TestJWKSetMembers(t *testing.T) {
+	t.Parallel()
+
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	token := "Bearer " + signRaw(t, jwt.SigningMethodEdDSA, private, `{"alg":"EdDSA","kid":"k"}`, `{}`)
+
+	for _, tc := range []struct {
+		name, members string
+		status        int
+	}{
+		{name: "signature subtype", members: `"crv":"Ed25519","alg":null`, status: fiber.StatusOK},
+		{name: "key agreement subtype", members: `"crv":"X25519"`, status: fiber.StatusUnauthorized},
+		{name: "no subtype", members: `"use":"sig"`, status: fiber.StatusUnauthorized},
+		{name: "unknown Alg", members: `"crv":"Ed25519","Alg":"private"`, status: fiber.StatusOK},
+		{name: "unknown Use of another type", members: `"crv":"Ed25519","Use":{}`, status: fiber.StatusOK},
+		{name: "unknown Use beside use", members: `"crv":"Ed25519","use":"enc","Use":"sig"`, status: fiber.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			set := `{"keys":[{"kty":"OKP","kid":"k","x":"` +
+				base64.RawURLEncoding.EncodeToString(public) + `",` + tc.members + `}]}`
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, set)
+			}))
+			defer server.Close()
+
+			app := protectedApp(jwtware.Config{JWKSetURLs: []string{server.URL}})
+			require.Equal(t, tc.status, doGet(t, app, token).StatusCode)
+		})
+	}
+}
