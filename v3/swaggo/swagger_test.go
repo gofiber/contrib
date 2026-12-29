@@ -437,6 +437,7 @@ func Test_Swagger_Redirect_Location_Keeps_Route_Parameters(t *testing.T) {
 	}{
 		{route: "/:version/swag/*", url: "/v1/swag/", base: "/v1/swag/"},
 		{route: "/:version/swag/*", url: "/v1/swag", base: "/v1/swag/"},
+		{route: "/:version/swag/*/", url: "/v1/swag/", base: "/v1/swag/"},
 		{route: "/:version?/swag/*", url: "/v1/swag/", base: "/v1/swag/"},
 		{route: "/:id<int>/swag/*", url: "/7/swag/", base: "/7/swag/"},
 		{route: `/a\:b/*`, url: "/a:b/", base: "/a:b/"},
@@ -473,5 +474,17 @@ func Test_Swagger_Spec_URL_Trailing_Slash(t *testing.T) {
 	_, body := swaggerRequest(t, app, "http://localhost/swag/index.html/", "")
 	if !strings.Contains(body, `"url":"/swag/doc.json"`) {
 		t.Fatal("expected the spec URL /swag/doc.json")
+	}
+}
+
+func Test_Swagger_Redirect_Location_From_Route_Without_Wildcard(t *testing.T) {
+	app := fiber.New()
+	handler := New()
+	app.Get("/:version/swag", handler)
+	app.Get("/:version/swag/*", handler)
+
+	resp, _ := swaggerRequest(t, app, "/v1/swag", "")
+	if location := resp.Header.Get("Location"); location != "/v1/swag/index.html" {
+		t.Fatalf(`Location: got %q - expected /v1/swag/index.html`, location)
 	}
 }

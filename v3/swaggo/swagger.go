@@ -37,16 +37,12 @@ func New(config ...Config) fiber.Handler {
 		p := utils.CopyString(c.Params("*"))
 
 		// The route's path is a pattern, so take the prefix from the request.
-		prefix := c.Route().Path
-		if strings.HasSuffix(prefix, "*") {
-			prefix = c.Path()
-			if p != "" && !strings.HasSuffix(p, "/") {
-				// The router drops a trailing slash from p, but not from the path.
-				prefix = strings.TrimRight(prefix, "/")
-			}
-			prefix = strings.TrimSuffix(prefix, p)
+		prefix := c.Path()
+		if p != "" && !strings.HasSuffix(p, "/") {
+			// The router drops a trailing slash from p, but not from the path.
+			prefix = strings.TrimRight(prefix, "/")
 		}
-		prefix = escapePath(prefix, c.App().Config().UnescapePath)
+		prefix = escapePath(strings.TrimSuffix(prefix, p), c.App().Config().UnescapePath)
 
 		forwardedPrefix := getForwardedPrefix(c)
 		if forwardedPrefix != "" {
