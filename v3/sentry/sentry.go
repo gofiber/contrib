@@ -12,6 +12,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/utils/v2"
+	"github.com/valyala/fasthttp"
 )
 
 // maxRequestBodyBytes mirrors sentry-go's httputils.MaxBodyBytes; keep the two in step.
@@ -24,24 +25,10 @@ func New(config ...Config) fiber.Handler {
 
 	// Return new handler
 	return func(c fiber.Ctx) (retErr error) {
-		// Convert fiber request to http request
-		r, err := adaptor.ConvertRequest(c, true)
+		r, body, err := convertRequest(c)
 		if err != nil {
 			return err
 		}
-
-		// Raw like sentry-go's net/http integration: c.Body() decodes on every path and can rewrite the status.
-		body := c.BodyRaw()
-		if len(body) > maxRequestBodyBytes {
-			// One byte past the limit keeps sentry-go's "too large, omitted" result.
-			body = body[:maxRequestBodyBytes+1]
-		}
-
-		// The converted request aliases fasthttp's reusable buffers and must
-		// not be referenced once the handler has returned. Sentry serializes
-		// events on background goroutines, so store a deep copy in the scope.
-		body = utils.CopyBytes(body)
-		r = cloneRequest(r, body)
 
 		// Init sentry hub
 		hub := sentry.CurrentHub().Clone()
@@ -75,6 +62,40 @@ func New(config ...Config) fiber.Handler {
 		// Return err if exist, else move to next handler
 		return c.Next()
 	}
+}
+
+// convertRequest returns a copy of the request, and of its body, that is safe to keep after the handler has returned.
+func convertRequest(c fiber.Ctx) (*http.Request, []byte, error) {
+	// ConvertRequest sets the request line to the routed path, and its result aliases that line. Put the
+	// received target back once it is copied, or a proxy behind this middleware forwards a changed one.
+	req := c.Request()
+	var buf [256]byte
+	target := append(buf[:0], req.Header.RequestURI()...)
+	uri := fasthttp.AcquireURI()
+	req.URI().CopyTo(uri)
+	defer func() {
+		req.Header.SetRequestURIBytes(target)
+		req.SetURI(uri)
+		fasthttp.ReleaseURI(uri)
+	}()
+
+	r, err := adaptor.ConvertRequest(c, true)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Raw like sentry-go's net/http integration: c.Body() decodes on every path and can rewrite the status.
+	body := c.BodyRaw()
+	if len(body) > maxRequestBodyBytes {
+		// One byte past the limit keeps sentry-go's "too large, omitted" result.
+		body = body[:maxRequestBodyBytes+1]
+	}
+
+	// The converted request aliases fasthttp's reusable buffers and must
+	// not be referenced once the handler has returned. Sentry serializes
+	// events on background goroutines, so store a deep copy in the scope.
+	body = utils.CopyBytes(body)
+	return cloneRequest(r, body), body, nil
 }
 
 // copyPanicText copies the event's text off a panic value that may alias request buffers.

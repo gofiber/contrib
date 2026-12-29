@@ -15,6 +15,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 type testCase struct {
@@ -374,5 +375,29 @@ func Test_Sentry_PanicMessageOutlivesRequest(t *testing.T) {
 			copy(requestMemory, "other")
 			require.Equal(t, "first", tc.text(event))
 		})
+	}
+}
+
+func Test_Sentry_KeepsRequestTarget(t *testing.T) {
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/*", func(c fiber.Ctx) error {
+		return c.SendString(c.OriginalURL() + " " + string(c.Request().URI().PathOriginal()) + " " + c.Host())
+	})
+
+	testCases := []struct {
+		target, want string
+	}{
+		{target: "/a/../b?q=%20", want: "/a/../b?q=%20 /a/../b example.com"},
+		{target: "http://other.example/a/../b", want: "http://other.example/a/../b /a/../b other.example"},
+	}
+
+	for _, tc := range testCases {
+		// app.Test would send an absolute-form target in origin-form.
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetHost("example.com")
+		ctx.Request.SetRequestURI(tc.target)
+		app.Handler()(ctx)
+		require.Equal(t, tc.want, string(ctx.Response.Body()))
 	}
 }
