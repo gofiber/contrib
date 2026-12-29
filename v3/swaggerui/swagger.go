@@ -145,6 +145,8 @@ func New(config ...Config) fiber.Handler {
 		if cfg.CacheAge == 0 {
 			cfg.CacheAge = ConfigDefault.CacheAge
 		}
+		// max-age takes no negative number (RFC 9111 Section 1.2.2)
+		cfg.CacheAge = max(cfg.CacheAge, 0)
 	}
 
 	rawSpec := cfg.FileContent
