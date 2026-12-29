@@ -500,9 +500,12 @@ func TestEngineMiddlewareKeepsTheDecodedBodyBufferWithTheRequest(t *testing.T) {
 	sent := fasthttp.AppendGzipBytes(nil, []byte("hello"))
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
-		received := c.BodyRaw()
+		received, keep := c.BodyRaw(), c.Request().KeepBodyBuffer // which Fiber v3.9 sets itself
 		if err := c.Next(); err != nil {
 			return err
+		}
+		if c.Request().KeepBodyBuffer != keep {
+			t.Error("expected KeepBodyBuffer to be left as it was")
 		}
 		// Takes its body buffer from fasthttp's pool, like any request read meanwhile.
 		var other fasthttp.Request
@@ -528,9 +531,6 @@ func TestEngineMiddlewareKeepsTheDecodedBodyBufferWithTheRequest(t *testing.T) {
 		app.Handler()(&ctx)
 		if got := string(ctx.Response.Body()); got != "hello" {
 			t.Fatalf("expected the decoded body, got %q", got)
-		}
-		if ctx.Request.KeepBodyBuffer {
-			t.Fatal("expected KeepBodyBuffer to be left as it was")
 		}
 	}
 }

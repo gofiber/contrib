@@ -2219,7 +2219,8 @@ func TestInvalidUTF8RequestValuesAreReplaced(t *testing.T) {
 
 			// fasthttp decodes %ff in the path to the byte 0xff; the query keeps it encoded, so send it raw.
 			r := httptest.NewRequest(http.MethodGet, "/users/%ff?q=\xff", nil)
-			r.Host = "a\xffb"
+			// Fiber v3.9 refuses such a Host, but not one that a trusted proxy reports.
+			r.Header["X-Forwarded-Host"] = []string{"a\xffb"}
 			r.Header["User-Agent"] = []string{"agent\xff"}
 			r.Header["X-Request-Id"] = []string{"id\xff", "ok"}
 			// base64 of "\xff:x"
