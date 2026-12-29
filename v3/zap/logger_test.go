@@ -168,6 +168,32 @@ func TestZapOptions(t *testing.T) {
 	assert.True(t, strings.Contains(buf.String(), "caller"))
 }
 
+func TestPanicLevel(t *testing.T) {
+	buf := new(bytes.Buffer)
+	logger := NewLogger()
+	defer func() {
+		_ = logger.Sync()
+	}()
+	logger.SetOutput(buf)
+	log.SetLogger[*zap.Logger](logger)
+
+	for name, logPanic := range map[string]func(){
+		"Panic":  func() { log.Panic("no database") },
+		"Panicf": func() { log.Panicf("no %s", "database") },
+		"Panicw": func() { log.Panicw("no database", "host", "db1") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			buf.Reset()
+			assert.PanicsWithValue(t, "no database", logPanic)
+
+			var entry map[string]any
+			assert.NoError(t, json.Unmarshal(buf.Bytes(), &entry))
+			assert.Equal(t, "panic", entry["level"])
+			assert.Equal(t, "no database", entry["msg"])
+		})
+	}
+}
+
 func TestWithContextCaller(t *testing.T) {
 	buf := new(bytes.Buffer)
 	logger := NewLogger(LoggerConfig{

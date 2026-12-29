@@ -192,6 +192,8 @@ func (l *LoggerConfig) Logf(level fiberlog.Level, format string, kvs ...any) {
 		logger.Errorf(format, kvs...)
 	case fiberlog.LevelFatal:
 		logger.Fatalf(format, kvs...)
+	case fiberlog.LevelPanic:
+		logger.Panicf(format, kvs...)
 	default:
 		logger.Warnf(format, kvs...)
 	}
@@ -322,6 +324,8 @@ func (l *LoggerConfig) Logw(level fiberlog.Level, msg string, keyvals ...any) {
 		l.Logger().Error(msg, data...)
 	case fiberlog.LevelFatal:
 		l.Logger().Fatal(msg, data...)
+	case fiberlog.LevelPanic:
+		l.Logger().Panic(msg, data...)
 	default:
 		l.Logger().Warn(msg, data...)
 	}
