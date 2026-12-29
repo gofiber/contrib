@@ -23,6 +23,16 @@ func New(authConfigs ...Config) fiber.Handler {
 	// Set default authConfig
 	config := configDefault(authConfigs...)
 
+	// RFC 6750 Section 3.1: no error code when the request came without a token
+	missingChallenge := authChallenge(config.Extractor)
+	invalidChallenge := missingChallenge + `, error="invalid_token"`
+
+	// The challenge goes on first, so that an ErrorHandler can replace it
+	reject := func(c fiber.Ctx, challenge string, err error) error {
+		c.Append(fiber.HeaderWWWAuthenticate, challenge)
+		return config.ErrorHandler(c, err)
+	}
+
 	// Return middleware handler
 	return func(c fiber.Ctx) error {
 		// Filter request to skip middleware
@@ -33,9 +43,9 @@ func New(authConfigs ...Config) fiber.Handler {
 		token, err := config.Extractor.Extract(c)
 		if err != nil {
 			if errors.Is(err, extractors.ErrNotFound) {
-				return config.ErrorHandler(c, ErrMissingToken)
+				return reject(c, missingChallenge, ErrMissingToken)
 			}
-			return config.ErrorHandler(c, err)
+			return reject(c, missingChallenge, err)
 		}
 
 		var outData []byte
@@ -45,7 +55,7 @@ func New(authConfigs ...Config) fiber.Handler {
 			outData, err = verifyToken(config, token)
 		}
 		if err != nil {
-			return config.ErrorHandler(c, err)
+			return reject(c, invalidChallenge, err)
 		}
 
 		payload, err := config.Validate(outData)
@@ -56,7 +66,7 @@ func New(authConfigs ...Config) fiber.Handler {
 			return config.SuccessHandler(c)
 		}
 
-		return config.ErrorHandler(c, err)
+		return reject(c, invalidChallenge, err)
 	}
 }
 

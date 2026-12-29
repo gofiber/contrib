@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
@@ -650,4 +651,55 @@ func Test_PASETO_FromContext_PassLocalsToContext(t *testing.T) {
 	resp, err := app.Test(request)
 	assert.NoError(t, err)
 	assert.Equal(t, fiber.StatusOK, resp.StatusCode)
+}
+
+// RFC 9110 Section 15.5.2 and RFC 6750 Section 3: a rejection carries a challenge.
+func Test_PASETO_Challenge(t *testing.T) {
+	const missing, invalid = `Bearer realm="Restricted"`, `Bearer realm="Restricted", error="invalid_token"`
+
+	expired, err := CreateToken([]byte(symmetricKey), testMessage, -time.Hour, PurposeLocal)
+	require.NoError(t, err)
+	otherKey, err := CreateToken([]byte("another-symmetric-key-of-32-byte"), testMessage, time.Hour, PurposeLocal)
+	require.NoError(t, err)
+
+	returnError := func(fiber.Ctx, error) error { return fiber.ErrUnauthorized }
+	chain := extractors.Chain(extractors.FromCookie("token"), extractors.FromAuthHeader("Token"))
+
+	tests := []struct {
+		name      string
+		auth      string
+		config    Config
+		status    int
+		challenge string
+	}{
+		{name: "missing", status: fiber.StatusBadRequest, challenge: missing},
+		{name: "other scheme", auth: "Basic dXNlcjpwYXNz", status: fiber.StatusBadRequest, challenge: missing},
+		{name: "expired", auth: "Bearer " + expired, status: fiber.StatusUnauthorized, challenge: invalid},
+		{name: "wrong key", auth: "Bearer " + otherKey, status: fiber.StatusUnauthorized, challenge: invalid},
+		{name: "not a token", auth: "Bearer abc", status: fiber.StatusUnauthorized, challenge: invalid},
+		{
+			name: "custom error handler", auth: "Bearer " + expired, config: Config{ErrorHandler: returnError},
+			status: fiber.StatusUnauthorized, challenge: invalid,
+		},
+		{
+			name: "custom scheme", config: Config{Extractor: chain},
+			status: fiber.StatusBadRequest, challenge: `Token realm="Restricted"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.config.SymmetricKey = []byte(symmetricKey)
+			app := fiber.New()
+			app.Use(New(tt.config))
+
+			req := httptest.NewRequest(fiber.MethodGet, "/", nil)
+			if tt.auth != "" {
+				req.Header.Set(fiber.HeaderAuthorization, tt.auth)
+			}
+			resp, err := app.Test(req)
+			require.NoError(t, err)
+			assert.Equal(t, tt.status, resp.StatusCode)
+			assert.Equal(t, []string{tt.challenge}, resp.Header.Values(fiber.HeaderWWWAuthenticate))
+		})
+	}
 }
