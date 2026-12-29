@@ -461,3 +461,17 @@ func Test_Swagger_Redirect_Location_Keeps_Route_Parameters(t *testing.T) {
 		})
 	}
 }
+
+func Test_Swagger_Spec_URL_Trailing_Slash(t *testing.T) {
+	registrationOnce.Do(func() {
+		swag.Register(swag.Name, &mockedSwag{})
+	})
+
+	app := fiber.New()
+	app.Get("/swag/*", New())
+
+	_, body := swaggerRequest(t, app, "http://localhost/swag/index.html/", "")
+	if !strings.Contains(body, `"url":"/swag/doc.json"`) {
+		t.Fatal("expected the spec URL /swag/doc.json")
+	}
+}
