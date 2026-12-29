@@ -3,6 +3,7 @@ package uptime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
@@ -327,7 +328,7 @@ func normalizeFaviconURL(rawURL string) (string, error) {
 	if strings.HasPrefix(rawURL, "/") && !strings.HasPrefix(rawURL, "//") && !strings.HasPrefix(rawURL, "/\\") && parsed.Scheme == "" && parsed.Host == "" {
 		return rawURL, nil
 	}
-	if (utils.EqualFold(parsed.Scheme, "http") || utils.EqualFold(parsed.Scheme, "https")) && parsed.Host != "" && parsed.User == nil {
+	if (utils.EqualFold(parsed.Scheme, "http") || utils.EqualFold(parsed.Scheme, "https")) && parsed.Hostname() != "" && parsed.User == nil {
 		return rawURL, nil
 	}
 	return "", ErrInvalidFaviconURL
@@ -357,9 +358,6 @@ func normalizeEndpoints(serviceID string, endpoints []EndpointConfig, sampleInte
 		if endpoint.URL == "" {
 			return nil, errors.New("uptime: endpoint url is required")
 		}
-		if err := validateEndpointURL(endpoint.URL); err != nil {
-			return nil, err
-		}
 		if endpoint.Name == "" {
 			endpoint.Name = endpoint.ID
 		}
@@ -370,6 +368,11 @@ func normalizeEndpoints(serviceID string, endpoints []EndpointConfig, sampleInte
 		if !validHTTPMethod(endpoint.Method) {
 			return nil, errors.New("uptime: endpoint method is invalid")
 		}
+		endpointURL, err := normalizeEndpointURL(endpoint.URL, endpoint.Method)
+		if err != nil {
+			return nil, err
+		}
+		endpoint.URL = endpointURL
 		if endpoint.Interval == 0 {
 			endpoint.Interval = sampleInterval
 		}
@@ -394,18 +397,60 @@ func normalizeEndpoints(serviceID string, endpoints []EndpointConfig, sampleInte
 	return normalized, nil
 }
 
-func validateEndpointURL(rawURL string) error {
+// normalizeEndpointURL returns rawURL in a form that net/http turns into a valid
+// request-target (RFC 9112 Section 3.2).
+func normalizeEndpointURL(rawURL, method string) (string, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return errors.New("uptime: endpoint url is invalid")
+		return "", errors.New("uptime: endpoint url is invalid")
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return errors.New("uptime: endpoint url must use http or https")
+		return "", errors.New("uptime: endpoint url must use http or https")
 	}
-	if parsed.Host == "" {
-		return errors.New("uptime: endpoint url host is required")
+	if parsed.Hostname() == "" {
+		return "", errors.New("uptime: endpoint url host is required")
 	}
-	return nil
+	if method == http.MethodConnect {
+		// The target is only the host and port, and the port is never left out.
+		// net/http sends that form when the path is empty.
+		parsed.Path, parsed.RawPath = "", ""
+		if parsed.Port() == "" {
+			port := ":80"
+			if parsed.Scheme == "https" {
+				port = ":443"
+			}
+			parsed.Host = strings.TrimSuffix(parsed.Host, ":") + port
+		}
+		return parsed.String(), nil
+	}
+	// net/http sends the query, and brackets in the path, as they are.
+	if parsed.RawPath == "" {
+		parsed.RawPath = parsed.EscapedPath()
+	}
+	parsed.RawPath = escapeURLPart(parsed.RawPath)
+	parsed.RawQuery = escapeURLPart(parsed.RawQuery)
+	return parsed.String(), nil
+}
+
+// escapeURLPart percent-encodes what RFC 3986 does not allow in a path or query.
+func escapeURLPart(part string) string {
+	var out strings.Builder
+	for i := 0; i < len(part); i++ {
+		c := part[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9',
+			strings.IndexByte("-._~!$&'()*+,;=:@/?", c) >= 0,
+			c == '%' && i+2 < len(part) && isHexDigit(part[i+1]) && isHexDigit(part[i+2]):
+			out.WriteByte(c)
+		default:
+			fmt.Fprintf(&out, "%%%02X", c)
+		}
+	}
+	return out.String()
+}
+
+func isHexDigit(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
 }
 
 func validHTTPMethod(method string) bool {
