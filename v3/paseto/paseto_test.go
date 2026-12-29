@@ -754,6 +754,12 @@ func Test_checkTimeClaims(t *testing.T) {
 		{name: "malformed exp", payload: `{"exp":"soon"}`, want: ErrDataUnmarshal},
 		{name: "malformed nbf", payload: `{"nbf":42}`, want: ErrDataUnmarshal},
 		{name: "not an object", payload: `"just a string"`, want: ErrDataUnmarshal},
+		{name: "null payload", payload: `null`, want: ErrDataUnmarshal},
+		{name: "empty object", payload: `{}`, want: nil},
+		{name: "null exp", payload: `{"exp":null}`, want: ErrDataUnmarshal},
+		{name: "null nbf", payload: `{"nbf":null}`, want: ErrDataUnmarshal},
+		{name: "other case does not replace exp", payload: `{"exp":"2026-12-26T11:00:00Z","EXP":"2026-12-26T13:00:00Z"}`, want: ErrExpiredToken},
+		{name: "other case does not replace nbf", payload: `{"nbf":"2026-12-26T13:00:00Z","NBF":"2026-12-26T11:00:00Z"}`, want: ErrTokenNotYetValid},
 	}
 
 	for _, tt := range tests {

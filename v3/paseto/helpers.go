@@ -287,31 +287,28 @@ func checkEd25519PublicKey(pub []byte) error {
 }
 
 // checkTimeClaims refuses a payload whose registered exp claim has passed or
-// whose nbf claim is still ahead of now. PASETO encodes both as RFC 3339
-// strings. A claim that is absent is not checked.
+// whose nbf claim is still ahead of now. A claim that is absent is not checked.
 func checkTimeClaims(payload []byte, now time.Time) error {
-	var claims struct {
-		Expiration *string `json:"exp"`
-		NotBefore  *string `json:"nbf"`
-	}
-	if err := json.Unmarshal(payload, &claims); err != nil {
+	// A map, because a struct would also match `EXP` and let it replace `exp`.
+	var claims map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &claims); err != nil || claims == nil {
 		return ErrDataUnmarshal
 	}
 
-	if claims.Expiration != nil {
-		exp, err := time.Parse(time.RFC3339, *claims.Expiration)
+	if raw, ok := claims["exp"]; ok {
+		exp, err := parseTimeClaim(raw)
 		if err != nil {
-			return ErrDataUnmarshal
+			return err
 		}
 		if !now.Before(exp) {
 			return ErrExpiredToken
 		}
 	}
 
-	if claims.NotBefore != nil {
-		nbf, err := time.Parse(time.RFC3339, *claims.NotBefore)
+	if raw, ok := claims["nbf"]; ok {
+		nbf, err := parseTimeClaim(raw)
 		if err != nil {
-			return ErrDataUnmarshal
+			return err
 		}
 		if now.Before(nbf) {
 			return ErrTokenNotYetValid
@@ -319,4 +316,17 @@ func checkTimeClaims(payload []byte, now time.Time) error {
 	}
 
 	return nil
+}
+
+// parseTimeClaim parses a time claim, which PASETO encodes as an RFC 3339 string.
+func parseTimeClaim(raw json.RawMessage) (time.Time, error) {
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return time.Time{}, ErrDataUnmarshal
+	}
+	claim, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, ErrDataUnmarshal
+	}
+	return claim, nil
 }
