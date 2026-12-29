@@ -33,10 +33,10 @@ type StreamConfig[Deps, A any] struct {
 
 	// Deps resolves the dependencies of the agent for one request, for example from
 	// c.Locals. It runs before the body is read, and an error aborts the request
-	// through the Fiber error handler: return fiber.ErrUnauthorized to turn away a
-	// caller. c is valid until the run ends; do not keep it for longer. The handler
-	// can still turn the request away after Deps, for its body for example: OnClose
-	// is not called then.
+	// through the Fiber error handler: set WWW-Authenticate and return
+	// fiber.ErrUnauthorized to turn away a caller. c is valid until the run ends; do
+	// not keep it for longer. The handler can still turn the request away after Deps,
+	// for its body for example: OnClose is not called then.
 	//
 	// Optional. Default: the zero value of Deps
 	Deps func(c fiber.Ctx) (Deps, error)
