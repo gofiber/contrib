@@ -177,8 +177,8 @@ streaming.
 
 A response that carries no body on the wire records zero however much the
 handler wrote — a `HEAD`, any status RFC 9110 forbids a body on (`1xx`, `204`,
-`304`), or a handler that sets `c.Response().SkipBody` itself — because fasthttp
-drops the body and no payload bytes reach the client.
+`205`, `304`), or a handler that sets `c.Response().SkipBody` itself — because
+fasthttp or Fiber drops the body and no payload bytes reach the client.
 
 `http_requests_status_class_total` is convenience, not new information:
 `status_class` is a function of `status_code`, so

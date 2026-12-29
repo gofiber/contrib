@@ -1331,7 +1331,7 @@ func responseBodySize(contentLength int, p payload) (float64, bool) {
 	return float64(len(p.Body())), true
 }
 
-// bodyless reports whether fasthttp will drop the body the handler generated. It
+// bodyless reports whether fasthttp or Fiber will drop the body the handler generated. It
 // answers from the method and status because Response.SkipBody is set only after
 // the handler chain returns.
 func bodyless(method string, status int) bool {
@@ -1340,9 +1340,10 @@ func bodyless(method string, status int) bool {
 	}
 
 	// The set RFC 9110 forbids a body on, which fasthttp enforces in
-	// ResponseHeader.mustSkipContentLength.
+	// ResponseHeader.mustSkipContentLength, and Fiber for a 205 once the chain returns.
 	return (status >= 100 && status < 200) ||
 		status == fiber.StatusNoContent ||
+		status == fiber.StatusResetContent ||
 		status == fiber.StatusNotModified
 }
 
