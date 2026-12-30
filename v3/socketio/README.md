@@ -28,7 +28,6 @@ This middleware implements the full Engine.IO v4 / Socket.IO v5 wire protocol. H
 - **Closing handshake.** `Close` queues the SIO DISCONNECT packet and a Close frame behind the emits already pending, keeps reading until the peer's Close frame arrives (bounded by `CloseTimeout`), then closes the socket, so `socket.io-client` reports `io server disconnect` and does not reconnect. A client SIO DISCONNECT is answered the same way. Once `Close` has begun, packets from the peer, acks included, are no longer dispatched: WebSocket frames are still read until the peer's Close frame arrives, and a polling `POST` gets `400` with Engine.IO error code 1. Every tear-down releases the socket, including when a write is stalled on a peer that stopped reading.
 - **Two goroutines per connection.** The upgrade handler's goroutine runs the read loop and one goroutine serialises writes; polling sessions own no goroutine at all.
 - **Zero-copy inbound, SWAR outbound.** Inbound events are validated once and split into sub-slices of the frame they arrived in; outbound frames are built in a single pre-sized allocation with the SWAR JSON string encoder from `gofiber/utils`, and a broadcast builds each namespace's frame once for all its recipients.
-- **Coalesced writes.** On top of the websocket middleware's write coalescing, replies to a burst of pipelined client frames leave in one write.
 - **EIO 0x1E batched frames.** Multi-packet WebSocket frames separated by ASCII RS (`0x1E`) are parsed correctly, with a hard cap (`MaxBatchPackets`) to prevent slice-header amplification.
 - **Reserved-event-name guard.** User code cannot register or emit names reserved by the protocol (e.g. `connect`, `disconnect`).
 - **EIO version validation.** Handshakes that advertise an unsupported `EIO` version are rejected.
@@ -70,7 +69,7 @@ The hot paths avoid `encoding/json`'s reflection and copy nothing they do not ha
 | Broadcast to 1024 subscribers                     | 1.58 ms, 7192 allocs | 0.54 ms, 2009 allocs | -66% time     |
 | Connect: handshake and close                      | 119 µs, 143 allocs   | 140 µs, 155 allocs   | +17% time     |
 
-The connect path is the one that got slower; almost all of it is the websocket middleware's upgrade now running through `net/http`'s upgrader on a fasthttp hijack, which is what makes write coalescing possible, and the same shift appears when the previous socketio code is built against it.
+The connect path is the one that got slower; almost all of it was the websocket middleware's upgrade at that time. The numbers predate its move to `github.com/valyala/fasthttp/websocket`.
 
 ## Configuration
 
