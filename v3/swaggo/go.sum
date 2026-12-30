@@ -6,8 +6,8 @@ github.com/go-openapi/core/json v0.0.5 h1:vIrL93GKQgbyMBjgJw9skWs2uK0OTi3rFslPE4
 github.com/go-openapi/core/json v0.0.5/go.mod h1:iUgI9IOoocio57+WkMR3YKPVGcMYpjl9UsMRy33dUgU=
 github.com/go-openapi/go-yaml v0.1.0 h1:FUqolEKcMPrkKOAvs3J9Z8qRyroBxtMUzjJrGXVAmUA=
 github.com/go-openapi/go-yaml v0.1.0/go.mod h1:mXzaOvuSQKeA0ck2L0YO+tlGIwxX6ruuYKoWf/W0OKg=
-github.com/go-openapi/jsonpointer v1.0.5 h1:RTdqHggEKtuNqaO7PvlL85AMIz4wb1XpCsB0SX60KKc=
-github.com/go-openapi/jsonpointer v1.0.5/go.mod h1:SivQgDm+pN3uDCvVXQQil0IfApWrRXBZRBQJZaexDTc=
+github.com/go-openapi/jsonpointer v1.0.6 h1:psq1RPi7GUoToJkO+92LJhSKPDg44dLeoIvyUIqDyw0=
+github.com/go-openapi/jsonpointer v1.0.6/go.mod h1:SivQgDm+pN3uDCvVXQQil0IfApWrRXBZRBQJZaexDTc=
 github.com/go-openapi/jsonreference v1.0.5 h1:r190BnYvBkHLoBXLZYe/co6QWw3N/epRhX5k61kW7ik=
 github.com/go-openapi/jsonreference v1.0.5/go.mod h1:GCGu7KK7a0fchdTZxCQh+6AwUNwKzV2AHNsPhRCM7Cg=
 github.com/go-openapi/spec v1.0.5 h1:VNTFFFgEGUVbb/mQzDGdiV0e7pOqO4SybNsxm9lz8uE=
@@ -37,8 +37,8 @@ github.com/go-openapi/testify/v2 v2.9.1 h1:sbhEDmel9hAIuGkjuXpxxbdpZvRzaLmpN1YFe
 github.com/go-openapi/testify/v2 v2.9.1/go.mod h1:4gUN8jC+RqOE2qjW/vDmfyTvl5BCht4qL7oca0odrak=
 github.com/gofiber/fiber/v3 v3.8.0 h1:yzYnmhu7/aOzVTjFuVwd5F7zx8Wgbp5oI7iPEIRMq+M=
 github.com/gofiber/fiber/v3 v3.8.0/go.mod h1:JTJy+LkEI+vMWcys5zjLJPyfmgQ4ykVVcPpbMNIg+OY=
-github.com/gofiber/schema v1.11.4 h1:F1a+gCtrIFCKzLPG17fB9Dk8a8Vag5Ub3DSK6Afauf4=
-github.com/gofiber/schema v1.11.4/go.mod h1:ASG2TF6FMXQpbB295Zs79Tk8AVuMVq86OxRjJ14PKss=
+github.com/gofiber/schema v1.11.5 h1:HhPbIAA17BGANkvOpeEAjcbQCId2mxkx82NMFYVBMFs=
+github.com/gofiber/schema v1.11.5/go.mod h1:0BmodTM4V2EGMDwp3O/Ab8GNVYhhLkqb5vV2Mrn2ksw=
 github.com/gofiber/utils/v2 v2.7.0 h1:1wvZLDFWL3jtfLPiSqn0n2ALfGDmLB0P9r2CTHSYhtM=
 github.com/gofiber/utils/v2 v2.7.0/go.mod h1:wKmcShCOXz6llY7bzCEFV1D07Zs0pGF4AHdMxJD9hqU=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=

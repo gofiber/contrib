@@ -500,9 +500,12 @@ func TestEngineMiddlewareKeepsTheDecodedBodyBufferWithTheRequest(t *testing.T) {
 	sent := fasthttp.AppendGzipBytes(nil, []byte("hello"))
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
-		received := c.BodyRaw()
+		received, keep := c.BodyRaw(), c.Request().KeepBodyBuffer // which Fiber v3.9 sets itself
 		if err := c.Next(); err != nil {
 			return err
+		}
+		if c.Request().KeepBodyBuffer != keep {
+			t.Error("expected KeepBodyBuffer to be left as it was")
 		}
 		// Takes its body buffer from fasthttp's pool, like any request read meanwhile.
 		var other fasthttp.Request
@@ -528,9 +531,6 @@ func TestEngineMiddlewareKeepsTheDecodedBodyBufferWithTheRequest(t *testing.T) {
 		app.Handler()(&ctx)
 		if got := string(ctx.Response.Body()); got != "hello" {
 			t.Fatalf("expected the decoded body, got %q", got)
-		}
-		if ctx.Request.KeepBodyBuffer {
-			t.Fatal("expected KeepBodyBuffer to be left as it was")
 		}
 	}
 }
@@ -652,6 +652,22 @@ SecRule REQUEST_BODY "@contains attack" "id:1002,phase:2,deny,status:403,msg:'bo
 
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected status 413 for a streamed body beyond the body limit, got %d", resp.StatusCode)
+	}
+}
+
+func TestEngineMiddlewareAnswersMalformedRequestWithBadRequest(t *testing.T) {
+	engine, err := newTestEngine(t)
+	if err != nil {
+		t.Fatalf("expected engine to initialize, got error: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.URL.Opaque = "/a%"
+	resp := performRequest(t, newInstanceApp(engine, MiddlewareConfig{}), req)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected status %d, got %d", http.StatusBadRequest, resp.StatusCode)
 	}
 }
 

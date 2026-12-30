@@ -77,7 +77,8 @@ func New(conf ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		if c.Path() == fgProfPath {
+		// A profile is no tunnel, which is what a 2xx to CONNECT announces (RFC 9110, 9.3.6)
+		if c.Path() == fgProfPath && c.Method() != fiber.MethodConnect {
 			return fgprofHandler(c)
 		}
 		return c.Next()

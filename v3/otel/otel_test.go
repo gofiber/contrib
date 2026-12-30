@@ -662,6 +662,12 @@ func TestHasBasicAuth(t *testing.T) {
 			valid: true,
 		},
 		{
+			desc:  "several spaces after the scheme",
+			auth:  "Basic  dXNlcjpwYXNzd29yZA==",
+			user:  "user",
+			valid: true,
+		},
+		{
 			desc: "invalid header",
 			auth: "Bas",
 		},
@@ -1614,6 +1620,29 @@ func TestTraceResponseHeader(t *testing.T) {
 	assert.Equal(t, spans[0].SpanContext().TraceID().String(), resp.Header.Get("X-Trace-Id"))
 }
 
+// Field names are case-insensitive, so another spelling would be a second line of the same field.
+func TestTraceHeadersReplaceOtherSpellings(t *testing.T) {
+	t.Parallel()
+
+	app, sr := newTracedApp(t, fiber.Config{DisableHeaderNormalizing: true},
+		WithPropagators(propagation.TraceContext{}),
+		WithTraceResponseHeader("x-trace-id"),
+	)
+	app.Get("/proxied", func(c fiber.Ctx) error {
+		c.Set("Traceparent", "upstream")
+		c.Set("X-Trace-Id", "upstream")
+		return c.SendStatus(http.StatusNoContent)
+	})
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/proxied", nil))
+	require.NoError(t, err)
+
+	require.Len(t, sr.Ended(), 1)
+	sc := sr.Ended()[0].SpanContext()
+	assert.Equal(t, []string{"00-" + sc.TraceID().String() + "-" + sc.SpanID().String() + "-01"}, resp.Header.Values("traceparent"))
+	assert.Equal(t, []string{sc.TraceID().String()}, resp.Header.Values("x-trace-id"))
+}
+
 func TestTraceResponseHeaderDisabledByDefault(t *testing.T) {
 	sr := new(tracetest.SpanRecorder)
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
@@ -2190,7 +2219,8 @@ func TestInvalidUTF8RequestValuesAreReplaced(t *testing.T) {
 
 			// fasthttp decodes %ff in the path to the byte 0xff; the query keeps it encoded, so send it raw.
 			r := httptest.NewRequest(http.MethodGet, "/users/%ff?q=\xff", nil)
-			r.Host = "a\xffb"
+			// Fiber v3.9 refuses such a Host, but not one that a trusted proxy reports.
+			r.Header["X-Forwarded-Host"] = []string{"a\xffb"}
 			r.Header["User-Agent"] = []string{"agent\xff"}
 			r.Header["X-Request-Id"] = []string{"id\xff", "ok"}
 			// base64 of "\xff:x"
@@ -3255,6 +3285,9 @@ func TestMiddleware_SkipBodyResponseReportsNoBody(t *testing.T) {
 
 		return nil
 	})
+	app.Get("/reset", func(c fiber.Ctx) error {
+		return c.Status(http.StatusResetContent).Send(make([]byte, payloadSize))
+	})
 
 	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/stream", nil))
 	require.NoError(t, err)
@@ -3265,6 +3298,11 @@ func TestMiddleware_SkipBodyResponseReportsNoBody(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	require.NoError(t, resp.Body.Close())
 	require.Empty(t, body, "fasthttp must not write a body when SkipBody is set")
+
+	resp, err = app.Test(httptest.NewRequest(http.MethodGet, "/reset", nil))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusResetContent, resp.StatusCode)
+	require.Zero(t, resp.ContentLength, "Fiber must drop the body of a 205")
 
 	metrics := metricdata.ResourceMetrics{}
 	require.NoError(t, reader.Collect(context.Background(), &metrics))
@@ -3277,8 +3315,10 @@ func TestMiddleware_SkipBodyResponseReportsNoBody(t *testing.T) {
 
 			histogram, ok := m.Data.(metricdata.Histogram[int64])
 			require.True(t, ok)
-			require.Len(t, histogram.DataPoints, 1)
-			require.Zero(t, histogram.DataPoints[0].Sum, "skipped response reported a body it never sent")
+			require.Len(t, histogram.DataPoints, 2)
+			for _, point := range histogram.DataPoints {
+				require.Zero(t, point.Sum, "skipped response reported a body it never sent")
+			}
 
 			return
 		}

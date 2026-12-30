@@ -83,7 +83,7 @@ func defaultLangHandler(c fiber.Ctx, defaultLang string) string {
 	}
 	// The header picks the language from here on, also when it is absent.
 	c.Vary(varyAcceptLanguage...)
-	if lang := c.Get("Accept-Language"); lang != "" {
+	if lang := c.AcceptLanguage(); lang != "" {
 		return utils.CopyString(lang)
 	}
 

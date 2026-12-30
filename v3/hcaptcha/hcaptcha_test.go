@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -91,6 +92,48 @@ func TestHCaptchaDefaultValidation(t *testing.T) {
 		assert.Equal(t, fiber.StatusForbidden, res.StatusCode)
 		assert.Equal(t, "unable to check that you are not a robot", string(body))
 	})
+}
+
+// RFC 9110, section 15: only the 2xx class reports success, whatever the body says.
+func TestHCaptchaSiteVerifyStatusClass(t *testing.T) {
+	tests := []struct {
+		siteVerifyStatus int
+		wantStatus       int
+	}{
+		{siteVerifyStatus: 299, wantStatus: fiber.StatusOK},
+		{siteVerifyStatus: http.StatusFound, wantStatus: fiber.StatusForbidden},
+		{siteVerifyStatus: 471, wantStatus: fiber.StatusForbidden},
+		{siteVerifyStatus: http.StatusInternalServerError, wantStatus: fiber.StatusForbidden},
+	}
+
+	for _, tt := range tests {
+		t.Run(strconv.Itoa(tt.siteVerifyStatus), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.siteVerifyStatus)
+				_, err := w.Write([]byte(`{"success":true}`))
+				assert.NoError(t, err)
+			}))
+			defer server.Close()
+
+			app := fiber.New()
+			app.Get("/hcaptcha", New(Config{
+				SecretKey:     TestSecretKey,
+				SiteVerifyURL: server.URL,
+				ResponseKeyFunc: func(fiber.Ctx) (string, error) {
+					return TestResponseToken, nil
+				},
+			}), func(c fiber.Ctx) error {
+				return c.SendString("ok")
+			})
+
+			req := httptest.NewRequest(http.MethodGet, "/hcaptcha", nil)
+			res, err := app.Test(req, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+			require.NoError(t, err)
+			defer res.Body.Close()
+
+			assert.Equal(t, tt.wantStatus, res.StatusCode)
+		})
+	}
 }
 
 func TestHCaptchaTokenTooLong(t *testing.T) {

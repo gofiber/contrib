@@ -112,6 +112,28 @@ func TestNilPrincipalIsUnauthorized(t *testing.T) {
 		require.Zero(t, client.calls)
 	})
 
+	t.Run("default sends a challenge", func(t *testing.T) {
+		t.Parallel()
+		for existing, want := range map[string]string{
+			"":                   `Bearer realm="Restricted"`,
+			`Basic realm="apps"`: `Basic realm="apps"`,
+		} {
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				if existing != "" {
+					c.Set(fiber.HeaderWWWAuthenticate, existing)
+				}
+				return c.Next()
+			})
+			app.Use(New(Config{Client: &mockClient{}, Principal: anonymous, Resource: post}))
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+			require.Equal(t, []string{want}, resp.Header.Values(fiber.HeaderWWWAuthenticate))
+		}
+	})
+
 	t.Run("custom Unauthorized", func(t *testing.T) {
 		t.Parallel()
 		status, body, reached := serve(t, Config{

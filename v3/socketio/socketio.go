@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gofiber/contrib/v3/websocket"
 	"github.com/gofiber/fiber/v3"
@@ -191,6 +192,8 @@ var (
 	// array holds more elements than MaxEventArgs; an ACK array over the
 	// limit is dropped silently, like any other malformed ACK.
 	ErrTooManyArgs = errors.New("socketio: packet exceeds MaxEventArgs")
+
+	errInvalidUTF8 = errors.New("socketio: text message is not valid UTF-8")
 )
 
 // Tunable package-level knobs. Mutate them before calling New so each new
@@ -1090,6 +1093,10 @@ func (kws *Websocket) handshake() error {
 		}
 		return fmt.Errorf("socketio: read SIO CONNECT: %w", err)
 	}
+	if mType == TextMessage && !utf8.Valid(msg) {
+		kws.writeInvalidUTF8Close()
+		return errInvalidUTF8
+	}
 	if mType != TextMessage || len(msg) < 2 || msg[0] != eioMessage || msg[1] != sioConnect {
 		kws.rejectHandshake(nil, `{"message":"Expected SIO CONNECT"}`)
 		return fmt.Errorf("socketio: expected SIO CONNECT (40), got type=%d payload=%q", mType, msg)
@@ -1157,6 +1164,15 @@ func (kws *Websocket) rejectHandshake(namespace []byte, jsonMessage string) {
 			return
 		}
 	}
+}
+
+// writeInvalidUTF8Close sends the Close frame for a text message that is not
+// valid UTF-8. The library leaves that check to its caller, and RFC 6455
+// section 8.1 requires failing the connection: the caller must read no more.
+func (kws *Websocket) writeInvalidUTF8Close() {
+	_ = kws.Conn.WriteControl(CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseInvalidFramePayloadData, "invalid UTF-8"),
+		time.Now().Add(controlWriteTimeout))
 }
 
 // bindNamespace records the namespace and auth payload negotiated in the
@@ -2243,6 +2259,11 @@ func (kws *Websocket) read() {
 			// bytes go to listeners without a copy.
 			kws.fireEvent(EventMessage, msg, nil)
 		case TextMessage:
+			if !utf8.Valid(msg) {
+				kws.writeInvalidUTF8Close()
+				kws.disconnected(errInvalidUTF8)
+				return
+			}
 			if len(msg) > 0 {
 				kws.dispatchEIOFrame(msg)
 			}

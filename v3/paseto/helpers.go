@@ -34,6 +34,7 @@ const (
 
 var (
 	ErrExpiredToken         = errors.New("token has expired")
+	ErrTokenNotYetValid     = errors.New("token is not valid yet")
 	ErrMissingToken         = errors.New("missing PASETO token")
 	ErrDataUnmarshal        = errors.New("can't unmarshal token data to Payload type")
 	ErrUnsupportedPublicKey = errors.New("unsupported public key type for PASETO version")
@@ -283,4 +284,49 @@ func checkEd25519PublicKey(pub []byte) error {
 		return errors.New("small-order Ed25519 public key")
 	}
 	return nil
+}
+
+// checkTimeClaims refuses a payload whose registered exp claim has passed or
+// whose nbf claim is still ahead of now. A claim that is absent is not checked.
+func checkTimeClaims(payload []byte, now time.Time) error {
+	// A map, because a struct would also match `EXP` and let it replace `exp`.
+	var claims map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &claims); err != nil || claims == nil {
+		return ErrDataUnmarshal
+	}
+
+	if raw, ok := claims["exp"]; ok {
+		exp, err := parseTimeClaim(raw)
+		if err != nil {
+			return err
+		}
+		if !now.Before(exp) {
+			return ErrExpiredToken
+		}
+	}
+
+	if raw, ok := claims["nbf"]; ok {
+		nbf, err := parseTimeClaim(raw)
+		if err != nil {
+			return err
+		}
+		if now.Before(nbf) {
+			return ErrTokenNotYetValid
+		}
+	}
+
+	return nil
+}
+
+// parseTimeClaim parses a time claim, which PASETO encodes as an RFC 3339 string.
+func parseTimeClaim(raw json.RawMessage) (time.Time, error) {
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return time.Time{}, ErrDataUnmarshal
+	}
+	claim, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, ErrDataUnmarshal
+	}
+	return claim, nil
 }

@@ -367,7 +367,7 @@ func TestDefaultErrorStatusCodeHandler(t *testing.T) {
 		assert.Equal(t, http.StatusNotFound, statusCode)
 	})
 
-	t.Run("should return context status code when error is not fiber error", func(t *testing.T) {
+	t.Run("should return context status code when there is no error", func(t *testing.T) {
 		// given
 		app := fiber.New()
 
@@ -416,13 +416,13 @@ func TestDefaultErrorStatusCodeHandler(t *testing.T) {
 		}
 	})
 
-	t.Run("should return context status code when the fiber error is nil", func(t *testing.T) {
+	t.Run("should return 500 when the fiber error is nil", func(t *testing.T) {
 		// given
 		app := fiber.New()
 		app.Get("/", func(ctx fiber.Ctx) error {
 			ctx.Status(http.StatusTeapot)
 			var fiberErr *fiber.Error
-			assert.Equal(t, http.StatusTeapot, DefaultErrorStatusCodeHandler(ctx, fiberErr))
+			assert.Equal(t, http.StatusInternalServerError, DefaultErrorStatusCodeHandler(ctx, fiberErr))
 			return nil
 		})
 
@@ -645,4 +645,66 @@ func TestNoticedErrorOutlivesRequest(t *testing.T) {
 	var fiberErr *fiber.Error
 	assert.True(t, len(noticed) > 0 && errors.As(noticed[0].Error, &fiberErr))
 	assert.NotPanics(t, func() { _ = map[error]bool{noticed[0].Error: true} })
+}
+
+// newReportingApp returns an app whose GET / answers with handlerErr, and what New Relic got of it.
+func newReportingApp(t *testing.T, handlerErr error) (*fiber.App, *newrelic.ErrorInfo) {
+	t.Helper()
+
+	reported := new(newrelic.ErrorInfo)
+	nrApp, err := newrelic.NewApplication(
+		newrelic.ConfigAppName("test"),
+		newrelic.ConfigLicense("0123456789abcdef0123456789abcdef01234567"),
+		newrelic.ConfigEnabled(true),
+		func(cfg *newrelic.Config) { cfg.ServerlessMode.Enabled = true },
+		newrelic.ConfigSetErrorGroupCallbackFunction(func(info newrelic.ErrorInfo) string {
+			*reported = info
+			return ""
+		}),
+	)
+	assert.NoError(t, err)
+	t.Cleanup(func() { nrApp.Shutdown(0) })
+
+	app := fiber.New()
+	app.Use(New(Config{Application: nrApp}))
+	app.Get("/", func(fiber.Ctx) error { return handlerErr })
+
+	return app, reported
+}
+
+func TestReportedURLKeepsPort(t *testing.T) {
+	app, reported := newReportingApp(t, fiber.ErrForbidden)
+
+	for _, host := range []string{"example.com", "example.com:8080", "[::1]:8080"} {
+		r := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+		r.Host = host
+		_, err := app.Test(r)
+		assert.NoError(t, err)
+		assert.Equal(t, "http://"+host+"/", reported.GetRequestURI())
+	}
+}
+
+func TestReportedStatusOfPlainError(t *testing.T) {
+	app, reported := newReportingApp(t, errors.New("system error"))
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	assert.Equal(t, "500", reported.GetHttpResponseCode())
+}
+
+func TestNilPointerErrorDoesNotPanic(t *testing.T) {
+	for class, handlerErr := range map[string]error{
+		"*fiber.Error":     (*fiber.Error)(nil),
+		"*fiber.BindError": (*fiber.BindError)(nil), // its Unwrap panics too
+	} {
+		t.Run(class, func(t *testing.T) {
+			app, noticed := newReportingApp(t, handlerErr)
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+			assert.NoError(t, err)
+			assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+			assert.Equal(t, "500", noticed.GetHttpResponseCode())
+		})
+	}
 }

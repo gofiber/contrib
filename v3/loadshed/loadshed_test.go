@@ -266,13 +266,51 @@ func Test_Loadshed_CustomOnShedWithNilReturn(t *testing.T) {
 	}
 
 	app.Use(New(cfg))
-	app.Get("/", ReturnOK)
+	handlerRuns := 0
+	app.Get("/", func(c fiber.Ctx) error {
+		handlerRuns++
+		return ReturnOK(c)
+	})
 	t.Cleanup(criteria.Stop)
 	waitForSample(t, criteria)
 
 	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/", nil))
 	assert.Equal(t, nil, err)
 	assert.Equal(t, fiber.StatusOK, resp.StatusCode)
+	assert.Equal(t, 0, handlerRuns)
+}
+
+func Test_Loadshed_CustomOnShedWithNext(t *testing.T) {
+	app := fiber.New()
+
+	mockGetter := &MockCPUPercentGetter{MockedPercentage: []float64{96.0}}
+	criteria := &CPULoadCriteria{
+		LowerThreshold: 0.90,
+		UpperThreshold: 0.95,
+		Interval:       time.Second,
+		Getter:         mockGetter,
+	}
+	var cfg Config
+	cfg.Criteria = criteria
+
+	// OnShed lets the request through
+	cfg.OnShed = func(c fiber.Ctx) error {
+		return c.Next()
+	}
+
+	app.Use(New(cfg))
+	handlerRuns := 0
+	app.Get("/", func(c fiber.Ctx) error {
+		handlerRuns++
+		return ReturnOK(c)
+	})
+	t.Cleanup(criteria.Stop)
+	waitForSample(t, criteria)
+
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/", nil))
+	assert.Equal(t, nil, err)
+	assert.Equal(t, fiber.StatusOK, resp.StatusCode)
+	assert.Equal(t, 1, handlerRuns)
 }
 
 func Test_Loadshed_CustomOnShedWithCustomError(t *testing.T) {

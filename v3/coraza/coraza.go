@@ -373,9 +373,9 @@ func (e *Engine) inspectRequest(
 	stdReq, err := convertFiberToStdRequest(c)
 	if err != nil {
 		statusCode := http.StatusInternalServerError
-		// The adaptor refuses a streamed body beyond BodyLimit before Coraza could read it.
-		if errors.Is(err, fiber.ErrRequestEntityTooLarge) {
-			statusCode = http.StatusRequestEntityTooLarge
+		// The adaptor refuses a malformed request, or a streamed body beyond BodyLimit, with its status.
+		if fiberErr, ok := errors.AsType[*fiber.Error](err); ok {
+			statusCode = fiberErr.Code
 		}
 		return nil, &MiddlewareError{
 			StatusCode: statusCode,

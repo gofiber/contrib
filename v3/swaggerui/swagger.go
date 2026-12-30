@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -145,6 +146,8 @@ func New(config ...Config) fiber.Handler {
 		if cfg.CacheAge == 0 {
 			cfg.CacheAge = ConfigDefault.CacheAge
 		}
+		// max-age takes no negative number (RFC 9111 Section 1.2.2)
+		cfg.CacheAge = max(cfg.CacheAge, 0)
 	}
 
 	rawSpec := cfg.FileContent
@@ -183,43 +186,36 @@ func New(config ...Config) fiber.Handler {
 	}
 
 	// Generate URL path's for the middleware
-	specURL := path.Join(cfg.BasePath, cfg.FilePath)
+	specPath := path.Join(cfg.BasePath, cfg.FilePath)
 	swaggerUIPath := path.Join(cfg.BasePath, cfg.Path)
 	oauth2CallbackPath := path.Join(swaggerUIPath, "oauth2-callback")
 
+	// Browsers send these paths percent-encoded
+	specURL := escapePath(specPath)
+	swaggerUIURL := escapePath(swaggerUIPath)
+	oauth2CallbackURL := escapePath(oauth2CallbackPath)
+
 	// Serve the Swagger spec from memory
-	isYAML := !json.Valid(rawSpec)
-	swaggerSpecHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, ".yaml") || strings.HasSuffix(r.URL.Path, ".yml") ||
-			(isYAML && strings.HasSuffix(r.URL.Path, ".json")) {
-			w.Header().Set("Content-Type", "application/yaml")
-			w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", cfg.CacheAge))
-			_, err := w.Write(rawSpec)
-			if err != nil {
-				http.Error(w, "Error processing YAML Swagger Spec", http.StatusInternalServerError)
-				return
-			}
-		} else if strings.HasSuffix(r.URL.Path, ".json") {
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", cfg.CacheAge))
-			_, err := w.Write(rawSpec)
-			if err != nil {
-				http.Error(w, "Error processing JSON Swagger Spec", http.StatusInternalServerError)
-				return
-			}
-		} else {
-			http.NotFound(w, r)
+	contentType := "application/json"
+	if strings.HasSuffix(specPath, ".yaml") || strings.HasSuffix(specPath, ".yml") || !json.Valid(rawSpec) {
+		contentType = "application/yaml"
+	}
+	swaggerSpecHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", cfg.CacheAge))
+		if _, err := w.Write(rawSpec); err != nil {
+			http.Error(w, "Error processing Swagger Spec", http.StatusInternalServerError)
 		}
 	})
 
 	// Resolve the Swagger UI asset URLs
 	resolveAssetURLs(&cfg)
 
-	// Define UI Options
+	// Define UI Options. docui matches the decoded request path.
 	uiOpts := []docui.Option{
-		docui.WithUIBasePath(cfg.BasePath),
+		docui.WithUIBasePath(unescapePath(cfg.BasePath)),
 		docui.WithSpecURL(specURL),
-		docui.WithUIPath(cfg.Path),
+		docui.WithUIPath(unescapePath(cfg.Path)),
 		docui.WithUITitle(cfg.Title),
 	}
 	if cfg.SwaggerURL != "" {
@@ -230,15 +226,13 @@ func New(config ...Config) fiber.Handler {
 	}
 
 	swaggerOpts := docui.SwaggerUIOptions{
-		OAuth2CallbackURL: cfg.OAuth2CallbackURL,
+		OAuth2CallbackURL: cmp.Or(cfg.OAuth2CallbackURL, oauth2CallbackURL),
 		SwaggerPresetURL:  cfg.SwaggerPresetURL,
 		SwaggerStylesURL:  cfg.SwaggerStylesURL,
 		Favicon32:         cfg.Favicon32,
 		Favicon16:         cfg.Favicon16,
 	}
-	if swaggerOpts != (docui.SwaggerUIOptions{}) {
-		uiOpts = append(uiOpts, docui.WithSwaggerUIOptions(swaggerOpts))
-	}
+	uiOpts = append(uiOpts, docui.WithSwaggerUIOptions(swaggerOpts))
 
 	// Serve the page that completes an OAuth2 login, given its path alone:
 	// with the page's options, docui would match requests against an absolute
@@ -246,7 +240,7 @@ func New(config ...Config) fiber.Handler {
 	// The title stays out too, since docui renders this page with
 	// text/template.
 	oauth2CallbackHandler := docui.SwaggerUIOAuth2Callback(swaggerSpecHandler,
-		docui.WithSwaggerUIOptions(docui.SwaggerUIOptions{OAuth2CallbackURL: oauth2CallbackPath}),
+		docui.WithSwaggerUIOptions(docui.SwaggerUIOptions{OAuth2CallbackURL: unescapePath(oauth2CallbackPath)}),
 	)
 
 	// Create UI middleware
@@ -260,13 +254,45 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		// Only respond to requests to SwaggerUI, SpecURL (swagger.json) and the OAuth2 callback
-		if p := c.Path(); p != swaggerUIPath && p != specURL && p != oauth2CallbackPath {
+		switch c.Path() {
+		case swaggerUIPath, specPath, oauth2CallbackPath: // as configured
+		case swaggerUIURL, specURL, oauth2CallbackURL: // percent-encoded
+		default:
 			return c.Next()
 		}
 
 		// Pass Fiber context to handler
 		return middlewareHandler(c)
 	}
+}
+
+// escapePath percent-encodes the characters of p that a URL path cannot hold,
+// and a "%" that begins no escape. Escapes that p already has are kept.
+func escapePath(p string) string {
+	var b strings.Builder
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		escape := c <= ' ' || c >= 0x7f || strings.IndexByte("\"#<>?[\\]^`{|}", c) >= 0
+		if c == '%' {
+			_, err := url.PathUnescape(p[i:min(i+3, len(p))])
+			escape = err != nil
+		}
+		if escape {
+			fmt.Fprintf(&b, "%%%02X", c)
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// unescapePath returns p as the handlers see it in a request: decoded.
+func unescapePath(p string) string {
+	decoded, err := url.PathUnescape(escapePath(p))
+	if err != nil { // not reached: escapePath leaves only valid escapes
+		return p
+	}
+	return decoded
 }
 
 // resolveAssetURLs fills the asset URLs left empty with the matching file in

@@ -3249,7 +3249,7 @@ func TestMetricsErrorHandlingContinuesOnError(t *testing.T) {
 // bytes overstates egress for a cache-fronted app serving mostly 304s.
 func TestBodylessResponsesRecordNoPayload(t *testing.T) {
 	app := newAppWithMiddleware(Config{}, "")
-	for _, status := range []int{fiber.StatusContinue, fiber.StatusNoContent, fiber.StatusNotModified} {
+	for _, status := range []int{fiber.StatusContinue, fiber.StatusNoContent, fiber.StatusResetContent, fiber.StatusNotModified} {
 		app.Get("/"+strconv.Itoa(status), func(c fiber.Ctx) error {
 			return c.Status(status).SendString(strings.Repeat("b", 4096))
 		})
@@ -3258,7 +3258,7 @@ func TestBodylessResponsesRecordNoPayload(t *testing.T) {
 		return c.SendString(strings.Repeat("b", 4096))
 	})
 
-	for _, path := range []string{"/100", "/204", "/304", "/ok"} {
+	for _, path := range []string{"/100", "/204", "/205", "/304", "/ok"} {
 		get(t, app, path)
 	}
 
@@ -3266,7 +3266,7 @@ func TestBodylessResponsesRecordNoPayload(t *testing.T) {
 	for _, c := range []struct {
 		path   string
 		status string
-	}{{"/100", "100"}, {"/204", "204"}, {"/304", "304"}} {
+	}{{"/100", "100"}, {"/204", "204"}, {"/205", "205"}, {"/304", "304"}} {
 		series := `http_response_size_bytes_sum{method="GET",path="` + c.path + `",status_code="` + c.status + `"}`
 		if size := gaugeValue(t, metrics, series); size != 0 {
 			t.Fatalf("expected %s to record no payload, got %v", c.path, size)

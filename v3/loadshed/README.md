@@ -89,7 +89,7 @@ func main() {
       Getter:         &loadshed.DefaultCPUPercentGetter{},
     },
     OnShed: func(ctx fiber.Ctx) error {
-      if ctx.Method() == fiber.MethodGet {
+      if ctx.Method() == fiber.MethodGet || ctx.Method() == fiber.MethodHead {
         return ctx.
           Status(fiber.StatusTooManyRequests).
           Send([]byte{})
@@ -119,7 +119,7 @@ The LoadShed middleware in Fiber offers various configuration options to tailor 
 |:---------|:---------------------------|:--------------------------------------------------------|:------------------------|
 | Next     | `func(fiber.Ctx) bool`    | Function to skip this middleware when returned true.    | `nil`                   |
 | Criteria | `LoadCriteria`             | Interface for defining load shedding criteria.          | `&CPULoadCriteria{...}` |
-| OnShed   | `func(c fiber.Ctx) error` | Function to be executed if a request should be declined | `nil`                   |
+| OnShed   | `func(c fiber.Ctx) error` | Function to be executed if a request should be declined. Its result is the answer: returning `nil` without writing to the response sends an empty 200. Return `c.Next()` to let the request through. | `nil`                   |
 
 ## LoadCriteria
 

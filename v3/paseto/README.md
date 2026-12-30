@@ -13,6 +13,7 @@ PASETO returns a Web Token (PASETO) auth middleware supporting PASETO v2, v3, an
 - For valid token, it sets the payload data in Ctx.Locals (and in the underlying `context.Context` when `PassLocalsToContext` is enabled) and calls next handler.
 - For invalid token, it returns "401 - Unauthorized" error.
 - For missing token, it returns "400 - BadRequest" error.
+- Both carry a `WWW-Authenticate` challenge, such as `Bearer realm="Restricted", error="invalid_token"`. It is set before `ErrorHandler` runs, which can replace it. An `ErrorHandler` that lets the request through or redirects has to remove it if that response should not carry it.
 
 
 **Compatible with Fiber v3.**
@@ -48,6 +49,7 @@ pasetoware.CreateTokenWithVersion(key []byte, dataInfo string, duration time.Dur
 | SuccessHandler | `func(fiber.Ctx) error`        | SuccessHandler defines a function which is executed for a valid token.                                                                                                                                                                        | `c.Next()`                 |
 | ErrorHandler   | `func(fiber.Ctx, error) error` | ErrorHandler defines a function which is executed for an invalid token.                                                                                                                                                                       | `401 Invalid or expired PASETO` |
 | Validate       | `PayloadValidator`             | Defines a function to validate if payload is valid. Optional when the token is created with `CreateToken` or `CreateTokenWithVersion`. If created another way, this function must be provided. The middleware only decrypts or verifies the token before calling it, so a custom function must check the expiry (and `nbf`, audience or subject where used) itself; otherwise an expired token is accepted. The default checks `exp`, `nbf`, `iat`, subject and audience. | `nil`                      |
+| CheckTimeClaims | `bool` | Checks the payload's registered `exp` and `nbf` claims before calling `Validate`, so expired or not-yet-valid tokens are refused with a custom validator too. Absent claims are not checked; the payload must be a JSON object. A custom field such as `expiresAt` is not a registered claim and is still the validator's job. | `false` |
 | SymmetricKey   | `[]byte`                       | 32-byte secret key to decrypt local tokens (`Version2`, `Version3`, or `Version4`). Cannot be combined with `PublicKey` or `PrivateKey`.                                                                                                      | `nil`                      |
 | PrivateKey     | `ed25519.PrivateKey`           | Required alongside `PublicKey` when validating `Version2` public tokens. Not required for `Version3` or `Version4` middleware verification.                                                                                                   | `nil`                      |
 | PublicKey      | `crypto.PublicKey`             | Public key to verify public tokens. Accepted types: `Version2`: `ed25519.PublicKey` (with `PrivateKey`); `Version3`: `*ecdsa.PublicKey` / `ecdsa.PublicKey` (P-384) or `paseto.V3AsymmetricPublicKey`; `Version4`: `ed25519.PublicKey` / `*ed25519.PublicKey` or `paseto.V4AsymmetricPublicKey`. Other types and invalid Ed25519 keys (wrong length, not a valid point, or small order) make `New` panic. | `nil`                      |
@@ -164,9 +166,9 @@ func login(c fiber.Ctx) error {
     user := c.FormValue("user")
     pass := c.FormValue("pass")
 
-    // Throws Unauthorized error
+    // Throws Forbidden error
     if user != "john" || pass != "doe" {
-        return c.SendStatus(fiber.StatusUnauthorized)
+        return c.SendStatus(fiber.StatusForbidden)
     }
 
     // Create token and encrypt it
@@ -334,9 +336,9 @@ func login(c fiber.Ctx) error {
     user := c.FormValue("user")
     pass := c.FormValue("pass")
 
-    // Throws Unauthorized error
+    // Throws Forbidden error
     if user != "john" || pass != "doe" {
-        return c.SendStatus(fiber.StatusUnauthorized)
+        return c.SendStatus(fiber.StatusForbidden)
     }
 
     // Create the payload
@@ -483,9 +485,9 @@ func login(c fiber.Ctx) error {
     user := c.FormValue("user")
     pass := c.FormValue("pass")
 
-    // Throws Unauthorized error
+    // Throws Forbidden error
     if user != "john" || pass != "doe" {
-        return c.SendStatus(fiber.StatusUnauthorized)
+        return c.SendStatus(fiber.StatusForbidden)
     }
 
     // Create token and sign it

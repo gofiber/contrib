@@ -38,7 +38,7 @@ type RunConfig[Deps, Output any] struct {
 
 	// Deps resolves the dependencies of the agent for one request, for example from
 	// c.Locals. It runs before the body is read, and an error is returned as it is:
-	// return fiber.ErrUnauthorized to turn away a caller.
+	// set WWW-Authenticate and return fiber.ErrUnauthorized to turn away a caller.
 	//
 	// Optional. Default: the zero value of Deps
 	Deps func(c fiber.Ctx) (Deps, error)
@@ -351,7 +351,10 @@ func (l requestLimits) allowsContentType(contentType string) bool {
 			return true
 		}
 	}
-	mediaType, _, err := mime.ParseMediaType(contentType)
+	// Not the parameters, which do not change the media type: mime rejects empty and
+	// repeated ones, which RFC 9110 Section 5.6.6 allows.
+	essence, _, _ := strings.Cut(contentType, ";")
+	mediaType, _, err := mime.ParseMediaType(essence)
 	if err != nil {
 		return false
 	}
@@ -372,9 +375,11 @@ func (l requestLimits) check(c fiber.Ctx) error {
 	// Every header line counts, however the peer spelled the name: GetAll compares it
 	// without regard to case, which the header of fasthttp does not with
 	// DisableHeaderNormalizing, and it leaves out the empty lines.
-	for _, encoding := range c.GetAll(fiber.HeaderContentEncoding) {
-		if !utils.EqualFold(encoding, fiber.StrIdentity) {
-			return fiber.NewError(fiber.StatusUnsupportedMediaType, "unsupported content encoding")
+	for _, line := range c.GetAll(fiber.HeaderContentEncoding) {
+		for encoding := range utils.SplitTrimSeq(line, ',') {
+			if !utils.EqualFold(encoding, fiber.StrIdentity) {
+				return fiber.NewError(fiber.StatusUnsupportedMediaType, "unsupported content encoding")
+			}
 		}
 	}
 	return nil

@@ -166,13 +166,17 @@ func buildSIOAck(namespace []byte, ackID uint64, args [][]byte) []byte {
 }
 
 // appendJSONArg appends one emit argument: valid JSON is copied verbatim,
-// anything else is encoded as a JSON string (byte-identical to
+// except that invalid UTF-8, which json.Valid accepts inside strings, becomes
+// U+FFFD (RFC 6455 section 5.6, RFC 8259 section 8.1). Anything else is encoded as a JSON string (byte-identical to
 // encoding/json.Marshal of the same text, HTML escaping included) using the
 // SWAR encoder from gofiber/utils. Plain text is recognised by its first
 // byte before json.Valid runs, which would otherwise allocate a syntax
 // error for every raw-text argument.
 func appendJSONArg(buf, data []byte) []byte {
 	if mayBeJSON(data) && json.Valid(data) {
+		if !utf8.Valid(data) {
+			data = bytes.ToValidUTF8(data, []byte("\uFFFD"))
+		}
 		return append(buf, data...)
 	}
 	return utils.AppendJSONString(buf, data)

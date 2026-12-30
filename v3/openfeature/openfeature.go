@@ -16,7 +16,7 @@ import (
 // not export it, so keySpy catches it during a lookup.
 var sdkKey = func() any {
 	spy := keySpy{Context: context.Background()}
-	openfeature.TransactionContext(&spy)
+	openfeature.EvaluationContextFromContext(&spy)
 	return spy.key
 }()
 
@@ -44,8 +44,8 @@ func New(config Config) fiber.Handler {
 			return c.Next()
 		}
 
-		evalCtx := extend(openfeature.TransactionContext(c.Context()), config.EvaluationContext(c))
-		ctx := openfeature.WithTransactionContext(c.Context(), evalCtx)
+		evalCtx := extend(openfeature.EvaluationContextFromContext(c.Context()), config.EvaluationContext(c))
+		ctx := openfeature.ContextWithEvaluationContext(c.Context(), evalCtx)
 		c.SetContext(ctx)
 		// c is a context.Context too, but it does not look into c.Context(). Without this line, a
 		// check that gets c by mistake would leave out the user and report no error.

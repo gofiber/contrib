@@ -384,16 +384,26 @@ func (m *middleware) setTraceHeaders(c fiber.Ctx, ctx context.Context, r *reques
 		return
 	}
 
+	header := &c.Response().Header
+	folding := m.appSettings(c.App()).disableHeaderNormalizing
+
 	if m.TraceResponseHeader != "" {
 		if traceID := r.span.SpanContext().TraceID(); traceID.IsValid() {
 			var encoded [2 * len(traceID)]byte
 			hex.Encode(encoded[:], traceID[:])
-			c.Response().Header.SetBytesV(m.TraceResponseHeader, encoded[:])
+			if folding {
+				deleteOtherSpellings(header, m.TraceResponseHeader)
+			}
+			header.SetBytesV(m.TraceResponseHeader, encoded[:])
 		}
 	}
 
 	// Propagate tracing context as headers in outbound response
-	m.ResponsePropagators.Inject(ctx, (*responseCarrier)(&c.Response().Header))
+	var carrier propagation.TextMapCarrier = (*responseCarrier)(header)
+	if folding {
+		carrier = foldingResponseCarrier{(*responseCarrier)(header)}
+	}
+	m.ResponsePropagators.Inject(ctx, carrier)
 }
 
 // end finishes the request's telemetry, on a panic too, which it does not recover.

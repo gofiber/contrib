@@ -32,7 +32,9 @@ type Config struct {
 	Lookup func(fiber.Ctx) string
 
 	// Unauthorized defines the response body for unauthorized responses.
-	// Optional. Default: func(c fiber.Ctx) error { return c.SendStatus(401) }
+	// A custom handler that answers 401 should send its own WWW-Authenticate challenge.
+	// Optional. Default: 401 with `WWW-Authenticate: Bearer realm="Restricted"`,
+	// unless the response already has a challenge.
 	Unauthorized fiber.Handler
 
 	// Forbidden defines the response body for forbidden responses.
@@ -44,8 +46,14 @@ var ConfigDefault = Config{
 	ModelFilePath: "./model.conf",
 	PolicyAdapter: fileadapter.NewAdapter("./policy.csv"),
 	Lookup:        func(c fiber.Ctx) string { return "" },
-	Unauthorized:  func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusUnauthorized) },
-	Forbidden:     func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusForbidden) },
+	Unauthorized: func(c fiber.Ctx) error {
+		// RFC 9110 section 15.5.2: a 401 response MUST carry a challenge.
+		if len(c.Response().Header.Peek(fiber.HeaderWWWAuthenticate)) == 0 {
+			c.Set(fiber.HeaderWWWAuthenticate, `Bearer realm="Restricted"`)
+		}
+		return c.SendStatus(fiber.StatusUnauthorized)
+	},
+	Forbidden: func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusForbidden) },
 }
 
 // Helper function to set default values

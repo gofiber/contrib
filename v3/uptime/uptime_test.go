@@ -249,6 +249,20 @@ func TestConfigValidation(t *testing.T) {
 			},
 		},
 		{
+			name: "endpoint url host empty",
+			config: Config{
+				Endpoints: []EndpointConfig{{ID: "api", URL: "http://:8080/health"}},
+			},
+		},
+		{
+			name:    "favicon url host empty",
+			wantErr: ErrInvalidFaviconURL,
+			config: Config{
+				ServiceID: "api",
+				UI:        UIConfig{FaviconURL: "https://:443/favicon.svg"},
+			},
+		},
+		{
 			name: "endpoint interval too small",
 			config: Config{
 				Endpoints: []EndpointConfig{{ID: "health", URL: "https://example.com/health", Interval: time.Millisecond}},
@@ -1319,6 +1333,59 @@ func TestEndpointProbeWritesHeartbeatOnExpectedStatus(t *testing.T) {
 	requireLen(t, status.Services, 1)
 	requireEqual(t, "health", status.Services[0].ID)
 	requireEqual(t, statusUp, status.Services[0].CurrentStatus)
+}
+
+func TestEndpointProbeRequestTarget(t *testing.T) {
+	tests := []struct {
+		name, method, url, wantTarget, wantHost string
+	}{
+		{"plain", "GET", "http://example.com?q=a%20b&r=1/?:@#top", "/?q=a%20b&r=1/?:@", "example.com"},
+		{"query", "GET", "http://example.com/?q=a b&r[]=é&s=100%", "/?q=a%20b&r%5B%5D=%C3%A9&s=100%25", "example.com"},
+		{"path", "GET", "http://example.com/a[1]/b%2Fc", "/a%5B1%5D/b%2Fc", "example.com"},
+		{"connect", "CONNECT", "http://example.com/health?q=1", "example.com:80", "example.com:80"},
+		{"connect https", "CONNECT", "https://example.com", "example.com:443", "example.com:443"},
+		{"connect ipv6", "CONNECT", "http://[::1]/", "[::1]:80", "[::1]:80"},
+		{"connect port", "CONNECT", "http://example.com:3128/", "example.com:3128", "example.com:3128"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoints, err := normalizeEndpoints("", []EndpointConfig{{ID: "api", Method: tt.method, URL: tt.url}}, time.Second)
+			requireNoError(t, err)
+			var wire bytes.Buffer
+			up := &runtime{httpClient: &http.Client{Transport: probeResultTransport(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, req.Write(&wire)
+			})}}
+			requireEqual(t, true, up.probeEndpoint(t.Context(), newEndpointProbe(endpoints[0])))
+			requireContains(t, wire.String(), tt.method+" "+tt.wantTarget+" HTTP/1.1\r\nHost: "+tt.wantHost+"\r\n")
+		})
+	}
+}
+
+func TestConfigEndpointHeaders(t *testing.T) {
+	tests := []struct {
+		name, method, url string
+		headers           map[string]string
+		valid             bool
+	}{
+		{"expect", "POST", "http://example.com", map[string]string{"expect": "100-Continue"}, false},
+		{"te", "GET", "http://example.com", map[string]string{"te": "trailers", "Connection": "close"}, false},
+		{"te with connection", "GET", "http://example.com", map[string]string{"TE": "trailers", "connection": "close, te"}, true},
+		{"te over https", "GET", "https://example.com", map[string]string{"TE": "trailers"}, true},
+		{"upgrade", "GET", "https://example.com", map[string]string{"Upgrade": "websocket"}, false},
+		{"upgrade with connection", "GET", "http://example.com", map[string]string{"Upgrade": "websocket", "Connection": "Upgrade"}, true},
+		{"trace with userinfo", "TRACE", "http://user:pass@example.com", nil, false},
+		{"trace with authorization", "TRACE", "http://example.com", map[string]string{"authorization": "Bearer x"}, false},
+		{"trace with proxy authorization", "TRACE", "http://example.com", map[string]string{"Proxy-Authorization": "Basic x"}, false},
+		{"trace with cookie", "TRACE", "http://example.com", map[string]string{"Cookie": "a=b"}, false},
+		{"trace", "TRACE", "http://example.com", map[string]string{"X-Probe": "uptime"}, true},
+		{"credentials", "GET", "http://user:pass@example.com", map[string]string{"Cookie": "a=b"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := normalizeEndpoints("", []EndpointConfig{{ID: "api", Method: tt.method, URL: tt.url, Headers: tt.headers}}, time.Second)
+			requireEqual(t, tt.valid, err == nil)
+		})
+	}
 }
 
 func TestEndpointProbeDoesNotFollowRedirects(t *testing.T) {

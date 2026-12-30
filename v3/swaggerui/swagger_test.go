@@ -270,6 +270,18 @@ func TestNew(t *testing.T) {
 	})
 }
 
+func TestNegativeCacheAge(t *testing.T) {
+	for _, spec := range [][]byte{swaggerJSON, swaggerYAML} {
+		app := fiber.New()
+		app.Use(New(Config{FileContent: spec, CacheAge: -1}))
+
+		resp := performRequest("GET", "/swagger.json", app)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "public, max-age=0", resp.Header.Get("Cache-Control"))
+	}
+}
+
 func TestNewWithFileContent(t *testing.T) {
 	t.Run("YAML with the default spec path", func(t *testing.T) {
 		app := fiber.New()
@@ -524,6 +536,57 @@ func TestNewWithFileContent(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 200, w6.StatusCode)
 		require.Equal(t, "success", string(bodyBytes))
+	})
+}
+
+func TestSpecWithoutKnownExtension(t *testing.T) {
+	for contentType, spec := range map[string][]byte{"application/json": swaggerJSON, "application/yaml": swaggerYAML} {
+		app := fiber.New()
+		app.Use(New(Config{FilePath: "openapi", FileContent: spec}))
+
+		resp := performRequest("GET", "/openapi", app)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, contentType, resp.Header.Get("Content-Type"))
+		require.Equal(t, spec, body)
+	}
+}
+
+func TestPathsThatNeedEscaping(t *testing.T) {
+	for _, unescapePath := range []bool{false, true} {
+		app := fiber.New(fiber.Config{UnescapePath: unescapePath})
+		app.Use(New(Config{
+			BasePath:    "/my api",
+			Path:        "döcs|#1",
+			FilePath:    "100% spec[1]?.json",
+			FileContent: swaggerJSON,
+			Template:    "{{ .SpecURL }} {{ .OAuth2CallbackURL }}",
+		}))
+
+		status, page := getBody(t, app, "/my%20api/d%C3%B6cs%7C%231")
+		require.Equal(t, fiber.StatusOK, status)
+		require.Equal(t, "/my%20api/100%25%20spec%5B1%5D%3F.json /my%20api/d%C3%B6cs%7C%231/oauth2-callback", page)
+
+		specURL, callbackURL, _ := strings.Cut(page, " ")
+		status, spec := getBody(t, app, specURL)
+		require.Equal(t, fiber.StatusOK, status)
+		require.Equal(t, string(swaggerJSON), spec)
+
+		status, callback := getBody(t, app, callbackURL)
+		require.Equal(t, fiber.StatusOK, status)
+		require.Contains(t, callback, "swaggerUIRedirectOauth2")
+	}
+
+	t.Run("Escapes in the config are kept", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(New(Config{FilePath: "my%20spec.json", FileContent: swaggerJSON}))
+
+		_, page := getBody(t, app, "/docs")
+		require.Contains(t, page, `url: '\/my%20spec.json'`)
+		status, _ := getBody(t, app, "/my%20spec.json")
+		require.Equal(t, fiber.StatusOK, status)
 	})
 }
 

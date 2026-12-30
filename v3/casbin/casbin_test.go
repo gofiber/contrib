@@ -831,3 +831,52 @@ func Test_NewWithoutConfigUsesDefaultFiles(t *testing.T) {
 		t.Errorf("bob blog:create: got %v, %v - expected false, nil", ok, err)
 	}
 }
+
+func Test_DefaultUnauthorizedChallenge(t *testing.T) {
+	enf, err := setup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	authz := New(Config{Enforcer: enf})
+
+	testCases := []struct {
+		desc     string
+		existing string
+		want     string
+	}{
+		{desc: "adds a challenge", want: `Bearer realm="Restricted"`},
+		{desc: "keeps an existing challenge", existing: `Basic realm="app"`, want: `Basic realm="app"`},
+	}
+
+	for _, tC := range testCases {
+		t.Run(tC.desc, func(t *testing.T) {
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				if tC.existing != "" {
+					c.Set(fiber.HeaderWWWAuthenticate, tC.existing)
+				}
+				return c.Next()
+			})
+			app.Get("/blog", authz.RoutePermission(), func(c fiber.Ctx) error {
+				return c.SendStatus(fiber.StatusOK)
+			})
+
+			req, err := http.NewRequest(fiber.MethodGet, "/blog", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != fiber.StatusUnauthorized {
+				t.Errorf("StatusCode: got %v - expected %v", resp.StatusCode, fiber.StatusUnauthorized)
+			}
+			if got := resp.Header.Values(fiber.HeaderWWWAuthenticate); len(got) != 1 || got[0] != tC.want {
+				t.Errorf("WWW-Authenticate: got %q - expected %q", got, tC.want)
+			}
+		})
+	}
+}

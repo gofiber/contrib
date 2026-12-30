@@ -37,8 +37,20 @@ type Config struct {
 	//
 	// The middleware only decrypts or verifies the token before calling
 	// Validate; it checks no time claims. A custom Validate must reject
-	// expired tokens itself, otherwise they are accepted.
+	// expired tokens itself, otherwise they are accepted, unless
+	// CheckTimeClaims is set.
 	Validate PayloadValidator
+
+	// CheckTimeClaims makes the middleware check the registered `exp` and
+	// `nbf` claims of the payload before it calls Validate, whatever the
+	// validator. A token whose `exp` has passed is refused with
+	// ErrExpiredToken, and one whose `nbf` is still ahead with
+	// ErrTokenNotYetValid. A claim that is absent is not checked. The payload
+	// must then be a JSON object, and a malformed `exp` or `nbf` is refused
+	// with ErrDataUnmarshal.
+	//
+	// Optional. Default: false
+	CheckTimeClaims bool
 
 	// SymmetricKey to validate local tokens.
 	// If it's set the middleware will use local tokens
@@ -88,12 +100,26 @@ var ConfigDefault = Config{
 }
 
 func defaultErrorHandler(c fiber.Ctx, err error) error {
-	// default to badRequest if error is ErrMissingToken or any paseto decryption error
-	errorStatus := fiber.StatusBadRequest
-	if errors.Is(err, ErrDataUnmarshal) || errors.Is(err, ErrExpiredToken) {
-		errorStatus = fiber.StatusUnauthorized
+	// RFC 6750 Section 3.1: a token that fails for any reason is a 401
+	errorStatus := fiber.StatusUnauthorized
+	if errors.Is(err, ErrMissingToken) {
+		errorStatus = fiber.StatusBadRequest
 	}
 	return c.Status(errorStatus).SendString(err.Error())
+}
+
+// authChallenge returns the WWW-Authenticate challenge RFC 9110 Section 15.5.2 and
+// RFC 6750 Section 3 require, for the first scheme the extractor accepts or Bearer.
+func authChallenge(e extractors.Extractor) string {
+	scheme := "Bearer"
+	e.Walk(func(candidate extractors.Extractor) bool {
+		if candidate.AuthScheme == "" {
+			return true
+		}
+		scheme = candidate.AuthScheme
+		return false
+	})
+	return scheme + ` realm="Restricted"`
 }
 
 func defaultValidateFunc(data []byte) (any, error) {

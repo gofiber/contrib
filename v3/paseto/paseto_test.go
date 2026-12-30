@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
@@ -650,4 +651,180 @@ func Test_PASETO_FromContext_PassLocalsToContext(t *testing.T) {
 	resp, err := app.Test(request)
 	assert.NoError(t, err)
 	assert.Equal(t, fiber.StatusOK, resp.StatusCode)
+}
+
+func Test_PASETO_CheckTimeClaims(t *testing.T) {
+	key := []byte(symmetricKey)
+	// acceptAll ignores the time claims, as a custom Validate often does.
+	acceptAll := func(decrypted []byte) (any, error) {
+		return string(decrypted), nil
+	}
+	claimsToken := func(claims map[string]string) func() (string, error) {
+		return func() (string, error) {
+			return pasetoObject.Encrypt(key, claims, nil)
+		}
+	}
+	rfc3339 := func(d time.Duration) string {
+		return time.Now().Add(d).UTC().Format(time.RFC3339)
+	}
+
+	tests := []struct {
+		name  string
+		check bool
+		token func() (string, error)
+		want  int
+	}{
+		{
+			name:  "valid CreateToken token",
+			check: true,
+			token: func() (string, error) { return CreateToken(key, testMessage, time.Hour, PurposeLocal) },
+			want:  fiber.StatusOK,
+		},
+		{
+			name:  "expired CreateToken token",
+			check: true,
+			token: func() (string, error) { return CreateToken(key, testMessage, -time.Hour, PurposeLocal) },
+			want:  fiber.StatusUnauthorized,
+		},
+		{
+			name:  "expired token accepted when the option is off",
+			check: false,
+			token: func() (string, error) { return CreateToken(key, testMessage, -time.Hour, PurposeLocal) },
+			want:  fiber.StatusOK,
+		},
+		{
+			name:  "nbf in the future",
+			check: true,
+			token: claimsToken(map[string]string{"exp": rfc3339(2 * time.Hour), "nbf": rfc3339(time.Hour)}),
+			want:  fiber.StatusUnauthorized,
+		},
+		{
+			name:  "nbf in the past",
+			check: true,
+			token: claimsToken(map[string]string{"exp": rfc3339(time.Hour), "nbf": rfc3339(-time.Hour)}),
+			want:  fiber.StatusOK,
+		},
+		{
+			name:  "no time claims",
+			check: true,
+			token: claimsToken(map[string]string{"data": testMessage}),
+			want:  fiber.StatusOK,
+		},
+		{
+			name:  "malformed exp",
+			check: true,
+			token: claimsToken(map[string]string{"exp": "tomorrow"}),
+			want:  fiber.StatusUnauthorized,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := fiber.New()
+			app.Use(New(Config{SymmetricKey: key, Validate: acceptAll, CheckTimeClaims: tt.check}))
+			app.Get("/", func(ctx fiber.Ctx) error {
+				return ctx.SendStatus(fiber.StatusOK)
+			})
+
+			token, err := tt.token()
+			assert.NoError(t, err)
+			request := httptest.NewRequest("GET", "/", nil)
+			request.Header.Set(fiber.HeaderAuthorization, "Bearer "+token)
+			resp, err := app.Test(request)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, resp.StatusCode)
+			if tt.want == fiber.StatusUnauthorized {
+				assert.Contains(t, resp.Header.Get(fiber.HeaderWWWAuthenticate), `error="invalid_token"`)
+			}
+		})
+	}
+}
+
+func Test_checkTimeClaims(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name    string
+		payload string
+		want    error
+	}{
+		{name: "no claims", payload: `{"data":"x"}`, want: nil},
+		{name: "exp ahead", payload: `{"exp":"2026-12-26T13:00:00Z"}`, want: nil},
+		{name: "exp passed", payload: `{"exp":"2026-12-26T11:00:00Z"}`, want: ErrExpiredToken},
+		{name: "exp now", payload: `{"exp":"2026-12-26T12:00:00Z"}`, want: ErrExpiredToken},
+		{name: "exp with offset", payload: `{"exp":"2026-12-26T17:00:00+05:30"}`, want: ErrExpiredToken},
+		{name: "nbf ahead", payload: `{"nbf":"2026-12-26T12:00:01Z"}`, want: ErrTokenNotYetValid},
+		{name: "nbf now", payload: `{"nbf":"2026-12-26T12:00:00Z"}`, want: nil},
+		{name: "malformed exp", payload: `{"exp":"soon"}`, want: ErrDataUnmarshal},
+		{name: "malformed nbf", payload: `{"nbf":42}`, want: ErrDataUnmarshal},
+		{name: "not an object", payload: `"just a string"`, want: ErrDataUnmarshal},
+		{name: "null payload", payload: `null`, want: ErrDataUnmarshal},
+		{name: "empty object", payload: `{}`, want: nil},
+		{name: "null exp", payload: `{"exp":null}`, want: ErrDataUnmarshal},
+		{name: "null nbf", payload: `{"nbf":null}`, want: ErrDataUnmarshal},
+		{name: "other case does not replace exp", payload: `{"exp":"2026-12-26T11:00:00Z","EXP":"2026-12-26T13:00:00Z"}`, want: ErrExpiredToken},
+		{name: "other case does not replace nbf", payload: `{"nbf":"2026-12-26T13:00:00Z","NBF":"2026-12-26T11:00:00Z"}`, want: ErrTokenNotYetValid},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkTimeClaims([]byte(tt.payload), now)
+			if tt.want == nil {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorIs(t, err, tt.want)
+		})
+	}
+}
+
+// RFC 9110 Section 15.5.2 and RFC 6750 Section 3: a rejection carries a challenge.
+func Test_PASETO_Challenge(t *testing.T) {
+	const missing, invalid = `Bearer realm="Restricted"`, `Bearer realm="Restricted", error="invalid_token"`
+
+	expired, err := CreateToken([]byte(symmetricKey), testMessage, -time.Hour, PurposeLocal)
+	require.NoError(t, err)
+	otherKey, err := CreateToken([]byte("another-symmetric-key-of-32-byte"), testMessage, time.Hour, PurposeLocal)
+	require.NoError(t, err)
+
+	returnError := func(fiber.Ctx, error) error { return fiber.ErrUnauthorized }
+	chain := extractors.Chain(extractors.FromCookie("token"), extractors.FromAuthHeader("Token"))
+
+	tests := []struct {
+		name      string
+		auth      string
+		config    Config
+		status    int
+		challenge string
+	}{
+		{name: "missing", status: fiber.StatusBadRequest, challenge: missing},
+		{name: "other scheme", auth: "Basic dXNlcjpwYXNz", status: fiber.StatusBadRequest, challenge: missing},
+		{name: "expired", auth: "Bearer " + expired, status: fiber.StatusUnauthorized, challenge: invalid},
+		{name: "wrong key", auth: "Bearer " + otherKey, status: fiber.StatusUnauthorized, challenge: invalid},
+		{name: "not a token", auth: "Bearer abc", status: fiber.StatusUnauthorized, challenge: invalid},
+		{
+			name: "custom error handler", auth: "Bearer " + expired, config: Config{ErrorHandler: returnError},
+			status: fiber.StatusUnauthorized, challenge: invalid,
+		},
+		{
+			name: "custom scheme", config: Config{Extractor: chain},
+			status: fiber.StatusBadRequest, challenge: `Token realm="Restricted"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.config.SymmetricKey = []byte(symmetricKey)
+			app := fiber.New()
+			app.Use(New(tt.config))
+
+			req := httptest.NewRequest(fiber.MethodGet, "/", nil)
+			if tt.auth != "" {
+				req.Header.Set(fiber.HeaderAuthorization, tt.auth)
+			}
+			resp, err := app.Test(req)
+			require.NoError(t, err)
+			assert.Equal(t, tt.status, resp.StatusCode)
+			assert.Equal(t, []string{tt.challenge}, resp.Header.Values(fiber.HeaderWWWAuthenticate))
+		})
+	}
 }
