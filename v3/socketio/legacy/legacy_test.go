@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fasthttp/websocket"
 	fws "github.com/gofiber/contrib/v3/websocket"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp/fasthttputil"
 )
