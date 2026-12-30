@@ -125,16 +125,16 @@ func TestEvaluationContextsAddUp(t *testing.T) {
 	require.Equal(t, `200 ["trace","ann",{"a":1,"b":2,"c":3},{"a":1,"b":2,"c":3}]`, get("/", "",
 		func(c fiber.Ctx) error { // by hand, without New
 			ctx := context.WithValue(c.Context(), traceKey{}, "trace")
-			c.SetContext(openfeature.WithTransactionContext(ctx, from("eve", values{"a": 1, "b": 1, "c": 1})(c)))
+			c.SetContext(openfeature.ContextWithEvaluationContext(ctx, from("eve", values{"a": 1, "b": 1, "c": 1})(c)))
 			return c.Next()
 		},
 		fiberopenfeature.New(config{EvaluationContext: from("ann", values{"b": 2, "c": 2})}),
 		fiberopenfeature.New(config{EvaluationContext: from("", values{"c": 3})}),
 		fiberopenfeature.RequireFlag("for-others", flagConfig{Client: client, EvaluationContext: from("bob", values{"c": 4})}),
 		func(c fiber.Ctx) error {
-			evalCtx := openfeature.TransactionContext(c.Context())
+			evalCtx := openfeature.EvaluationContextFromContext(c.Context())
 			return c.JSON([]any{
-				c.Context().Value(traceKey{}), evalCtx.TargetingKey(), evalCtx.Attributes(), openfeature.TransactionContext(c).Attributes(),
+				c.Context().Value(traceKey{}), evalCtx.TargetingKey(), evalCtx.Attributes(), openfeature.EvaluationContextFromContext(c).Attributes(),
 			})
 		}))
 }
@@ -167,7 +167,7 @@ func TestProvidersCanKeepWhatTheyGet(t *testing.T) {
 		fiberopenfeature.RequireFlag("beta", flagConfig{Client: spy, EvaluationContext: evaluationContext}))
 	copy(raw, "bob") // as the next request does
 	require.Equal(t, "bob", returned["group"].(fiber.Map)["user"], "requests can share the app's map, so it has to stay as it is")
-	for _, kept := range []openfeature.EvaluationContext{openfeature.TransactionContext(spy.ctx), spy.evalCtx} {
+	for _, kept := range []openfeature.EvaluationContext{openfeature.EvaluationContextFromContext(spy.ctx), spy.evalCtx} {
 		require.Equal(t, "ann", kept.TargetingKey())
 		for name, want := range attributes("ann", []byte("ann")) {
 			// Not with require.Equal, which would print what contains itself without end.
