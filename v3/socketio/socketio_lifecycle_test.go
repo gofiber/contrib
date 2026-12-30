@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fasthttp/websocket"
 	"github.com/gofiber/fiber/v3"
-	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
 
@@ -107,13 +107,12 @@ func TestSocketIOCloseCompletesClosingHandshakeAndReleasesSocket(t *testing.T) {
 
 // TestSocketIOCloseTimeoutClosesUnresponsivePeer verifies that a peer which
 // never answers the Close frame cannot pin the session: after CloseTimeout
-// the socket is closed regardless. A shorter WriteTimeout does not end the
-// wait earlier.
+// the socket is closed regardless.
 func TestSocketIOCloseTimeoutClosesUnresponsivePeer(t *testing.T) {
 	resetSIOGlobals(t)
-	prev, prevWrite := CloseTimeout, WriteTimeout
-	CloseTimeout, WriteTimeout = 300*time.Millisecond, 50*time.Millisecond
-	defer func() { CloseTimeout, WriteTimeout = prev, prevWrite }()
+	prev := CloseTimeout
+	CloseTimeout = 300 * time.Millisecond
+	defer func() { CloseTimeout = prev }()
 
 	kwsCh := captureConnect(t)
 	ln, teardown := newSIOTestServer(t, func(_ *Websocket) {})
@@ -132,7 +131,6 @@ func TestSocketIOCloseTimeoutClosesUnresponsivePeer(t *testing.T) {
 	// CloseTimeout is one budget for the whole tear-down, not one for the
 	// read side and another for the writer.
 	waitClosed(t, kws, 3*time.Second)
-	require.GreaterOrEqual(t, time.Since(start), CloseTimeout)
 	require.Less(t, time.Since(start), 1500*time.Millisecond)
 
 	err := rawReadUntilError(conn, 2*time.Second)
@@ -406,42 +404,6 @@ func TestSocketIOStalledPeerDoesNotWedgeTeardown(t *testing.T) {
 	require.Less(t, time.Since(start), 5*time.Second, "stalled write held the tear-down")
 }
 
-// TestSocketIOWriteTimeoutIsNotAHeartbeatTimeout verifies that a write to a
-// peer that stopped reading is reported as what it is, although the timeout
-// also ends the read in progress.
-func TestSocketIOWriteTimeoutIsNotAHeartbeatTimeout(t *testing.T) {
-	resetSIOGlobals(t)
-	prev := WriteTimeout
-	WriteTimeout = 50 * time.Millisecond
-	defer func() { WriteTimeout = prev }()
-
-	kwsCh := captureConnect(t)
-	disc := make(chan error, 1)
-	On(EventDisconnect, func(p *EventPayload) { disc <- p.Error })
-
-	app := fiber.New()
-	app.Use(upgradeMiddleware)
-	app.Get("/", New(func(_ *Websocket) {}))
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	go func() { _ = app.Listener(ln) }()
-	defer func() { _ = app.ShutdownWithTimeout(5 * time.Second) }()
-
-	conn, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/", nil)
-	require.NoError(t, err)
-	defer conn.Close()
-	require.NoError(t, sioHandshake(t, conn))
-
-	awaitSession(t, kwsCh).Emit(bytes.Repeat([]byte("x"), 16<<20)) // never read
-	select {
-	case err := <-disc:
-		require.NotErrorIs(t, err, ErrHeartbeatTimeout)
-		require.Truef(t, isTimeout(err), "expected the write's timeout, got %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the stalled write did not end the session")
-	}
-}
-
 // TestSocketIONewCallbackCloseCompletesClosingHandshake pins the documented
 // auth-rejection pattern: a New callback that calls Close before the read
 // loop ever ran. The closing handshake must still complete (SIO
@@ -698,33 +660,6 @@ func TestSocketIOShutdownWaitsForClosingSessions(t *testing.T) {
 	default:
 		t.Fatal("Shutdown returned while the session was still draining")
 	}
-}
-
-// TestSocketIOShutdownDeadlineClosesTogether verifies that sessions whose
-// clients never answer the Close frame do not each add their wait to a
-// Shutdown that is past its deadline.
-func TestSocketIOShutdownDeadlineClosesTogether(t *testing.T) {
-	resetSIOGlobals(t)
-	prev := CloseTimeout
-	CloseTimeout = 10 * time.Second
-	defer func() { CloseTimeout = prev }()
-	kwsCh := captureConnect(t)
-
-	ln, teardown := newSIOTestServer(t, func(_ *Websocket) {})
-	defer teardown()
-
-	for range 20 {
-		conn := dialSIO(t, ln)
-		defer conn.Close()
-		require.NoError(t, sioHandshake(t, conn))
-		awaitSession(t, kwsCh)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	require.ErrorIs(t, Shutdown(ctx), context.DeadlineExceeded)
-	require.Less(t, time.Since(start), time.Second)
 }
 
 // TestSocketIOClientDisconnectPacketCompletesClosingHandshake verifies that

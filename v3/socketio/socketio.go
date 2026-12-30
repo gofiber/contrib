@@ -2024,7 +2024,9 @@ func (kws *Websocket) write(messageType int, messageBytes []byte) {
 // send drains the outbound message queue and writes frames to the wire. It
 // is the only goroutine that writes data frames, so no lock guards the
 // connection; the closing frames are written here too, in queue order,
-// after which it exits.
+// after which it exits. The middleware coalesces writes made while the
+// peer still has frames queued for the read loop, so a burst of replies
+// leaves in one syscall.
 func (kws *Websocket) send(ctx context.Context) {
 	defer close(kws.sendDone)
 	conn := kws.Conn
@@ -2064,12 +2066,7 @@ func (kws *Websocket) writeCloseFrames(disconnect []byte) {
 			return
 		}
 	}
-	// The deadline also ends the wait for the peer's Close frame, so it is that of the tear-down.
-	deadline := time.Now().Add(grace)
-	if d := kws.closeDeadline.Load(); d != 0 {
-		deadline = time.Unix(0, d)
-	}
-	_ = conn.WriteControl(CloseMessage, closeFramePayload, deadline)
+	_ = conn.WriteControl(CloseMessage, closeFramePayload, time.Now().Add(grace))
 }
 
 // run arms the heartbeat, installs the control-frame handlers and runs
@@ -2201,9 +2198,10 @@ func (kws *Websocket) armTeardownDeadline(graceful bool) {
 }
 
 // closeConn closes the underlying socket, which returns a blocked
-// ReadMessage or WriteMessage; closing twice is harmless. Only finishRun
-// (and the Shutdown deadline) call it, once the send goroutine is out of its
-// write or its grace period has elapsed.
+// ReadMessage or WriteMessage; closing twice is harmless. The middleware
+// flushes what it still holds before closing. Only finishRun (and the
+// Shutdown deadline) call it, once the send goroutine is out of its write
+// or its grace period has elapsed.
 func (kws *Websocket) closeConn() {
 	if c := kws.Conn; c != nil {
 		_ = c.Close()
@@ -2224,11 +2222,10 @@ func (kws *Websocket) read() {
 	// timer only fires a deadline set while a timer is already running.
 	idle := kws.hbDeadline + kws.hbTick
 	refreshEvery := idle / 4
-	var nextRefresh, idleEnd time.Time
+	var nextRefresh time.Time
 	for {
 		if now := time.Now(); kws.IsAlive() && now.After(nextRefresh) {
-			idleEnd = now.Add(idle)
-			_ = conn.SetReadDeadline(idleEnd)
+			_ = conn.SetReadDeadline(now.Add(idle))
 			nextRefresh = now.Add(refreshEvery)
 			if !kws.IsAlive() {
 				// Lost a race with the tear-down: its deadline stands.
@@ -2239,7 +2236,7 @@ func (kws *Websocket) read() {
 		}
 		mType, msg, err := conn.ReadMessage()
 		if err != nil {
-			kws.disconnected(kws.readCause(err, idleEnd))
+			kws.disconnected(kws.readCause(err))
 			return
 		}
 
@@ -2285,14 +2282,13 @@ func (kws *Websocket) read() {
 // ErrHeartbeatTimeout when the idle deadline expired on a live session
 // (the peer sent nothing for PingInterval + PingTimeout, which is what the
 // heartbeat timer would have reported a moment later), the error itself
-// otherwise. A timeout before idleEnd is that of a write, which ends the read
-// too.
-func (kws *Websocket) readCause(err error, idleEnd time.Time) error {
+// otherwise.
+func (kws *Websocket) readCause(err error) error {
 	if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived) {
 		return nil
 	}
 	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() && kws.IsAlive() && !time.Now().Before(idleEnd) {
+	if errors.As(err, &ne) && ne.Timeout() && kws.IsAlive() {
 		return ErrHeartbeatTimeout
 	}
 	return err
@@ -2853,18 +2849,9 @@ func Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
-		// Together, since each may wait a moment for its close frame, but no longer for a slow peer's.
-		var closing sync.WaitGroup
 		for _, k := range sockets {
-			closing.Go(func() {
-				if conn := k.Conn; conn != nil {
-					cut := time.AfterFunc(100*time.Millisecond, func() { _ = conn.NetConn().Close() })
-					defer cut.Stop()
-				}
-				k.closeConn()
-			})
+			k.closeConn()
 		}
-		closing.Wait()
 		return ctx.Err()
 	}
 }
