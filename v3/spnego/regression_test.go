@@ -721,6 +721,16 @@ func TestPanicWhileAuthenticatingIsAnInternalFailure(t *testing.T) {
 	}
 }
 
+// textless is an error that panics when asked through a nil pointer. Go checks the pointer
+// before it calls a method with a value receiver. With a pointer receiver, the method would
+// read from address 0, and Go up to 1.27.5 cannot always recover from that on Windows:
+// https://go.dev/issue/81238
+type textless struct{ cause error }
+
+func (e textless) Error() string { return e.cause.Error() }
+
+func (e textless) Unwrap() error { return e.cause }
+
 // An error from the application may panic when asked for its text or by errors.Is in an
 // ErrorHandler, which Fiber calls outside of its recover middleware. That must not end the
 // process either.
@@ -728,13 +738,13 @@ func TestAnErrorThatPanicsWhenAsked(t *testing.T) {
 	lines := logged(t)
 	kdc := newTestKDC(t, testEtype)
 	for text, broken := range map[string]error{
-		"*fs.PathError without a text": (*fs.PathError)(nil),
-		"no answer: <nil>":             fmt.Errorf("no answer: %w", (*fs.PathError)(nil)),
+		"*spnego.textless without a text": (*textless)(nil),
+		"no answer: <nil>":                fmt.Errorf("no answer: %w", (*textless)(nil)),
 	} {
 		asked := 0
 		ask := func(err error) {
 			var other *net.OpError
-			var itself *fs.PathError
+			var itself *textless
 			require.NotErrorIs(t, err, fs.ErrNotExist)
 			require.False(t, errors.As(err, &other))
 			require.True(t, errors.As(err, &itself))
