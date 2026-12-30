@@ -13,7 +13,7 @@ require (
 
 require (
 	github.com/JohannesKaufmann/dom v0.3.2 // indirect
-	github.com/JohannesKaufmann/html-to-markdown/v2 v2.5.3 // indirect
+	github.com/JohannesKaufmann/html-to-markdown/v2 v2.6.0 // indirect
 	github.com/PuerkitoBio/goquery v1.14.0 // indirect
 	github.com/andybalholm/cascadia v1.3.5 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
@@ -29,6 +29,7 @@ require (
 	github.com/molecule-man/go-brrr v1.3.2-0.20261101111244-7f3bd1ff320b // indirect
 	github.com/philhofer/fwd v1.2.1 // indirect
 	github.com/pydantic/genai-prices/packages/go v0.4.2 // indirect
+	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
 	github.com/segmentio/encoding v0.5.4 // indirect
