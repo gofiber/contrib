@@ -569,7 +569,7 @@ func TestCloseAllWithAMessageInFlight(t *testing.T) {
 				}
 				return
 			}
-			time.Sleep(300 * time.Millisecond)
+			time.Sleep(5500 * time.Millisecond) // the library gives a close frame behind a write five seconds
 			_, msg, err := client.ReadMessage()
 			require.NoError(t, err)
 			require.Len(t, msg, size)

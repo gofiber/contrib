@@ -532,8 +532,11 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 			defer close(c.closed)
 			ctx, cancel := deadlineContext(deadline)
 			defer cancel()
-			if c.ws.Close(ctx, code, reason) != nil {
-				_ = c.ws.CloseNow() // the frame may be stuck behind a blocked write
+			// The library gives up on a frame stuck behind a blocked write after five seconds, before the deadline.
+			for c.ws.Close(ctx, code, reason) != nil {
+				if deadline.IsZero() || ctx.Err() != nil {
+					_ = c.ws.CloseNow()
+				}
 			}
 		}()
 		return nil
@@ -586,14 +589,16 @@ func (c *Conn) closeFramePending() bool {
 	if c.wr.active.Load() > 0 {
 		return true
 	}
-	if c.pinging.Load() {
-		return false // the library allows one Ping at a time, so the check below cannot tell
+	// Once the frame is out, the library fails every write with net.ErrClosed. This message only asks: its context
+	// is done before its first frame, so nothing is sent.
+	ctx, cancel := context.WithTimeout(context.Background(), closeGrace)
+	defer cancel()
+	w, err := c.ws.Writer(ctx, websocket.MessageBinary)
+	if err != nil {
+		return false // a NextWriter was left open, so it cannot ask
 	}
-	// Once the frame is out, the library fails every write with net.ErrClosed. This Ping only asks: with its
-	// context done it is never sent.
-	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	return errors.Is(c.ws.Ping(ctx), context.Canceled)
+	return !errors.Is(w.Close(), net.ErrClosed)
 }
 
 // Subprotocol returns the negotiated subprotocol.

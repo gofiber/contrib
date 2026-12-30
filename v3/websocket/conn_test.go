@@ -310,6 +310,39 @@ func TestCloseLetsASlowPeerRead(t *testing.T) {
 	assert.True(t, websocket.IsCloseError(err, websocket.CloseNormalClosure), "expected a 1000 close, got %v", err)
 }
 
+// pipeListener hands out the server ends of pipes, whose writes block until the peer reads.
+type pipeListener chan net.Conn
+
+func (l pipeListener) Accept() (net.Conn, error) { return <-l, nil }
+func (pipeListener) Close() error                { return nil }
+func (pipeListener) Addr() net.Addr              { return &net.TCPAddr{} }
+
+// A Ping the peer has not answered does not make Close give up on a Close frame the peer has yet to read.
+func TestCloseFrameOutlastsUnansweredPing(t *testing.T) {
+	app := fiber.New()
+	app.Get("/", New(func(c *Conn) {
+		_ = c.WriteControl(PingMessage, nil, time.Now().Add(10*time.Second))
+		time.Sleep(50 * time.Millisecond)
+		_ = c.WriteControl(CloseMessage, FormatCloseMessage(4001, ""), time.Now().Add(5*time.Second))
+		_ = c.Close()
+	}))
+	ln := make(pipeListener)
+	go func() { _ = app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
+	conn, _, err := (&websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) {
+		client, server := net.Pipe()
+		ln <- server
+		return client, nil
+	}}).Dial("ws://pipe/", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	_, err = io.ReadFull(conn.NetConn(), make([]byte, 2+8)) // the Ping, left unanswered
+	require.NoError(t, err)
+	time.Sleep(350 * time.Millisecond)
+	_, _, err = conn.ReadMessage()
+	assert.True(t, websocket.IsCloseError(err, 4001), "expected a 4001 close, got %v", err)
+}
+
 // Writes after a Close frame was sent fail with ErrCloseSent, as in gorilla.
 func TestWriteAfterCloseSent(t *testing.T) {
 	got := make(chan [3]error, 1)
