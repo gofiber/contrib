@@ -396,9 +396,8 @@ func main() {
         // requested upgrade to the WebSocket protocol.
         if websocket.IsWebSocketUpgrade(c) {
             c.Locals("allowed", true)
-            return c.Next()
         }
-        return fiber.ErrUpgradeRequired
+        return c.Next() // socketio.New answers any other request itself
     })
 
     // Multiple event handling supported
