@@ -213,10 +213,7 @@ app.Use("/ws", func(c fiber.Ctx) error {
     if event.IsDraining() {
         return fiber.NewError(fiber.StatusServiceUnavailable, "shutting down")
     }
-    if websocket.IsWebSocketUpgrade(c) {
-        return c.Next()
-    }
-    return fiber.ErrUpgradeRequired
+    return c.Next()
 })
 ```
 
@@ -228,20 +225,12 @@ package main
 import (
 	"log"
 
-	"github.com/gofiber/contrib/v3/websocket"
 	"github.com/gofiber/contrib/v3/websocket/event"
 	"github.com/gofiber/fiber/v3"
 )
 
 func main() {
 	app := fiber.New()
-
-	app.Use("/ws", func(c fiber.Ctx) error {
-		if websocket.IsWebSocketUpgrade(c) {
-			return c.Next()
-		}
-		return fiber.ErrUpgradeRequired
-	})
 
 	event.On(event.EventMessage, func(ep *event.EventPayload) {
 		ep.Kws.Emit([]byte("echo: "+string(ep.Data)), event.TextMessage)

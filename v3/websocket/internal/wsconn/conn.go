@@ -42,8 +42,7 @@ const (
 
 	// handlerWriteWait bounds the frames the default handlers send, as gorilla's writeWait.
 	handlerWriteWait = time.Second
-	// closeGrace is how long Close lets a Close frame WriteControl started go
-	// out and be answered, as the middleware's Close waited for pending writes.
+	// closeGrace is how long Close waits for the peer to answer a Close frame.
 	closeGrace = 100 * time.Millisecond
 	// maxFailedReads is after how many reads of a failed connection the next panics, as gorilla's does.
 	maxFailedReads = 1000
@@ -60,7 +59,6 @@ var (
 	// ErrReadLimit is returned once a message exceeds the read limit.
 	ErrReadLimit = errors.New("websocket: read limit exceeded")
 
-	errUnsolicitedPong     = errors.New("websocket: a pong can only be sent in reply to a ping")
 	errBadMessageType      = errors.New("websocket: bad message type")
 	errBadCompression      = errors.New("websocket: invalid compression level")
 	errInvalidControlFrame = errors.New("websocket: invalid control frame")
@@ -78,7 +76,7 @@ type Conn struct {
 	pingHandler  atomic.Pointer[func(string) error]
 	pongHandler  atomic.Pointer[func(string) error]
 	closeHandler atomic.Pointer[func(int, string) error]
-	inPing       atomic.Bool // a ping callback is running, so the package sends the Pong
+	inClose      atomic.Bool // a close handler is running, so the package has answered the peer
 	pinging      atomic.Bool
 	closeSent    atomic.Bool
 	closed       chan struct{} // closed once the close handshake WriteControl began has ended
@@ -145,10 +143,7 @@ func (c *Conn) onPing(ctx context.Context, p []byte) {
 	if h == nil || ctx != c.rd.ctx {
 		return
 	}
-	c.inPing.Store(true)
-	err := (*h)(string(p))
-	c.inPing.Store(false)
-	if err != nil {
+	if err := (*h)(string(p)); err != nil {
 		c.rd.cancel(err)
 	}
 }
@@ -162,8 +157,7 @@ func (c *Conn) onPong(ctx context.Context, p []byte) {
 }
 
 // SetPingHandler sets the handler for pings. The package always answers a
-// ping itself, so a handler cannot withhold the Pong; WriteControl of a Pong
-// inside it is a no-op.
+// ping itself, so a handler cannot withhold the Pong.
 func (c *Conn) SetPingHandler(h func(appData string) error) {
 	if h == nil {
 		c.pingHandler.Store(nil)
@@ -199,8 +193,9 @@ func (c *Conn) PongHandler() func(appData string) error {
 
 // SetCloseHandler sets the handler for the peer's Close frame, and for the one
 // the library sends after a protocol error by the peer. The package answers the
-// Close frame itself, so the handler cannot change the reply; an error it
-// returns is what the read returns.
+// Close frame itself, so the handler cannot change the reply and WriteControl
+// of a Close frame inside it is a no-op; an error it returns is what the read
+// returns.
 func (c *Conn) SetCloseHandler(h func(code int, text string) error) {
 	if h == nil {
 		c.closeHandler.Store(nil)
@@ -325,7 +320,10 @@ func (c *Conn) readError(err error) error {
 	}
 	if ce, ok := errors.AsType[websocket.CloseError](err); ok && ce.Code != closeAbnormalClosure {
 		if h := c.closeHandler.Load(); h != nil {
-			if herr := (*h)(int(ce.Code), ce.Reason); herr != nil {
+			c.inClose.Store(true)
+			herr := (*h)(int(ce.Code), ce.Reason)
+			c.inClose.Store(false)
+			if herr != nil {
 				return herr
 			}
 		}
@@ -507,8 +505,11 @@ func (w *msgWriter) Close() error {
 // goroutine, which then waits for the reply until deadline; Close gives it
 // 100 ms. A Close code that may not be sent is refused. A Ping goes out the same
 // way with the package's payload, and is skipped while another is in flight. A
-// Pong can only be sent by a ping handler, where the package sends it anyway.
+// Pong is skipped, as the package has sent the one a ping asks for.
 func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) error {
+	if messageType == CloseMessage && c.inClose.Load() {
+		return nil
+	}
 	if err := context.Cause(c.ws.Context()); err != nil {
 		return c.writeError(err)
 	}
@@ -555,27 +556,44 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 		}()
 		return nil
 	case PongMessage:
-		if c.inPing.Load() {
-			return nil
-		}
-		return errUnsolicitedPong
+		return nil
 	}
 	return errBadMessageType
 }
 
 // Close closes the connection without sending a Close frame. After
-// WriteControl of a Close frame it first gives that close handshake up to
-// 100 ms, so the frame is not cut off.
+// WriteControl of a Close frame it first lets that frame go out, until the
+// deadline given there, and gives the peer up to 100 ms to answer it.
 func (c *Conn) Close() error {
 	if c.closeSent.Load() {
-		t := time.NewTimer(closeGrace)
-		select {
-		case <-c.closed:
-		case <-t.C:
+		t := time.NewTicker(closeGrace)
+		defer t.Stop()
+		for pending := true; pending; {
+			select {
+			case <-c.closed: // also once the deadline has passed
+				pending = false
+			case <-t.C:
+				pending = c.closeFramePending()
+			}
 		}
-		t.Stop()
 	}
 	return c.ws.CloseNow()
+}
+
+// closeFramePending reports whether the Close frame waits for a peer that reads
+// slowly: behind a message still being written, or for room in the socket.
+func (c *Conn) closeFramePending() bool {
+	if c.wr.active.Load() > 0 {
+		return true
+	}
+	if c.pinging.Load() {
+		return false // the library allows one Ping at a time, so the check below cannot tell
+	}
+	// Once the frame is out, the library fails every write with net.ErrClosed. This Ping only asks: with its
+	// context done it is never sent.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return errors.Is(c.ws.Ping(ctx), context.Canceled)
 }
 
 // Subprotocol returns the negotiated subprotocol.
@@ -587,7 +605,8 @@ func (c *Conn) LocalAddr() net.Addr { return c.nc.LocalAddr() }
 // RemoteAddr returns the remote network address.
 func (c *Conn) RemoteAddr() net.Addr { return c.nc.RemoteAddr() }
 
-// NetConn returns the socket. Reading from or writing to it corrupts the connection.
+// NetConn returns the socket. Reading from or writing to it corrupts the connection, and it is
+// closed once nothing refers to c any more, see Detach.
 func (c *Conn) NetConn() net.Conn { return c.nc }
 
 // UnderlyingConn returns the socket, as NetConn does.

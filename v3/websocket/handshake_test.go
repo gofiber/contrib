@@ -171,7 +171,10 @@ func TestHandshakeRejectionStatuses(t *testing.T) {
 
 			assert.Equal(t, tc.status, resp.StatusCode)
 			assert.Equal(t, "req-1", resp.Header.Get("X-Request-ID"))
-			if tc.status != fiber.StatusUpgradeRequired {
+			if tc.status == fiber.StatusUpgradeRequired {
+				assert.Equal(t, "websocket", resp.Header.Get(fiber.HeaderUpgrade))
+				assert.Equal(t, "Upgrade", resp.Header.Get(fiber.HeaderConnection))
+			} else {
 				assert.Equal(t, supportedVersion, resp.Header.Get(fiber.HeaderSecWebSocketVersion))
 			}
 		})

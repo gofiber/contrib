@@ -66,9 +66,8 @@ func main() {
         // requested upgrade to the WebSocket protocol.
         if websocket.IsWebSocketUpgrade(c) {
             c.Locals("allowed", true)
-            return c.Next()
         }
-        return fiber.ErrUpgradeRequired
+        return c.Next() // websocket.New answers any other request with 426
     })
 
     app.Get("/ws/:id", websocket.New(func(c *websocket.Conn) {
@@ -113,7 +112,7 @@ func main() {
 
 A request that carries neither an `Upgrade` header nor an `upgrade` token in
 `Connection` never asked to switch protocols and is answered with `426 Upgrade Required`:
-the handler returns `fiber.ErrUpgradeRequired` itself.
+the handler sets `Upgrade: websocket` and returns `fiber.ErrUpgradeRequired` itself.
 
 A request that *does* ask to upgrade but whose handshake is rejected is returned as a
 `*websocket.UpgradeError`. It wraps a `*fiber.Error` carrying the status RFC 6455
@@ -165,7 +164,8 @@ compressed message inflates to, not only the bytes on the wire. For zero-copy re
 
 The upgrade runs through the library's `Accept`. fasthttp still sends the 101, so middleware
 running after `c.Next()` sees the status and headers and can add its own. `c.NetConn()`
-returns the socket.
+returns the socket. Keep `c` for as long as you use it: a connection nothing refers to any
+more is closed.
 
 ## Compared to versions based on `github.com/fasthttp/websocket`
 
@@ -186,24 +186,26 @@ context-based API, with these differences:
 - A text message that is not valid UTF-8 closes the connection with code 1007. Before, it was
   returned as it came.
 - The library answers every ping and the peer's Close frame itself. A ping handler cannot
-  withhold the Pong, and a close handler cannot change the reply. An error a ping or pong
-  handler returns ends the read, as before, and also closes the connection. The close
-  handler also runs for the Close frame the library sends after a protocol error by the
-  peer, which then fails the read with that `CloseError`.
+  withhold the Pong, and a close handler cannot change the reply; `WriteControl` returns nil
+  there without sending anything. An error a ping or pong handler returns ends the read, as
+  before, and also closes the connection. The close handler also runs for the Close frame the
+  library sends after a protocol error by the peer, which then fails the read with that
+  `CloseError`.
 - `WriteControl` sends a Ping or Close frame from its own goroutine and returns without its
   write error. A Ping carries the library's payload rather than the one given, and is skipped
   while an earlier one waits for its Pong, at most until the earlier Ping's deadline
   (`WriteMessage` uses the write deadline). The library only sees a Pong while a read is in
   progress, so a handler that pings but never reads sends the next Ping only once that
-  deadline has passed, and none after a Ping without one. A Pong can only be sent from a
-  ping handler, where the library sends it anyway; elsewhere `WriteControl` returns an error.
+  deadline has passed, and none after a Ping without one. A Pong written outside a ping
+  handler is skipped as well, so use a Ping as a heartbeat.
 - A Close frame without a status is sent as a normal closure, and one with a code RFC 6455
   section 7.4 does not allow on the wire is refused. After `WriteControl` of a Close frame,
-  `Close` waits up to 100 ms for the close handshake before it closes the socket. Until the
-  peer's reply arrives the library reads on its own between your reads, and with a read limit
-  also within the message a read has begun: data messages that arrive meanwhile can be discarded,
-  and pings and pongs do not reach the handlers. The deadline given to `WriteControl` bounds the
-  wait for the reply too, and the connection is closed when it passes.
+  `Close` lets a message still being written and that frame go out, and then waits up to 100 ms
+  for the reply before it closes the socket. Until the peer's reply arrives the library reads on
+  its own between your reads, and with a read limit also within the message a read has begun:
+  data messages that arrive meanwhile can be discarded, and pings and pongs do not reach the
+  handlers. The deadline given to `WriteControl` bounds all of this, and the connection is closed
+  when it passes.
 - A ping whose Pong cannot be sent within five seconds, because a write is blocked, closes the
   connection. Before, that Pong was skipped.
 - A panic in a ping or pong handler closes the connection before `RecoverHandler` runs, so the

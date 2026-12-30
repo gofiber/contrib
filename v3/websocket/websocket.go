@@ -178,6 +178,9 @@ func New(handler func(*Conn), config ...Config) fiber.Handler {
 		// No upgrade signal at all: answer 426 before copying the request. A partial
 		// handshake goes on to the upgrader for its 400.
 		if !asksToUpgrade(fctx) {
+			// A 426 names the protocol it asks for (RFC 9110 section 15.5.22).
+			c.Set(fiber.HeaderUpgrade, "websocket")
+			c.Set(fiber.HeaderConnection, "Upgrade")
 			return fiber.ErrUpgradeRequired
 		}
 		ensureKeepHijackedConns(c.App().Server())

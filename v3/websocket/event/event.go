@@ -1351,9 +1351,13 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 			// Together, since each may wait a moment for its close frame.
 			closing.Go(kws.closeConn)
 		}
-		// Those that left the pool may still be waiting for theirs.
+		// Those that left the pool may still be waiting for theirs. A slow peer's gets no more than that moment.
 		for _, conn := range open {
-			closing.Go(func() { _ = conn.Close() })
+			closing.Go(func() {
+				cut := time.AfterFunc(100*time.Millisecond, func() { _ = conn.NetConn().Close() })
+				_ = conn.Close()
+				cut.Stop()
+			})
 		}
 		closing.Wait()
 		return ctx.Err()

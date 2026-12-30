@@ -536,6 +536,50 @@ func TestCloseAllClosesBeforeItReturns(t *testing.T) {
 	}
 }
 
+// CloseAll lets a message on its way to a slow peer finish, but not past its context.
+func TestCloseAllWithAMessageInFlight(t *testing.T) {
+	const size = 32 << 20
+	for name, timeout := range map[string]time.Duration{"in time": 10 * time.Second, "expired": 200 * time.Millisecond} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			ln, err := net.Listen("tcp", "127.0.0.1:0") // an in-memory connection never blocks a write
+			require.NoError(t, err)
+			accepted := make(chan *Websocket, 1)
+			app := fiber.New()
+			defer func() { _ = app.Shutdown() }()
+			app.Use(upgradeMiddleware)
+			app.Get("/", New(func(kws *Websocket) { accepted <- kws }))
+			go func() { _ = app.Listener(ln) }()
+			client, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String(), nil)
+			require.NoError(t, err)
+			defer client.Close()
+			(<-accepted).Emit(make([]byte, size), BinaryMessage)
+			time.Sleep(50 * time.Millisecond)
+
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- CloseAll(ctx, websocket.CloseGoingAway, "bye") }()
+			if name == "expired" {
+				select {
+				case err := <-done:
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				case <-time.After(2 * time.Second):
+					t.Fatal("CloseAll went on past its context")
+				}
+				return
+			}
+			time.Sleep(300 * time.Millisecond)
+			_, msg, err := client.ReadMessage()
+			require.NoError(t, err)
+			require.Len(t, msg, size)
+			_, _, err = client.ReadMessage()
+			require.True(t, websocket.IsCloseError(err, websocket.CloseGoingAway), "expected a 1001 close, got %v", err)
+			require.NoError(t, <-done)
+		})
+	}
+}
+
 // CloseAll also waits for the close frame of a connection that Close is closing already.
 func TestCloseAllWaitsForAnotherClose(t *testing.T) {
 	resetState()

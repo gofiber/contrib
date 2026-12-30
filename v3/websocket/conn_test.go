@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net"
 	"net/http/httptest"
 	"os"
 	"runtime"
@@ -187,6 +188,24 @@ func TestCloseHandlerSeesPeerClose(t *testing.T) {
 	assert.Empty(t, seen)
 }
 
+// A close handler that returns the result of its own reply leaves the peer's CloseError to the read.
+func TestCloseHandlerRepliesItself(t *testing.T) {
+	got := make(chan error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		c.SetCloseHandler(func(code int, _ string) error {
+			return c.WriteControl(CloseMessage, FormatCloseMessage(code, ""), time.Now().Add(time.Second))
+		})
+		_, _, err := c.ReadMessage()
+		got <- err
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4000, ""), time.Now().Add(time.Second)))
+	err := receive(t, got)
+	assert.True(t, IsCloseError(err, 4000), "expected a 4000 close, got %v", err)
+}
+
 // SetReadLimit bounds NextReader too, with a 1009 Close frame to the peer.
 func TestReadLimitBoundsNextReader(t *testing.T) {
 	got := make(chan error, 1)
@@ -262,6 +281,35 @@ func TestCloseAfterWriteControlSendsTheFrame(t *testing.T) {
 	assert.True(t, websocket.IsCloseError(err, 4001), "expected a 4001 close, got %v", err)
 }
 
+// Close leaves a message on its way to a slow peer, and the Close frame behind it, the time WriteControl
+// was given; the 100 ms are for the peer's answer.
+func TestCloseLetsASlowPeerRead(t *testing.T) {
+	const size = 6 << 20
+	app := setupTestApp(Config{}, func(c *Conn) {
+		go func() { _ = c.WriteMessage(BinaryMessage, make([]byte, size)) }()
+		time.Sleep(50 * time.Millisecond)
+		_ = c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Now().Add(30*time.Second))
+		_ = c.Close()
+	})
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+	require.NoError(t, conn.NetConn().(*net.TCPConn).SetReadBuffer(64<<10))
+	_, r, err := conn.NextReader()
+	require.NoError(t, err)
+	n, buf := 0, make([]byte, 64<<10)
+	for err == nil {
+		var m int
+		m, err = r.Read(buf)
+		n += m
+		time.Sleep(5 * time.Millisecond)
+	}
+	require.ErrorIs(t, err, io.EOF)
+	assert.Equal(t, size, n)
+	_, _, err = conn.NextReader()
+	assert.True(t, websocket.IsCloseError(err, websocket.CloseNormalClosure), "expected a 1000 close, got %v", err)
+}
+
 // Writes after a Close frame was sent fail with ErrCloseSent, as in gorilla.
 func TestWriteAfterCloseSent(t *testing.T) {
 	got := make(chan [3]error, 1)
@@ -282,16 +330,17 @@ func TestWriteAfterCloseSent(t *testing.T) {
 	require.ErrorIs(t, errs[2], ErrCloseSent)
 }
 
-// A Pong is only sent in reply to a ping; asked for elsewhere, WriteControl says so.
-func TestUnsolicitedPongIsRefused(t *testing.T) {
+// The library sends every Pong itself. One written elsewhere than in a ping handler, as by a separate
+// writer goroutine, is skipped without an error, which would end that writer.
+func TestPongOutsidePingHandlerIsSkipped(t *testing.T) {
 	got := make(chan error, 1)
 	app := setupTestApp(Config{}, func(c *Conn) {
-		got <- c.WriteControl(PongMessage, nil, time.Now().Add(time.Second))
+		got <- c.WriteMessage(PongMessage, nil)
 	})
 	defer app.Shutdown()
 
 	dialTestApp(t)
-	require.Error(t, receive(t, got))
+	require.NoError(t, receive(t, got))
 }
 
 // A ping handler's WriteControl of the Pong is a no-op; the peer still gets one Pong.
