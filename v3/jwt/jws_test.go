@@ -96,6 +96,7 @@ func TestUndersizedKeys(t *testing.T) {
 		{method: jwt.SigningMethodRS256, sign: large, verify: &large.PublicKey, status: 200},
 		{method: jwt.SigningMethodPS256, sign: small, verify: &small.PublicKey, status: 401, unpinned: true},
 		{method: jwt.SigningMethodRS256, sign: large, verify: &stdrsa.PublicKey{}, status: 401, unpinned: true},
+		{method: jwt.SigningMethodRS256, sign: large, verify: (*stdrsa.PublicKey)(nil), status: 401, unpinned: true},
 	} {
 		alg := tc.method.Alg()
 		token := "Bearer " + signRaw(t, tc.method, tc.sign, `{"alg":"`+alg+`","kid":"k"}`, `{}`)
@@ -151,9 +152,9 @@ func TestECDSACurveMatchesAlgorithm(t *testing.T) {
 	app := protectedApp(jwtware.Config{SigningKey: jwtware.SigningKey{JWTAlg: jwtware.ES512, Key: &small.PublicKey}})
 	require.Equal(t, fiber.StatusUnauthorized, doGet(t, app, mismatched).StatusCode)
 
-	// In a key set only the key on the wrong curve is left out.
+	// In a key set only the keys that are not on the curve are left out.
 	app = protectedApp(jwtware.Config{SigningKey: jwtware.SigningKey{Key: jwt.VerificationKeySet{
-		Keys: []jwt.VerificationKey{&small.PublicKey, &right.PublicKey},
+		Keys: []jwt.VerificationKey{&small.PublicKey, &right.PublicKey, &stdecdsa.PublicKey{}, (*stdecdsa.PublicKey)(nil)},
 	}}})
 	require.Equal(t, fiber.StatusUnauthorized, doGet(t, app, mismatched).StatusCode)
 	valid := signRaw(t, jwt.SigningMethodES512, right, `{"alg":"ES512"}`, `{}`)
@@ -179,6 +180,7 @@ func TestJWKSetMembers(t *testing.T) {
 		{name: "no subtype", members: `"use":"sig"`, status: fiber.StatusUnauthorized},
 		{name: "unknown Alg", members: `"crv":"Ed25519","Alg":"private"`, status: fiber.StatusOK},
 		{name: "unknown Use of another type", members: `"crv":"Ed25519","Use":{}`, status: fiber.StatusOK},
+		{name: "unknown number out of range", members: `"crv":"Ed25519","ext":1e400`, status: fiber.StatusOK},
 		{name: "unknown Use beside use", members: `"crv":"Ed25519","use":"enc","Use":"sig"`, status: fiber.StatusUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

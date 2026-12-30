@@ -98,7 +98,7 @@ func requiredKeySize(alg string, key any) int {
 			required = 512
 		}
 	case *rsa.PublicKey:
-		if key.N != nil {
+		if key != nil && key.N != nil {
 			size = key.N.BitLen()
 		}
 		switch alg {
@@ -133,7 +133,7 @@ func onCurve(method jwt.SigningMethod, key any) bool {
 		return true
 	}
 	public, ok := key.(*ecdsa.PublicKey)
-	return !ok || public.Curve.Params().BitSize == ecdsaMethod.CurveBits
+	return !ok || (public != nil && public.Curve != nil && public.Curve.Params().BitSize == ecdsaMethod.CurveBits)
 }
 
 // jwkMembers are the JWK members keyfunc reads.
@@ -150,7 +150,7 @@ func understoodKeys(body []byte) (json.RawMessage, error) {
 	if err := json.Unmarshal(body, &set); err != nil {
 		return nil, fmt.Errorf("parse JWK Set: %w", err)
 	}
-	var keys []map[string]any
+	var keys []map[string]json.RawMessage
 	if raw, ok := set["keys"]; ok {
 		if err := json.Unmarshal(raw, &keys); err != nil {
 			return nil, fmt.Errorf("parse JWK Set: %w", err)
@@ -168,18 +168,20 @@ func understoodKeys(body []byte) (json.RawMessage, error) {
 
 // understoodKey picks the members keyfunc reads. It reports false for a key
 // that cannot be used, which RFC 7517 Section 5 says to ignore.
-func understoodKey(key map[string]any) (map[string]string, bool) {
+func understoodKey(key map[string]json.RawMessage) (map[string]string, bool) {
 	jwk := make(map[string]string, len(jwkMembers))
 	for _, name := range jwkMembers {
-		value := key[name]
-		if value == nil {
+		raw, ok := key[name]
+		if !ok {
 			continue
 		}
-		text, ok := value.(string)
-		if !ok {
+		var text *string
+		if err := json.Unmarshal(raw, &text); err != nil {
 			return nil, false
 		}
-		jwk[name] = text
+		if text != nil {
+			jwk[name] = *text
+		}
 	}
 	return jwk, jwk["kty"] != "OKP" || jwk["crv"] == "Ed25519"
 }
