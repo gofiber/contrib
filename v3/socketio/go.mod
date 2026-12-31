@@ -3,7 +3,7 @@ module github.com/gofiber/contrib/v3/socketio
 go 1.26.0
 
 require (
-	github.com/gofiber/contrib/v3/websocket v1.3.4
+	github.com/gofiber/contrib/v3/websocket v1.3.5
 	github.com/gofiber/fiber/v3 v3.8.0
 	github.com/gofiber/utils/v2 v2.8.0
 	github.com/google/uuid v1.6.0
