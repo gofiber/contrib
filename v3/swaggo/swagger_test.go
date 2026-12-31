@@ -489,21 +489,41 @@ func Test_Swagger_Redirect_Location_From_Route_Without_Wildcard(t *testing.T) {
 	}
 }
 
+// barrierSwag holds every ReadDoc call until all the expected ones have arrived,
+// so the requests are in the handler at the same time.
+type barrierSwag struct {
+	wg sync.WaitGroup
+}
+
+func (s *barrierSwag) ReadDoc() string {
+	s.wg.Done()
+	s.wg.Wait()
+	return (&mockedSwag{}).ReadDoc()
+}
+
+var (
+	barrierDoc          = &barrierSwag{}
+	barrierRegistration sync.Once
+)
+
 func Test_Swagger_ConcurrentDocRequests(t *testing.T) {
-	registrationOnce.Do(func() {
-		swag.Register(swag.Name, &mockedSwag{})
+	const instanceName = "concurrent"
+	barrierRegistration.Do(func() {
+		swag.Register(instanceName, barrierDoc)
 	})
 
 	app := fiber.New()
-	app.Get("/swag/*", New())
+	app.Get("/swag/*", New(Config{InstanceName: instanceName}))
 
-	start := make(chan struct{})
+	const requests = 2
+	barrierDoc.wg.Add(requests)
+	expected := (&mockedSwag{}).ReadDoc()
+
 	var wg sync.WaitGroup
-	for range 8 {
+	for range requests {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			<-start
 
 			req, err := http.NewRequest(http.MethodGet, "/swag/doc.json", nil)
 			if err != nil {
@@ -519,8 +539,15 @@ func Test_Swagger_ConcurrentDocRequests(t *testing.T) {
 			if resp.StatusCode != http.StatusOK {
 				t.Errorf("status: got %d, expected %d", resp.StatusCode, http.StatusOK)
 			}
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Errorf("read body: %v", err)
+				return
+			}
+			if string(body) != expected {
+				t.Errorf("body: got %q, expected the registered document", body)
+			}
 		}()
 	}
-	close(start)
 	wg.Wait()
 }
