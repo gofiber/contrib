@@ -1302,15 +1302,10 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 	}
 
 	var wg sync.WaitGroup
-	open := make([]*websocket.Conn, 0, len(conns)) // kept here, as a connection that winds down lets go of its own
 	for _, c := range conns {
 		kws, ok := c.(*Websocket)
 		if !ok {
 			continue
-		}
-		conn := kws.conn()
-		if conn != nil {
-			open = append(open, conn)
 		}
 		wg.Add(1)
 		go func(kws *Websocket) {
@@ -1321,11 +1316,6 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 				kws.fireEvent(EventClose, nil, nil)
 				kws.disconnected(nil)
 			})
-			if conn != nil {
-				// The close frame, also that of a Close elsewhere, goes out on a goroutine of its own, which this waits for;
-				// the process may exit next.
-				_ = conn.Close()
-			}
 		}(kws)
 	}
 
@@ -1339,7 +1329,6 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
-		var closing sync.WaitGroup
 		for _, c := range pool.snapshot() {
 			kws, ok := c.(*Websocket)
 			if !ok {
@@ -1348,18 +1337,11 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 			// Mark disconnected (clears isAlive, removes from pool) before the
 			// force close so later emits cannot target a closed connection.
 			kws.disconnected(ctx.Err())
-			// Together, since each may wait a moment for its close frame.
-			closing.Go(kws.closeConn)
+			if conn := kws.conn(); conn != nil {
+				_ = conn.NetConn().Close() // Close alone would still give the peer a moment to answer
+			}
+			kws.closeConn()
 		}
-		// Those that left the pool may still be waiting for theirs. A slow peer's gets no more than that moment.
-		for _, conn := range open {
-			closing.Go(func() {
-				cut := time.AfterFunc(100*time.Millisecond, func() { _ = conn.NetConn().Close() })
-				_ = conn.Close()
-				cut.Stop()
-			})
-		}
-		closing.Wait()
 		return ctx.Err()
 	}
 }

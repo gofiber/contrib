@@ -63,6 +63,7 @@ var (
 	errBadCompression      = errors.New("websocket: invalid compression level")
 	errInvalidControlFrame = errors.New("websocket: invalid control frame")
 	errBadCloseCode        = errors.New("websocket: close code may not be sent")
+	errWriteClosed         = errors.New("websocket: write closed")
 )
 
 // Conn is a WebSocket connection with gorilla's method set. Deadlines and the
@@ -484,7 +485,7 @@ type msgWriter struct {
 }
 
 func (w *msgWriter) Write(p []byte) (int, error) {
-	if err := w.c.beginWrite(); err != nil {
+	if err := w.begin(); err != nil {
 		return 0, err
 	}
 	n, err := w.w.Write(p)
@@ -492,20 +493,30 @@ func (w *msgWriter) Write(p []byte) (int, error) {
 }
 
 func (w *msgWriter) Close() error {
+	err := w.begin()
 	if w.c.mw == w {
 		w.c.mw = nil
 	}
-	if err := w.c.beginWrite(); err != nil {
+	if err != nil {
 		return err
 	}
 	return w.c.endWrite(w.w.Close())
 }
 
-// WriteControl sends a control message. A Close frame goes out on its own
-// goroutine, which then waits for the reply until deadline; Close gives it
-// 100 ms. A Close code that may not be sent is refused. A Ping goes out the same
-// way with the package's payload, and is skipped while another is in flight. A
-// Pong is skipped, as the package has sent the one a ping asks for.
+// begin begins a write, unless w is closed: past the write deadline that would fail the connection.
+func (w *msgWriter) begin() error {
+	if w.c.mw != w {
+		return errWriteClosed
+	}
+	return w.c.beginWrite()
+}
+
+// WriteControl sends a control message. It returns once a Close frame is out,
+// after a message being written; the reply may then take until deadline, or 100 ms
+// once Close is called. A Close code that may not be sent is refused. A Ping goes
+// out on a goroutine of its own with the package's payload, and is skipped while
+// another is in flight. A Pong is skipped, as the package has sent the one a ping
+// asks for.
 func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) error {
 	if messageType == CloseMessage && c.inClose.Load() {
 		return nil
@@ -528,18 +539,17 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 		if !c.closeSent.CompareAndSwap(false, true) {
 			return ErrCloseSent
 		}
+		ctx, cancel := deadlineContext(deadline)
+		ws, closed := c.ws, c.closed // not c, as with a Ping
 		go func() {
-			defer close(c.closed)
-			ctx, cancel := deadlineContext(deadline)
+			defer close(closed)
 			defer cancel()
-			// The library gives up on a frame stuck behind a blocked write after five seconds, before the deadline.
-			for c.ws.Close(ctx, code, reason) != nil {
-				if deadline.IsZero() || ctx.Err() != nil {
-					_ = c.ws.CloseNow()
-				}
+			// The library gives up on a frame behind a blocked write after five seconds.
+			for ws.Close(ctx, code, reason) != nil && ctx.Err() == nil {
 			}
+			_ = ws.CloseNow()
 		}()
-		return nil
+		return c.awaitCloseFrame(ctx)
 	case PingMessage:
 		if c.closeSent.Load() {
 			return ErrCloseSent
@@ -564,41 +574,50 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 	return errBadMessageType
 }
 
-// Close closes the connection without sending a Close frame. After
-// WriteControl of a Close frame it first lets that frame go out, until the
-// deadline given there, and gives the peer up to 100 ms to answer it.
+// awaitCloseFrame returns once the Close frame is out, or with the reason why it cannot go out any more.
+func (c *Conn) awaitCloseFrame(ctx context.Context) error {
+	for wait := time.Millisecond; !c.closeFrameOut(); wait = min(2*wait, closeGrace) {
+		select {
+		case <-time.After(wait):
+		case <-c.closed:
+			err := context.Cause(c.ws.Context())
+			if code, ok := CloseCode(err); ok && code != closeAbnormalClosure {
+				return nil // answered already
+			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return os.ErrDeadlineExceeded
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// closeFrameOut reports whether the Close frame is out: the library then refuses any other frame with net.ErrClosed.
+// The message or Ping that asks is never sent, as its context is done.
+func (c *Conn) closeFrameOut() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), closeGrace/10)
+	defer cancel()
+	w, err := c.ws.Writer(ctx, websocket.MessageBinary)
+	cancel()
+	if err == nil {
+		err = w.Close()
+	} else { // a message is still being written, or a NextWriter was left open
+		err = c.ws.Ping(ctx)
+	}
+	return errors.Is(err, net.ErrClosed) && c.ws.Context().Err() == nil
+}
+
+// Close closes the connection without sending a Close frame. After WriteControl
+// of one it first gives the peer up to 100 ms to answer.
 func (c *Conn) Close() error {
 	if c.closeSent.Load() {
-		t := time.NewTicker(closeGrace)
-		defer t.Stop()
-		for pending := true; pending; {
-			select {
-			case <-c.closed: // also once the deadline has passed
-				pending = false
-			case <-t.C:
-				pending = c.closeFramePending()
-			}
+		select {
+		case <-c.closed:
+		case <-time.After(closeGrace):
 		}
 	}
 	return c.ws.CloseNow()
-}
-
-// closeFramePending reports whether the Close frame waits for a peer that reads
-// slowly: behind a message still being written, or for room in the socket.
-func (c *Conn) closeFramePending() bool {
-	if c.wr.active.Load() > 0 {
-		return true
-	}
-	// Once the frame is out, the library fails every write with net.ErrClosed. This message only asks: its context
-	// is done before its first frame, so nothing is sent.
-	ctx, cancel := context.WithTimeout(context.Background(), closeGrace)
-	defer cancel()
-	w, err := c.ws.Writer(ctx, websocket.MessageBinary)
-	if err != nil {
-		return false // a NextWriter was left open, so it cannot ask
-	}
-	cancel()
-	return !errors.Is(w.Close(), net.ErrClosed)
 }
 
 // Subprotocol returns the negotiated subprotocol.
@@ -668,9 +687,10 @@ func validCloseCode(code websocket.StatusCode) bool {
 	return code >= 1000 && code <= 1003 || code >= 1007 && code <= 1014 || code >= 3000 && code <= 4999
 }
 
+// deadlineContext returns a context for t. Without a deadline in it, the library would set one of five seconds.
 func deadlineContext(t time.Time) (context.Context, context.CancelFunc) {
 	if t.IsZero() {
-		return context.WithCancel(context.Background())
+		return context.WithTimeout(context.Background(), math.MaxInt64)
 	}
 	return context.WithDeadline(context.Background(), t)
 }

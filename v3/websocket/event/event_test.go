@@ -483,56 +483,41 @@ func TestCloseAllSendsGoingAway(t *testing.T) {
 	require.Empty(t, pool.snapshot())
 }
 
-// CloseAll returns once each connection is closed, also when no peer answers, and waits for them together.
-func TestCloseAllClosesBeforeItReturns(t *testing.T) {
-	for name, timeout := range map[string]time.Duration{
-		"in time": 5 * time.Second,
-		"expired": 10 * time.Millisecond, // the connections left the pool by then, but still wait for their peers
-	} {
-		t.Run(name, func(t *testing.T) {
-			resetState()
-			const numConn = 20
-			accepted := make(chan net.Conn, numConn)
-			app := fiber.New()
-			ln := fasthttputil.NewInmemoryListener()
-			defer func() {
-				_ = app.Shutdown()
-				_ = ln.Close()
-			}()
-			app.Use(upgradeMiddleware)
-			app.Get("/", New(func(kws *Websocket) { accepted <- kws.Conn.NetConn() }))
-			go func() { _ = app.Listener(ln) }()
+// Close and CloseAll return once the close frames are out. The process may exit next, which closing the sockets stands for.
+func TestCloseFramesAreOutOnReturn(t *testing.T) {
+	resetState()
+	const numConn = 20
+	accepted := make(chan *Websocket, numConn)
+	app := fiber.New()
+	ln := fasthttputil.NewInmemoryListener()
+	defer func() {
+		_ = app.Shutdown()
+		_ = ln.Close()
+	}()
+	app.Use(upgradeMiddleware)
+	app.Get("/", New(func(kws *Websocket) { accepted <- kws }))
+	go func() { _ = app.Listener(ln) }()
 
-			dialer := &websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) { return ln.Dial() }}
-			conns := make([]net.Conn, 0, numConn)
-			for range numConn {
-				client, _, err := dialWithRetry(dialer, "ws://"+ln.Addr().String())
-				require.NoError(t, err)
-				defer client.Close()
-				conns = append(conns, <-accepted)
-			}
-			require.Eventually(t, func() bool { return len(pool.snapshot()) == numConn }, 2*time.Second, 10*time.Millisecond)
-
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
-			start := time.Now()
-			err := CloseAll(ctx, websocket.CloseGoingAway, "bye")
-			require.Less(t, time.Since(start), time.Second)
-			if name == "expired" {
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-			} else {
-				require.NoError(t, err)
-			}
-			// A moment for a close already under way on another goroutine, but less than the wait for the peer's reply.
-			require.Eventually(t, func() bool {
-				for _, conn := range conns {
-					if _, err := conn.Write([]byte("x")); err == nil {
-						return false
-					}
-				}
-				return true
-			}, 50*time.Millisecond, time.Millisecond, "a connection is still open")
-		})
+	dialer := &websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) { return ln.Dial() }}
+	var clients []*websocket.Conn
+	var sockets []net.Conn
+	for i := range numConn {
+		client, _, err := dialWithRetry(dialer, "ws://"+ln.Addr().String())
+		require.NoError(t, err)
+		defer client.Close()
+		clients = append(clients, client)
+		kws := <-accepted
+		sockets = append(sockets, kws.Conn.NetConn())
+		if i%2 == 0 {
+			kws.Close()
+			_ = sockets[i].Close()
+		}
+	}
+	require.NoError(t, CloseAll(context.Background(), websocket.CloseGoingAway, "bye"))
+	for i, client := range clients {
+		_ = sockets[i].Close()
+		_, _, err := client.ReadMessage()
+		require.True(t, websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway), "connection %d: %v", i, err)
 	}
 }
 
@@ -569,7 +554,7 @@ func TestCloseAllWithAMessageInFlight(t *testing.T) {
 				}
 				return
 			}
-			time.Sleep(5500 * time.Millisecond) // the library gives a close frame behind a write five seconds
+			time.Sleep(300 * time.Millisecond)
 			_, msg, err := client.ReadMessage()
 			require.NoError(t, err)
 			require.Len(t, msg, size)
@@ -578,52 +563,6 @@ func TestCloseAllWithAMessageInFlight(t *testing.T) {
 			require.NoError(t, <-done)
 		})
 	}
-}
-
-// CloseAll also waits for the close frame of a connection that Close is closing already.
-func TestCloseAllWaitsForAnotherClose(t *testing.T) {
-	resetState()
-	accepted := make(chan *Websocket, 2)
-	closing, release := make(chan struct{}), make(chan struct{})
-	var events atomic.Int32
-	On(EventClose, func(*EventPayload) {
-		if events.Add(1) == 1 {
-			close(closing)
-			<-release
-		} else {
-			close(release) // by CloseAll for the other connection, so it has listed both
-		}
-	})
-	app := fiber.New()
-	ln := fasthttputil.NewInmemoryListener()
-	defer func() {
-		_ = app.Shutdown()
-		_ = ln.Close()
-	}()
-	app.Use(upgradeMiddleware)
-	app.Get("/", New(func(kws *Websocket) { accepted <- kws }))
-	go func() { _ = app.Listener(ln) }()
-
-	dialer := &websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) { return ln.Dial() }}
-	silent, _, err := dialWithRetry(dialer, "ws://"+ln.Addr().String())
-	require.NoError(t, err)
-	defer silent.Close()
-	kws := <-accepted
-	other, _, err := dialWithRetry(dialer, "ws://"+ln.Addr().String())
-	require.NoError(t, err)
-	defer other.Close()
-	go func() { _, _, _ = other.ReadMessage() }() // answers the close frame, so that CloseAll need not wait for it
-	conn := kws.Conn.NetConn()
-	require.Eventually(t, func() bool { return len(pool.snapshot()) == 2 }, 2*time.Second, 10*time.Millisecond)
-
-	go kws.Close()
-	<-closing
-	require.NoError(t, CloseAll(context.Background(), websocket.CloseGoingAway, "bye"))
-	// As above: a moment for the other goroutine, but less than the wait for the peer's reply.
-	require.Eventually(t, func() bool {
-		_, err := conn.Write([]byte("x"))
-		return err != nil
-	}, 50*time.Millisecond, time.Millisecond, "the connection is still open")
 }
 
 func TestCloseSendsFormatCloseMessage(t *testing.T) {

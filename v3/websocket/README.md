@@ -191,21 +191,20 @@ context-based API, with these differences:
   before, and also closes the connection. The close handler also runs for the Close frame the
   library sends after a protocol error by the peer, which then fails the read with that
   `CloseError`.
-- `WriteControl` sends a Ping or Close frame from its own goroutine and returns without its
-  write error. A Ping carries the library's payload rather than the one given, and is skipped
-  while an earlier one waits for its Pong, at most until the earlier Ping's deadline
+- `WriteControl` sends a Ping from its own goroutine and returns without its write error. The
+  Ping carries the library's payload rather than the one given, and is skipped while an
+  earlier one waits for its Pong, at most until the earlier Ping's deadline
   (`WriteMessage` uses the write deadline). The library only sees a Pong while a read is in
   progress, so a handler that pings but never reads sends the next Ping only once that
   deadline has passed, and none after a Ping without one. A Pong written outside a ping
   handler is skipped as well, so use a Ping as a heartbeat.
 - A Close frame without a status is sent as a normal closure, and one with a code RFC 6455
-  section 7.4 does not allow on the wire is refused. After `WriteControl` of a Close frame,
-  `Close` lets a message still being written and that frame go out, and then waits up to 100 ms
-  for the reply before it closes the socket. Until the peer's reply arrives the library reads on
-  its own between your reads, and with a read limit also within the message a read has begun:
-  data messages that arrive meanwhile can be discarded, and pings and pongs do not reach the
-  handlers. The deadline given to `WriteControl` bounds all of this, and the connection is closed
-  when it passes.
+  section 7.4 does not allow on the wire is refused. `WriteControl` still returns once the frame
+  is out; `Close` then gives the peer up to 100 ms to reply before it closes the socket. Until
+  the reply arrives the library reads on its own between your reads, and with a read limit also
+  within the message a read has begun: data messages that arrive meanwhile can be discarded, and
+  pings and pongs do not reach the handlers. The deadline given to `WriteControl` also bounds the
+  wait for the reply, and the connection is closed when it passes.
 - A ping whose Pong cannot be sent within five seconds, because a write is blocked, closes the
   connection. Before, that Pong was skipped.
 - A panic in a ping or pong handler closes the connection before `RecoverHandler` runs, so the

@@ -265,49 +265,41 @@ func TestStaleReaderReturnsEOF(t *testing.T) {
 	require.NoError(t, receive(t, got))
 }
 
-// Close right after WriteControl of a Close frame does not cut the frame off.
-func TestCloseAfterWriteControlSendsTheFrame(t *testing.T) {
-	sent := make(chan error, 1)
-	app := setupTestApp(Config{}, func(c *Conn) {
-		sent <- c.WriteControl(CloseMessage, FormatCloseMessage(4001, "done"), time.Now().Add(time.Second))
-		_ = c.Close()
-	})
-	defer app.Shutdown()
-
-	conn := dialTestApp(t)
-	require.NoError(t, receive(t, sent))
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
-	_, _, err := conn.ReadMessage()
-	assert.True(t, websocket.IsCloseError(err, 4001), "expected a 4001 close, got %v", err)
-}
-
-// Close leaves a message on its way to a slow peer, and the Close frame behind it, the time WriteControl
-// was given; the 100 ms are for the peer's answer.
-func TestCloseLetsASlowPeerRead(t *testing.T) {
+// WriteControl returns once the Close frame is out, however long the peer takes to read what comes before it, and
+// without a deadline the peer may take as long to answer. The process may exit next, which closing the socket stands for.
+func TestWriteControlSendsTheCloseFrame(t *testing.T) {
 	const size = 6 << 20
+	answered := make(chan error, 1)
 	app := setupTestApp(Config{}, func(c *Conn) {
+		if c.Query("read") != "" {
+			_ = c.WriteMessage(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""))
+			_, _, err := c.ReadMessage()
+			answered <- err
+			return
+		}
 		go func() { _ = c.WriteMessage(BinaryMessage, make([]byte, size)) }()
 		time.Sleep(50 * time.Millisecond)
-		_ = c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Now().Add(30*time.Second))
-		_ = c.Close()
+		_ = c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Time{})
+		_ = c.NetConn().Close()
 	})
 	defer app.Shutdown()
 
 	conn := dialTestApp(t)
 	require.NoError(t, conn.NetConn().(*net.TCPConn).SetReadBuffer(64<<10))
-	_, r, err := conn.NextReader()
+	late, _, err := websocket.DefaultDialer.Dial("ws://localhost:3000/ws/message?read=1", nil)
 	require.NoError(t, err)
-	n, buf := 0, make([]byte, 64<<10)
-	for err == nil {
-		var m int
-		m, err = r.Read(buf)
-		n += m
-		time.Sleep(5 * time.Millisecond)
-	}
-	require.ErrorIs(t, err, io.EOF)
-	assert.Equal(t, size, n)
-	_, _, err = conn.NextReader()
+	defer late.Close()
+	time.Sleep(5500 * time.Millisecond) // the library gives both five seconds
+
+	_, p, err := conn.ReadMessage()
+	require.NoError(t, err)
+	assert.Len(t, p, size)
+	_, _, err = conn.ReadMessage()
 	assert.True(t, websocket.IsCloseError(err, websocket.CloseNormalClosure), "expected a 1000 close, got %v", err)
+
+	_, _, err = late.ReadMessage() // answers the frame
+	assert.True(t, websocket.IsCloseError(err, websocket.CloseNormalClosure), "expected a 1000 close, got %v", err)
+	assert.True(t, IsCloseError(receive(t, answered), CloseNormalClosure), "the answer was not waited for")
 }
 
 // pipeListener hands out the server ends of pipes, whose writes block until the peer reads.
@@ -317,30 +309,36 @@ func (l pipeListener) Accept() (net.Conn, error) { return <-l, nil }
 func (pipeListener) Close() error                { return nil }
 func (pipeListener) Addr() net.Addr              { return &net.TCPAddr{} }
 
-// A Ping the peer has not answered does not make Close give up on a Close frame the peer has yet to read.
-func TestCloseFrameOutlastsUnansweredPing(t *testing.T) {
-	app := fiber.New()
-	app.Get("/", New(func(c *Conn) {
-		_ = c.WriteControl(PingMessage, nil, time.Now().Add(10*time.Second))
-		time.Sleep(50 * time.Millisecond)
-		_ = c.WriteControl(CloseMessage, FormatCloseMessage(4001, ""), time.Now().Add(5*time.Second))
-		_ = c.Close()
-	}))
-	ln := make(pipeListener)
-	go func() { _ = app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
-	conn, _, err := (&websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) {
-		client, server := net.Pipe()
-		ln <- server
-		return client, nil
-	}}).Dial("ws://pipe/", nil)
-	require.NoError(t, err)
-	defer conn.Close()
+// Neither an unanswered Ping nor a NextWriter left open hides that the Close frame waits for a peer that is slow to read.
+func TestStuckCloseFrameIsWaitedFor(t *testing.T) {
+	for name, before := range map[string]func(*Conn){
+		"unanswered ping": func(c *Conn) { _ = c.WriteControl(PingMessage, nil, time.Now().Add(10*time.Second)) },
+		"open writer":     func(c *Conn) { _, _ = c.NextWriter(TextMessage) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := fiber.New()
+			app.Get("/", New(func(c *Conn) {
+				before(c)
+				time.Sleep(50 * time.Millisecond)
+				_ = c.WriteControl(CloseMessage, FormatCloseMessage(4001, ""), time.Now().Add(5*time.Second))
+				_ = c.NetConn().Close()
+			}))
+			ln := make(pipeListener)
+			go func() { _ = app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
+			conn, _, err := (&websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) {
+				client, server := net.Pipe()
+				ln <- server
+				return client, nil
+			}}).Dial("ws://pipe/", nil)
+			require.NoError(t, err)
+			defer conn.Close()
 
-	_, err = io.ReadFull(conn.NetConn(), make([]byte, 2+8)) // the Ping, left unanswered
-	require.NoError(t, err)
-	time.Sleep(350 * time.Millisecond)
-	_, _, err = conn.ReadMessage()
-	assert.True(t, websocket.IsCloseError(err, 4001), "expected a 4001 close, got %v", err)
+			conn.SetPingHandler(func(string) error { return nil })
+			time.Sleep(200 * time.Millisecond)
+			_, _, err = conn.ReadMessage()
+			assert.True(t, websocket.IsCloseError(err, 4001), "expected a 4001 close, got %v", err)
+		})
+	}
 }
 
 // Writes after a Close frame was sent fail with ErrCloseSent, as in gorilla.
@@ -528,6 +526,28 @@ func TestWriteDeadlinePassedWithWriterOpen(t *testing.T) {
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
 	_, _, err := conn.ReadMessage()
 	require.Error(t, err)
+}
+
+// Closing a NextWriter again, as a defer does, is an error but no write past the deadline.
+func TestWriterClosedAgainAfterTheDeadline(t *testing.T) {
+	got := make(chan [3]error, 1)
+	app := setupTestApp(Config{}, func(c *Conn) {
+		require.NoError(t, c.SetWriteDeadline(time.Now().Add(50*time.Millisecond)))
+		w, err := c.NextWriter(TextMessage)
+		require.NoError(t, err)
+		first := w.Close()
+		time.Sleep(100 * time.Millisecond)
+		again := w.Close()
+		require.NoError(t, c.SetWriteDeadline(time.Time{}))
+		got <- [3]error{first, again, c.WriteMessage(TextMessage, []byte("next"))}
+	})
+	defer app.Shutdown()
+
+	dialTestApp(t)
+	errs := receive(t, got)
+	require.NoError(t, errs[0])
+	require.Error(t, errs[1])
+	require.NoError(t, errs[2])
 }
 
 // A read that the closing of a timed-out write ends reports the timeout.
@@ -781,15 +801,16 @@ func TestRepeatedReadOfFailedConnectionPanics(t *testing.T) {
 }
 
 func TestCloseStuckBehindWriteClosesTheConnection(t *testing.T) {
-	got := make(chan error, 1)
+	got, closed := make(chan error, 1), make(chan error, 1)
 	app := setupTestApp(Config{}, func(c *Conn) {
 		go func() { got <- c.WriteMessage(BinaryMessage, make([]byte, 64<<20)) }()
 		time.Sleep(100 * time.Millisecond)
-		_ = c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Now().Add(100*time.Millisecond))
+		closed <- c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Now().Add(100*time.Millisecond))
 		time.Sleep(time.Second)
 	})
 	defer app.Shutdown()
 
 	dialTestApp(t) // reads nothing
 	require.Error(t, receive(t, got))
+	require.ErrorIs(t, receive(t, closed), os.ErrDeadlineExceeded)
 }
