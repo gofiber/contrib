@@ -141,8 +141,8 @@ github.com/lestrrat-go/httpcc v1.0.2 h1:1J20DLLFhBEU9Gf3E30LPY/TKn/cOTzDDxhX+Qfv
 github.com/lestrrat-go/httpcc v1.0.2/go.mod h1:qiltp3Mt56+55GPVCbTdM9MlqhvzyuL6W/NMDA8vA5E=
 github.com/lestrrat-go/httprc/v3 v3.0.7 h1:1NdHGWhAzibo5HH55HDcR/+AyddIFac6c4POzMc3vS4=
 github.com/lestrrat-go/httprc/v3 v3.0.7/go.mod h1:5NmXvlVmq1eDUQjwVjkjCxFHAFig5LuC2Aa2dL/yyEk=
-github.com/lestrrat-go/jwx/v3 v3.6.1 h1:rjsvcMCvAixsqt20m54fSwdEjsNUl44xPJ3YVyaExvg=
-github.com/lestrrat-go/jwx/v3 v3.6.1/go.mod h1:6gveA07m2CKy3inoyA+Wcr9sPQH/OSvjsJEw8cnMLYs=
+github.com/lestrrat-go/jwx/v3 v3.6.3 h1:v164stkloo/Jnr05vbDNdl/lj5nDF6R6jSY/7/AtnEo=
+github.com/lestrrat-go/jwx/v3 v3.6.3/go.mod h1:6gveA07m2CKy3inoyA+Wcr9sPQH/OSvjsJEw8cnMLYs=
 github.com/lestrrat-go/option/v2 v2.0.0 h1:XxrcaJESE1fokHy3FpaQ/cXW8ZsIdWcdFzzLOcID3Ss=
 github.com/lestrrat-go/option/v2 v2.0.0/go.mod h1:oSySsmzMoR0iRzCDCaUfsCzxQHUEuhOViQObyy7S6Vg=
 github.com/lufia/plan9stats v0.0.0-20260330125221-c963978e514e h1:Q6MvJtQK/iRcRtzAscm/zF23XxJlbECiGPyRicsX+Ak=
