@@ -128,7 +128,8 @@ type SigningKey struct {
 	//
 	// RFC 7518 requires an HMAC key of at least 256, 384 or 512 bits for HS256,
 	// HS384 and HS512, and an RSA key of at least 2048 bits. New panics for a
-	// smaller one.
+	// smaller one. Without a JWTAlg it can only ask for the least of these, and
+	// a token whose algorithm needs a larger key is refused.
 	Key any
 }
 
@@ -195,7 +196,7 @@ func makeCfg(config []Config) (cfg Config) {
 			if cfg.SigningKeys != nil {
 				givenKeys = make(map[string]keyfunc.GivenKey, len(cfg.SigningKeys))
 				for kid, key := range cfg.SigningKeys {
-					requireKeySize(key)
+					panicIfUndersized(key)
 					givenKeys[kid] = keyfunc.NewGivenCustom(key.Key, keyfunc.GivenKeyOptions{
 						Algorithm: key.JWTAlg,
 					})
@@ -211,7 +212,7 @@ func makeCfg(config []Config) (cfg Config) {
 				cfg.KeyFunc = keyfunc.NewGiven(givenKeys).Keyfunc
 			}
 		} else {
-			requireKeySize(cfg.SigningKey)
+			panicIfUndersized(cfg.SigningKey)
 			cfg.KeyFunc = signingKeyFunc(cfg.SigningKey)
 		}
 	}
@@ -227,8 +228,8 @@ func makeCfg(config []Config) (cfg Config) {
 
 	// RFC 7515 Section 4.1.11 requires critical header parameters to be
 	// understood before the JWS is accepted, and github.com/golang-jwt/jwt does
-	// not check them. The guard wraps a caller supplied key function too, so the
-	// rule holds however the keys are resolved.
+	// not check them. Both guards wrap a caller supplied key function too, so
+	// their rules hold however the keys are resolved.
 	cfg.KeyFunc = criticalHeaderGuard(tokenGuard(cfg.KeyFunc), knownCriticalHeaders(cfg.KnownCriticalHeaders))
 
 	return cfg

@@ -15,8 +15,9 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-// tokenGuard wraps a key function with the validation steps of RFC 7515 and
-// RFC 7519 that github.com/golang-jwt/jwt leaves out.
+// tokenGuard wraps a key function with what github.com/golang-jwt/jwt leaves
+// out: that a token is made of UTF-8 encoded JSON objects (RFC 7519), and that
+// its key is one RFC 7518 allows with the algorithm.
 func tokenGuard(next jwt.Keyfunc) jwt.Keyfunc {
 	return func(token *jwt.Token) (any, error) {
 		if err := checkTokenJSON(token.Raw); err != nil {
@@ -30,7 +31,7 @@ func tokenGuard(next jwt.Keyfunc) jwt.Keyfunc {
 	}
 }
 
-// segmentBuffers keeps the buffers checkTokenJSON decodes into off the heap.
+// segmentBuffers reuses the buffers checkTokenJSON decodes into.
 var segmentBuffers = sync.Pool{New: func() any { return new([]byte) }}
 
 // checkTokenJSON covers RFC 7519 Section 7.2 steps 4 and 10: header and claims
@@ -66,10 +67,12 @@ func decodeSegment(dst []byte, segment string) ([]byte, error) {
 // set only that key is left out.
 func checkKey(method jwt.SigningMethod, key any) (any, error) {
 	unfit := func(key jwt.VerificationKey) bool {
-		return requiredKeySize(method.Alg(), key) > 0 || !onCurve(method, key)
+		_, small := undersized(method.Alg(), key)
+		return small || !onCurve(method.Alg(), key)
 	}
 	if set, ok := key.(jwt.VerificationKeySet); ok {
 		if slices.ContainsFunc(set.Keys, unfit) {
+			// Cloned because requests may share the set.
 			set.Keys = slices.DeleteFunc(slices.Clone(set.Keys), unfit)
 			return set, nil
 		}
@@ -81,11 +84,11 @@ func checkKey(method jwt.SigningMethod, key any) (any, error) {
 	return key, nil
 }
 
-// requiredKeySize returns the size in bits RFC 7518 Sections 3.2, 3.3 and 3.5
-// require of the key when it is smaller than that, and 0 when it is not. With
-// no algorithm it goes by the least any of them requires.
-func requiredKeySize(alg string, key any) int {
-	var size, required int
+// undersized reports whether RFC 7518 Sections 3.2, 3.3 and 3.5 require a
+// larger key, and of how many bits. With no algorithm it goes by the least any
+// of them requires.
+func undersized(alg string, key any) (required int, small bool) {
+	size := 0
 	switch key := key.(type) {
 	case []byte:
 		size = len(key) * 8
@@ -98,90 +101,42 @@ func requiredKeySize(alg string, key any) int {
 			required = 512
 		}
 	case *rsa.PublicKey:
+		required = 2048
 		if key != nil && key.N != nil {
 			size = key.N.BitLen()
 		}
-		switch alg {
-		case RS256, RS384, RS512, PS256, PS384, PS512, "":
-			required = 2048
-		}
 	}
-	if size < required {
-		return required
-	}
-	return 0
+	return required, size < required
 }
 
-// requireKeySize panics when a configured key is too small to be used.
-func requireKeySize(key SigningKey) {
+// panicIfUndersized refuses a configured key that is too small to be used.
+func panicIfUndersized(key SigningKey) {
 	keys := []jwt.VerificationKey{key.Key}
 	if set, ok := key.Key.(jwt.VerificationKeySet); ok {
 		keys = set.Keys
 	}
 	for _, k := range keys {
-		if bits := requiredKeySize(key.JWTAlg, k); bits > 0 {
+		if bits, small := undersized(key.JWTAlg, k); small {
 			panic(fmt.Sprintf("Fiber: JWT middleware configuration: SigningKey.Key is too small: RFC 7518 requires at least %d bits", bits))
 		}
 	}
 }
 
-// onCurve reports whether an ECDSA key is on the curve RFC 7518 Section 3.4
-// ties the algorithm to.
-func onCurve(method jwt.SigningMethod, key any) bool {
-	ecdsaMethod, ok := method.(*jwt.SigningMethodECDSA)
+// ecdsaCurves are the curves RFC 7518 Section 3.4 ties the algorithms to.
+var ecdsaCurves = map[string]string{ES256: P256, ES384: P384, ES512: P521}
+
+// onCurve reports whether an ECDSA key is complete and for the curve of the algorithm.
+func onCurve(alg string, key any) bool {
+	curve, ok := ecdsaCurves[alg]
 	if !ok {
 		return true
 	}
 	public, ok := key.(*ecdsa.PublicKey)
-	return !ok || (public != nil && public.Curve != nil && public.Curve.Params().BitSize == ecdsaMethod.CurveBits)
-}
-
-// jwkMembers are the JWK members keyfunc reads.
-var jwkMembers = [...]string{"alg", "crv", "e", "k", "kid", "kty", "n", "use", "x", "y"}
-
-// understoodKeys reduces a JWK Set to what keyfunc may use of it.
-//
-// keyfunc matches member names without regard to case, so that a member such
-// as "Use" replaces "use", while RFC 7517 Section 4 has a member that is not
-// understood ignored. It also does not look at "crv" in an OKP key, although
-// RFC 8037 Section 3.2 forbids signatures with X25519 and X448.
-func understoodKeys(body []byte) (json.RawMessage, error) {
-	var set map[string]json.RawMessage
-	if err := json.Unmarshal(body, &set); err != nil {
-		return nil, fmt.Errorf("parse JWK Set: %w", err)
+	if !ok {
+		return true
 	}
-	var keys []map[string]json.RawMessage
-	if raw, ok := set["keys"]; ok {
-		if err := json.Unmarshal(raw, &keys); err != nil {
-			return nil, fmt.Errorf("parse JWK Set: %w", err)
-		}
+	if public == nil || public.Curve == nil || public.X == nil || public.Y == nil { //nolint:staticcheck // Verify panics without them
+		return false
 	}
-
-	understood := make([]map[string]string, 0, len(keys))
-	for _, key := range keys {
-		if jwk, ok := understoodKey(key); ok {
-			understood = append(understood, jwk)
-		}
-	}
-	return json.Marshal(map[string]any{"keys": understood})
-}
-
-// understoodKey picks the members keyfunc reads. It reports false for a key
-// that cannot be used, which RFC 7517 Section 5 says to ignore.
-func understoodKey(key map[string]json.RawMessage) (map[string]string, bool) {
-	jwk := make(map[string]string, len(jwkMembers))
-	for _, name := range jwkMembers {
-		raw, ok := key[name]
-		if !ok {
-			continue
-		}
-		var text *string
-		if err := json.Unmarshal(raw, &text); err != nil {
-			return nil, false
-		}
-		if text != nil {
-			jwk[name] = *text
-		}
-	}
-	return jwk, jwk["kty"] != "OKP" || jwk["crv"] == "Ed25519"
+	return public.Params().Name == curve
 }

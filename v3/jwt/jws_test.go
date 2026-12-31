@@ -119,6 +119,12 @@ func TestUndersizedKeys(t *testing.T) {
 		}
 	}
 
+	require.Panics(t, func() {
+		jwtware.New(jwtware.Config{SigningKey: jwtware.SigningKey{Key: jwt.VerificationKeySet{
+			Keys: []jwt.VerificationKey{&large.PublicKey, &small.PublicKey},
+		}}})
+	})
+
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"keys":[{"kty":"oct","kid":"k","k":"c2VjcmV0"}]}`)
 	}))
@@ -152,9 +158,18 @@ func TestECDSACurveMatchesAlgorithm(t *testing.T) {
 	app := protectedApp(jwtware.Config{SigningKey: jwtware.SigningKey{JWTAlg: jwtware.ES512, Key: &small.PublicKey}})
 	require.Equal(t, fiber.StatusUnauthorized, doGet(t, app, mismatched).StatusCode)
 
-	// In a key set only the keys that are not on the curve are left out.
+	// Another curve of the same size is not the right one either.
+	other := *elliptic.P256().Params()
+	other.Name = "other"
+	app = protectedApp(jwtware.Config{SigningKey: jwtware.SigningKey{Key: &stdecdsa.PublicKey{Curve: &other, X: small.X, Y: small.Y}}})
+	es256 := signRaw(t, jwt.SigningMethodES256, small, `{"alg":"ES256"}`, `{}`)
+	require.Equal(t, fiber.StatusUnauthorized, doGet(t, app, "Bearer "+es256).StatusCode)
+
+	// In a key set only the keys that are not on the curve, or no keys at all, are left out.
 	app = protectedApp(jwtware.Config{SigningKey: jwtware.SigningKey{Key: jwt.VerificationKeySet{
-		Keys: []jwt.VerificationKey{&small.PublicKey, &right.PublicKey, &stdecdsa.PublicKey{}, (*stdecdsa.PublicKey)(nil)},
+		Keys: []jwt.VerificationKey{
+			&small.PublicKey, &stdecdsa.PublicKey{Curve: elliptic.P521()}, &stdecdsa.PublicKey{}, (*stdecdsa.PublicKey)(nil), &right.PublicKey,
+		},
 	}}})
 	require.Equal(t, fiber.StatusUnauthorized, doGet(t, app, mismatched).StatusCode)
 	valid := signRaw(t, jwt.SigningMethodES512, right, `{"alg":"ES512"}`, `{}`)
@@ -162,8 +177,8 @@ func TestECDSACurveMatchesAlgorithm(t *testing.T) {
 }
 
 // TestJWKSetMembers covers RFC 8037 Section 3.2, whose key agreement subtypes
-// must not be used for signing, and RFC 7517 Section 4, by which a member that
-// is not understood is ignored.
+// must not be used for signing, and RFC 7517 Sections 4 and 5, by which a member
+// that is not understood is ignored, and so is a key that cannot be used.
 func TestJWKSetMembers(t *testing.T) {
 	t.Parallel()
 
@@ -172,22 +187,28 @@ func TestJWKSetMembers(t *testing.T) {
 	token := "Bearer " + signRaw(t, jwt.SigningMethodEdDSA, private, `{"alg":"EdDSA","kid":"k"}`, `{}`)
 
 	for _, tc := range []struct {
-		name, members string
-		status        int
+		name, members, beside string // beside is another entry of the set, after the key
+		status                int
 	}{
 		{name: "signature subtype", members: `"crv":"Ed25519","alg":null`, status: fiber.StatusOK},
 		{name: "key agreement subtype", members: `"crv":"X25519"`, status: fiber.StatusUnauthorized},
 		{name: "no subtype", members: `"use":"sig"`, status: fiber.StatusUnauthorized},
 		{name: "unknown Alg", members: `"crv":"Ed25519","Alg":"private"`, status: fiber.StatusOK},
-		{name: "unknown Use of another type", members: `"crv":"Ed25519","Use":{}`, status: fiber.StatusOK},
 		{name: "unknown number out of range", members: `"crv":"Ed25519","ext":1e400`, status: fiber.StatusOK},
 		{name: "unknown Use beside use", members: `"crv":"Ed25519","use":"enc","Use":"sig"`, status: fiber.StatusUnauthorized},
+		{name: "use of another type", members: `"crv":"Ed25519","use":1`, status: fiber.StatusUnauthorized},
+		{name: "member of another key type", members: `"crv":"Ed25519","n":1`, status: fiber.StatusOK},
+		{name: "entry that is no key", members: `"crv":"Ed25519"`, beside: `,"x"`, status: fiber.StatusOK},
+		{
+			name: "encryption key with the same kid", members: `"crv":"Ed25519"`,
+			beside: `,{"kty":"oct","kid":"k","use":"enc","k":"AAAA"}`, status: fiber.StatusOK,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			set := `{"keys":[{"kty":"OKP","kid":"k","x":"` +
-				base64.RawURLEncoding.EncodeToString(public) + `",` + tc.members + `}]}`
+				base64.RawURLEncoding.EncodeToString(public) + `",` + tc.members + `}` + tc.beside + `]}`
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = io.WriteString(w, set)
 			}))
@@ -197,4 +218,11 @@ func TestJWKSetMembers(t *testing.T) {
 			require.Equal(t, tc.status, doGet(t, app, token).StatusCode)
 		})
 	}
+
+	// Without a "keys" array it is no JWK Set, and not an empty one either.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"Keys":[]}`)
+	}))
+	defer server.Close()
+	require.Panics(t, func() { jwtware.New(jwtware.Config{JWKSetURLs: []string{server.URL}}) })
 }

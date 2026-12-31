@@ -130,9 +130,9 @@ For an overview and additional examples, see the Fiber Extractors guide:
   an HMAC key needs at least 256 bits (32 bytes) for `HS256`, 384 (48 bytes) for
   `HS384` and 512 (64 bytes) for `HS512`, and an RSA key at least 2048 bits. `New`
   panics when a key in `SigningKey` or `SigningKeys` is too small for its `JWTAlg`,
-  or without a `JWTAlg` for every algorithm it could serve. A token verified by a
-  smaller key from `JWKSetURLs` or `KeyFunc` gets a 401. **This is a breaking
-  change**: earlier versions accepted such keys, so replace a short secret and
+  or without a `JWTAlg` for every algorithm it could serve. Otherwise a token
+  whose key is too small for its algorithm gets a 401. **This is a breaking
+  change**: v1.2.x and earlier accepted such keys, so replace a short secret and
   reissue its tokens before you upgrade.
 - **`exp` and `nbf`** are validated by default on every request by
   `github.com/golang-jwt/jwt/v5` ([RFC 7519 Sections 4.1.4 and
@@ -436,14 +436,14 @@ _Response_
 
 ```json
 {
-  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE0NjE5NTcxMzZ9.RB3arc4-OyzASAaUhC2W3ReWaXAt_z2Fd3BN4aWTgEY"
+  "token": "<token>"
 }
 ```
 
 _Request a restricted resource using the token in Authorization request header._
 
 ```bash
-curl localhost:3000/restricted -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE0NjE5NTcxMzZ9.RB3arc4-OyzASAaUhC2W3ReWaXAt_z2Fd3BN4aWTgEY"
+curl localhost:3000/restricted -H "Authorization: Bearer <token>"
 ```
 
 _Response_
