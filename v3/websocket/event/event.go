@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -951,8 +950,7 @@ func (kws *Websocket) run(ctx context.Context, cancelFunc context.CancelFunc, wg
 			return nil
 		})
 		conn.SetPingHandler(func(data string) error {
-			// Same short circuit as the pong handler. The pong is skipped too: Close writes
-			// its Close frame right after setting closing, and the library refuses writes after it.
+			// Same short circuit as the pong handler.
 			if kws.closing.Load() {
 				return nil
 			}
@@ -965,15 +963,7 @@ func (kws *Websocket) run(ctx context.Context, cancelFunc context.CancelFunc, wg
 			// deadline restarts here too.
 			_ = conn.SetReadDeadline(time.Now().Add(kws.settings.readIdleTimeout))
 			kws.fireOwnedEvent(EventPing, []byte(data), nil)
-			deadline := time.Now().Add(kws.settings.writeTimeout)
-			err := conn.WriteControl(PongMessage, []byte(data), deadline)
-			if errors.Is(err, websocket.ErrCloseSent) {
-				return nil
-			}
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				return nil
-			}
-			return err
+			return nil // the library has sent the pong already
 		})
 	}
 
@@ -1103,15 +1093,14 @@ func (kws *Websocket) finishAccept() {
 	})
 }
 
-// unblockRead closes the underlying network connection so a read goroutine
-// blocked in ReadMessage returns immediately.
+// unblockRead closes the connection so that a read goroutine blocked in
+// ReadMessage returns, after a close frame once the peer has answered it or
+// 100 ms have passed.
 //
-// Close is the only read-unblocking operation the websocket package documents
-// as safe to call concurrently with the read methods, so it is used here
-// instead of SetReadDeadline, which the package classifies as a read method
-// and which a pong handler could immediately push back into the future. The
-// Conn field is deliberately left in place: closeConn performs the final
-// cleanup once the goroutines have exited, and closing twice is harmless.
+// SetReadDeadline would not do: a pong handler could immediately push it back
+// into the future. The Conn field is deliberately left in place: closeConn
+// performs the final cleanup once the goroutines have exited, and closing twice
+// is harmless.
 func (kws *Websocket) unblockRead() {
 	if conn := kws.conn(); conn != nil {
 		_ = conn.Close()

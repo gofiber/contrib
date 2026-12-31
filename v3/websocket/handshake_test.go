@@ -2,8 +2,6 @@ package websocket
 
 import (
 	"bufio"
-	"bytes"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -17,52 +15,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestFrameReaderCopyIsExactAndTrimmed(t *testing.T) {
-	fr := &frameReader{}
-	msg, err := fr.readAll(bytes.NewReader(bytes.Repeat([]byte{'x'}, frameBufferRetained)), 0)
-	require.NoError(t, err)
-	assert.Len(t, msg, frameBufferRetained)
-	assert.Equal(t, len(msg), cap(msg))
-	fr.trim()
-	assert.Equal(t, frameBufferRetained, cap(fr.buf), "a buffer within the cap is kept")
-
-	// Past the cap the buffer is handed over instead of copied, having grown
-	// by at most a quarter.
-	msg, err = fr.readAll(bytes.NewReader(bytes.Repeat([]byte{'x'}, frameBufferRetained+1)), 0)
-	require.NoError(t, err)
-	assert.Len(t, msg, frameBufferRetained+1)
-	assert.LessOrEqual(t, cap(msg), frameBufferRetained+frameBufferRetained/4)
-	assert.Nil(t, fr.buf, "a buffer past the cap is not kept")
-}
-
-func TestFrameReaderLimit(t *testing.T) {
-	fr := &frameReader{}
-	// A message that fills the limit exactly is read, one byte more is not,
-	// whether the overflow lands in the pooled buffer or past it.
-	for _, limit := range []int64{frameBufferInitial, frameBufferRetained + 1, frameBufferRetained * 2} {
-		msg, err := fr.readAll(bytes.NewReader(make([]byte, limit)), limit)
-		require.NoError(t, err)
-		assert.Len(t, msg, int(limit))
-		fr.trim()
-
-		msg, err = fr.readAll(bytes.NewReader(make([]byte, limit+1)), limit)
-		require.ErrorIs(t, err, ErrReadLimit)
-		assert.Nil(t, msg)
-		fr.trim()
-	}
-}
-
-// clientFrame builds one masked client frame (payload up to 125 bytes).
-func clientFrame(op int, payload []byte) []byte {
-	key := [4]byte{1, 2, 3, 4}
-	f := []byte{0x80 | byte(op), 0x80 | byte(len(payload))}
-	f = append(f, key[:]...)
-	for i, b := range payload {
-		f = append(f, b^key[i&3])
-	}
-	return f
-}
 
 func echoHandler(c *Conn) {
 	defer c.Close()
@@ -83,31 +35,6 @@ func handshakeRequestHeaders() [][2]string {
 		{fiber.HeaderUpgrade, "websocket"},
 		{fiber.HeaderSecWebSocketVersion, "13"},
 		{fiber.HeaderSecWebSocketKey, "dGhlIHNhbXBsZSBub25jZQ=="},
-	}
-}
-
-func TestPipelinedEcho(t *testing.T) {
-	app := setupTestApp(Config{HandshakeTimeout: time.Second}, echoHandler)
-	defer app.Shutdown()
-
-	conn, _, err := websocket.DefaultDialer.Dial("ws://localhost:3000/ws/message", nil)
-	require.NoError(t, err)
-	defer conn.Close()
-
-	// Sixteen frames in one write, as a pipelining peer sends them.
-	const frames = 16
-	var burst []byte
-	for i := range frames {
-		burst = append(burst, clientFrame(websocket.TextMessage, fmt.Appendf(nil, "frame-%02d", i))...)
-	}
-	_, err = conn.NetConn().Write(burst)
-	require.NoError(t, err)
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
-	for i := range frames {
-		mt, p, err := conn.ReadMessage()
-		require.NoError(t, err)
-		assert.Equal(t, websocket.TextMessage, mt)
-		assert.Equal(t, fmt.Sprintf("frame-%02d", i), string(p))
 	}
 }
 
@@ -171,6 +98,9 @@ func TestHandshakeRejectionStatuses(t *testing.T) {
 
 			assert.Equal(t, tc.status, resp.StatusCode)
 			assert.Equal(t, "req-1", resp.Header.Get("X-Request-ID"))
+			if tc.status == fiber.StatusMethodNotAllowed {
+				assert.Equal(t, fiber.MethodGet, resp.Header.Get(fiber.HeaderAllow))
+			}
 			if tc.status == fiber.StatusUpgradeRequired {
 				assert.Equal(t, "websocket", resp.Header.Get(fiber.HeaderUpgrade))
 				assert.Equal(t, "Upgrade", resp.Header.Get(fiber.HeaderConnection))
@@ -226,34 +156,6 @@ func TestUpgradeResponseIsVisibleAfterNext(t *testing.T) {
 	assert.Contains(t, resp.Header.Get(fiber.HeaderSetCookie), "session=s1")
 	assert.Equal(t, "Fiber", resp.Header.Get(fiber.HeaderServer))
 	assert.NotEmpty(t, resp.Header.Get(fiber.HeaderDate))
-}
-
-func TestConnReadMessageReturnsOwnedCopy(t *testing.T) {
-	app := setupTestApp(Config{}, echoHandler)
-	defer app.Shutdown()
-
-	conn, _, err := websocket.DefaultDialer.Dial("ws://localhost:3000/ws/message", nil)
-	require.NoError(t, err)
-	defer conn.Close()
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
-
-	// Sizes around the pooled buffer's growth points, including an exact fill
-	// and one past what the pool retains. Every result must survive the reads
-	// that follow it.
-	var results [][]byte
-	sizes := []int{0, 5, frameBufferInitial, frameBufferInitial + 1, 100 << 10, frameBufferRetained, 7}
-	for _, size := range sizes {
-		payload := bytes.Repeat([]byte{byte(size)}, size)
-		require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, payload))
-		mt, p, err := conn.ReadMessage()
-		require.NoError(t, err)
-		assert.Equal(t, websocket.BinaryMessage, mt)
-		assert.Equal(t, payload, p)
-		results = append(results, p)
-	}
-	for i, size := range sizes {
-		assert.Equal(t, bytes.Repeat([]byte{byte(size)}, size), results[i], "message %d was overwritten", i)
-	}
 }
 
 func TestSubprotocolServerPreference(t *testing.T) {

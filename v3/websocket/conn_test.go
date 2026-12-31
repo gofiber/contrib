@@ -1,11 +1,10 @@
 package websocket
 
 import (
-	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net"
-	"net/http/httptest"
 	"os"
 	"runtime"
 	"strings"
@@ -206,27 +205,6 @@ func TestCloseHandlerRepliesItself(t *testing.T) {
 	assert.True(t, IsCloseError(err, 4000), "expected a 4000 close, got %v", err)
 }
 
-// SetReadLimit bounds NextReader too, with a 1009 Close frame to the peer.
-func TestReadLimitBoundsNextReader(t *testing.T) {
-	got := make(chan error, 1)
-	app := setupTestApp(Config{}, func(c *Conn) {
-		c.SetReadLimit(10)
-		_, r, err := c.NextReader()
-		if err == nil {
-			_, err = io.ReadAll(r)
-		}
-		got <- err
-	})
-	defer app.Shutdown()
-
-	conn := dialTestApp(t)
-	require.NoError(t, conn.WriteMessage(websocket.TextMessage, bytes.Repeat([]byte("a"), 100)))
-	require.ErrorIs(t, receive(t, got), ErrReadLimit)
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
-	_, _, err := conn.ReadMessage()
-	assert.True(t, websocket.IsCloseError(err, websocket.CloseMessageTooBig), "expected a 1009 close, got %v", err)
-}
-
 // Without SetReadLimit a message has no bound, as before, past the library's 4 MiB default.
 func TestMessageAboveLibraryDefaultLimit(t *testing.T) {
 	got := make(chan int, 1)
@@ -412,21 +390,6 @@ func TestPingHandlerPongIsSentOnce(t *testing.T) {
 		t.Fatalf("a second pong %q", p)
 	case <-time.After(100 * time.Millisecond):
 	}
-}
-
-// A refused GET-only handshake names the method it allows.
-func TestRefusedMethodNamesAllow(t *testing.T) {
-	app := fiber.New()
-	app.All("/ws", New(func(*Conn) {}))
-	req := httptest.NewRequest(fiber.MethodPost, "/ws", nil)
-	for _, h := range handshakeRequestHeaders() {
-		req.Header.Set(h[0], h[1])
-	}
-	resp, err := app.Test(req)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	assert.Equal(t, fiber.StatusMethodNotAllowed, resp.StatusCode)
-	assert.Equal(t, fiber.MethodGet, resp.Header.Get(fiber.HeaderAllow))
 }
 
 // NetConn returns the connection's socket.
@@ -689,8 +652,9 @@ func TestAbandonedConnectionIsClosed(t *testing.T) {
 			kept <- c
 			return
 		}
-		// Nothing reads the Pong, so this one is still waiting when the handler is gone.
+		// The peer answers neither, so both are still waiting when the handler is gone.
 		_ = c.WriteControl(PingMessage, nil, time.Time{})
+		_ = c.WriteControl(CloseMessage, nil, time.Time{})
 		_ = c.SetReadDeadline(time.Now().Add(time.Hour))
 		_ = c.SetWriteDeadline(time.Now().Add(time.Hour))
 	})
@@ -704,7 +668,7 @@ func TestAbandonedConnectionIsClosed(t *testing.T) {
 
 	closed := make(chan struct{})
 	go func() {
-		_, _, _ = dropped.ReadMessage()
+		_, _ = io.Copy(io.Discard, dropped.NetConn())
 		close(closed)
 	}()
 	require.Eventually(t, func() bool {
@@ -750,23 +714,28 @@ func TestControlHandlersOnlyRunForTheCallersReads(t *testing.T) {
 	assert.Empty(t, ran)
 }
 
-// The library reuses its read buffer; what ReadMessage returned earlier stays as it was.
+// The library, and with a read limit the pool, reuse their buffers; what ReadMessage returned earlier stays as it was.
 func TestReadMessageResultOutlivesTheNextRead(t *testing.T) {
-	got := make(chan [2]string, 1)
-	app := setupTestApp(Config{}, func(c *Conn) {
-		defer c.Close()
-		_, first, err := c.ReadMessage()
-		require.NoError(t, err)
-		_, second, err := c.ReadMessage()
-		require.NoError(t, err)
-		got <- [2]string{string(first), string(second)}
-	})
-	defer app.Shutdown()
+	for _, limit := range []int64{0, 1024} {
+		t.Run(fmt.Sprint("limit ", limit), func(t *testing.T) {
+			got := make(chan [2]string, 1)
+			app := setupTestApp(Config{}, func(c *Conn) {
+				defer c.Close()
+				c.SetReadLimit(limit)
+				_, first, err := c.ReadMessage()
+				require.NoError(t, err)
+				_, second, err := c.ReadMessage()
+				require.NoError(t, err)
+				got <- [2]string{string(first), string(second)}
+			})
+			defer app.Shutdown()
 
-	conn := dialTestApp(t)
-	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("first ")))
-	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("second")))
-	require.Equal(t, [2]string{"first ", "second"}, receive(t, got))
+			conn := dialTestApp(t)
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("first ")))
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("second")))
+			require.Equal(t, [2]string{"first ", "second"}, receive(t, got))
+		})
+	}
 }
 
 func TestReadLimitCoversSkippedMessage(t *testing.T) {

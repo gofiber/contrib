@@ -941,8 +941,8 @@ func TestReadLimitRejectsOversizedCompressedMessage(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 	require.Contains(t, resp.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate")
 
-	// 1 MiB of zeros is a few KiB on the wire: under the limit as the library
-	// counts it, far over it once inflated.
+	// 1 MiB of zeros is a few KiB on the wire: under the limit there, far over
+	// it once inflated.
 	conn.EnableWriteCompression(true)
 	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, make([]byte, 1<<20)))
 

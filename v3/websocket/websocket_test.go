@@ -816,7 +816,7 @@ func TestWebSocketRejectedHandshakeExposesReason(t *testing.T) {
 		cfg     Config
 		before  fiber.Handler // middleware in front of the upgrade
 		status  int
-		// The upgrader's HandshakeError is matched on a keyword, so a reworded
+		// Accept's error is matched on a keyword, so a reworded
 		// message in a dependency bump does not fail the test; reasons this
 		// middleware gives itself are matched exactly.
 		keyword string
@@ -1283,8 +1283,7 @@ func TestReadLimitBoundsDecompressedMessage(t *testing.T) {
 			return err
 		},
 	}
-	// A few KiB on the wire, under the limit the library checks; what it
-	// inflates to is not.
+	// A few KiB on the wire, under the limit; what it inflates to is not.
 	payload := []byte(`"` + strings.Repeat("a", 1<<20) + `"`)
 
 	for name, read := range reads {
@@ -1294,7 +1293,7 @@ func TestReadLimitBoundsDecompressedMessage(t *testing.T) {
 				c.SetReadLimit(4096)
 				err := read(c)
 				readErr <- err
-				assert.Same(t, err, read(c), "ErrReadLimit is sticky, as the library's is")
+				assert.Same(t, err, read(c), "ErrReadLimit is sticky, as gorilla's is")
 			})
 			defer app.Shutdown()
 

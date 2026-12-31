@@ -1,4 +1,4 @@
-package websocket
+package wsconn
 
 import (
 	"bytes"
@@ -22,36 +22,38 @@ type frameReader struct {
 	probe [1]byte
 }
 
-// SetReadLimit sets the maximum message size, counted after decompression.
-func (conn *Conn) SetReadLimit(limit int64) {
-	conn.readLimit = limit
-	conn.Conn.SetReadLimit(limit)
-}
-
-// ReadMessage reads the next data message and returns a buffer the caller
-// owns. A message up to frameBufferRetained is read into a pooled buffer and
-// returned as an exact-size copy; a larger one is returned in the buffer it
-// was read into, grown by at most a quarter past its size, as the library's
-// ReadMessage grows its own. Bound message size with SetReadLimit. On error p
+// ReadMessage reads the next data message and returns a buffer the caller owns.
+// Without a read limit to count against, the library reads it whole, which is
+// one cancellable call instead of one per Read of a NextReader, and the caller
+// gets an exact-size copy. With one, that holds for a message up to
+// frameBufferRetained, read into a pooled buffer; a larger one is returned in the
+// buffer it was read into, grown by at most a quarter past its size. On error p
 // is nil.
-func (conn *Conn) ReadMessage() (messageType int, p []byte, err error) {
-	if conn.readLimit <= 0 {
-		return conn.Conn.ReadMessage() // reads it whole, already an exact-size copy
+func (c *Conn) ReadMessage() (messageType int, p []byte, err error) {
+	if c.readLimit > 0 {
+		messageType, r, err := c.NextReader()
+		if err != nil {
+			return messageType, nil, err
+		}
+		fr := framePool.Get().(*frameReader)
+		p, err = fr.readAll(r)
+		fr.release()
+		return messageType, p, err
 	}
-	messageType, r, err := conn.NextReader()
-	if err != nil {
-		return messageType, nil, err
+	if err := c.beginRead(); err != nil {
+		return -1, nil, err
 	}
-	fr := framePool.Get().(*frameReader)
-	p, err = fr.readAll(r, conn.readLimit)
-	fr.release()
-	return messageType, p, err
+	typ, p, err := c.ws.Read(c.readDeadline.ctx)
+	if err := c.endRead(err); err != nil {
+		return -1, nil, err
+	}
+	return int(typ), utils.CopyBytes(p), nil // p is the library's until the next read
 }
 
-// ReadJSON is the library's ReadJSON, read through ReadMessage so SetReadLimit
-// also bounds an inflated message.
-func (conn *Conn) ReadJSON(v any) error {
-	_, p, err := conn.ReadMessage()
+// ReadJSON reads the next message and decodes the JSON value it starts with
+// into v.
+func (c *Conn) ReadJSON(v any) error {
+	_, p, err := c.ReadMessage()
 	if err != nil {
 		return err
 	}
@@ -62,17 +64,13 @@ func (conn *Conn) ReadJSON(v any) error {
 	return err
 }
 
-// readAll reads r to EOF; a positive limit stops it with ErrReadLimit.
-func (fr *frameReader) readAll(r io.Reader, limit int64) ([]byte, error) {
+// readAll reads r to EOF.
+func (fr *frameReader) readAll(r io.Reader) ([]byte, error) {
 	buf := fr.buf[:0]
 	if cap(buf) == 0 {
 		buf = make([]byte, 0, frameBufferInitial)
 	}
 	for {
-		if limit > 0 && int64(len(buf)) > limit {
-			fr.buf = buf
-			return nil, ErrReadLimit
-		}
 		if len(buf) == cap(buf) {
 			// Probe one byte so a message that exactly fills the buffer does not double it.
 			n, err := r.Read(fr.probe[:])
@@ -97,10 +95,6 @@ func (fr *frameReader) readAll(r io.Reader, limit int64) ([]byte, error) {
 			fr.buf = buf
 			return nil, err
 		}
-	}
-	if limit > 0 && int64(len(buf)) > limit {
-		fr.buf = buf
-		return nil, ErrReadLimit
 	}
 	if cap(buf) > frameBufferRetained {
 		// Too big for the pool: the caller takes it as it is, rather than

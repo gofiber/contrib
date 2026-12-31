@@ -3,7 +3,6 @@
 package wsconn
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -33,11 +32,6 @@ const (
 )
 
 const (
-	closeNormalClosure    = 1000
-	closeNoStatusReceived = 1005
-	closeAbnormalClosure  = 1006
-	closeMessageTooBig    = 1009
-
 	maxControlPayload = 125
 
 	// handlerWriteWait bounds the frames the default handlers send, as gorilla's writeWait.
@@ -72,10 +66,11 @@ type Conn struct {
 	ws *websocket.Conn
 	nc net.Conn
 
-	rd, wr deadline
+	readDeadline  deadline
+	writeDeadline deadline
 
-	pingHandler  atomic.Pointer[func(string) error]
-	pongHandler  atomic.Pointer[func(string) error]
+	pingHandler  controlHandler
+	pongHandler  controlHandler
 	closeHandler atomic.Pointer[func(int, string) error]
 	inClose      atomic.Bool // a close handler is running, so the package has answered the peer
 	pinging      atomic.Bool
@@ -94,8 +89,8 @@ type Conn struct {
 // New returns a Conn for the socket nc, to be attached once the handshake is done.
 func New(nc net.Conn) *Conn {
 	c := &Conn{nc: nc, closed: make(chan struct{})}
-	c.rd.init()
-	c.wr.init()
+	c.readDeadline.init()
+	c.writeDeadline.init()
 	return c
 }
 
@@ -108,12 +103,12 @@ func Options(c *Conn, opts websocket.AcceptOptions) *websocket.AcceptOptions {
 	w := weak.Make(c)
 	opts.OnPingReceived = func(ctx context.Context, p []byte) {
 		if c := w.Value(); c != nil {
-			c.onPing(ctx, p)
+			c.onControl(ctx, &c.pingHandler, p)
 		}
 	}
 	opts.OnPongReceived = func(ctx context.Context, p []byte) {
 		if c := w.Value(); c != nil {
-			c.onPong(ctx, p)
+			c.onControl(ctx, &c.pongHandler, p)
 		}
 	}
 	return &opts
@@ -131,66 +126,54 @@ func Detach(c *Conn) (wait func()) {
 	return func() {
 		<-ws.Context().Done()
 		if c := w.Value(); c != nil {
-			c.rd.stop()
-			c.wr.stop()
+			c.readDeadline.stop()
+			c.writeDeadline.stop()
 		}
 	}
 }
 
-// The ping and pong handlers only run for a read of the caller's, not for one
-// of the Close that WriteControl started: a panic there would end the process.
-func (c *Conn) onPing(ctx context.Context, p []byte) {
-	h := c.pingHandler.Load()
-	if h == nil || ctx != c.rd.ctx {
-		return
-	}
-	if err := (*h)(string(p)); err != nil {
-		c.rd.cancel(err)
-	}
+// controlHandler is a ping or pong handler; it may be set while a read runs.
+type controlHandler struct {
+	f atomic.Pointer[func(string) error]
 }
 
-func (c *Conn) onPong(ctx context.Context, p []byte) {
-	if h := c.pongHandler.Load(); h != nil && ctx == c.rd.ctx {
-		if err := (*h)(string(p)); err != nil {
-			c.rd.cancel(err)
+func (h *controlHandler) set(f func(string) error) {
+	if f == nil {
+		h.f.Store(nil)
+		return
+	}
+	h.f.Store(&f)
+}
+
+func (h *controlHandler) get() func(string) error {
+	if f := h.f.Load(); f != nil {
+		return *f
+	}
+	return func(string) error { return nil }
+}
+
+// onControl runs h only for a read of the caller's, not for one of the Close
+// that WriteControl started: a panic there would end the process.
+func (c *Conn) onControl(ctx context.Context, h *controlHandler, p []byte) {
+	if f := h.f.Load(); f != nil && ctx == c.readDeadline.ctx {
+		if err := (*f)(string(p)); err != nil {
+			c.readDeadline.cancel(err)
 		}
 	}
 }
 
 // SetPingHandler sets the handler for pings. The package always answers a
 // ping itself, so a handler cannot withhold the Pong.
-func (c *Conn) SetPingHandler(h func(appData string) error) {
-	if h == nil {
-		c.pingHandler.Store(nil)
-		return
-	}
-	c.pingHandler.Store(&h)
-}
+func (c *Conn) SetPingHandler(h func(appData string) error) { c.pingHandler.set(h) }
 
 // PingHandler returns the handler for pings.
-func (c *Conn) PingHandler() func(appData string) error {
-	if h := c.pingHandler.Load(); h != nil {
-		return *h
-	}
-	return func(string) error { return nil }
-}
+func (c *Conn) PingHandler() func(appData string) error { return c.pingHandler.get() }
 
 // SetPongHandler sets the handler for pongs.
-func (c *Conn) SetPongHandler(h func(appData string) error) {
-	if h == nil {
-		c.pongHandler.Store(nil)
-		return
-	}
-	c.pongHandler.Store(&h)
-}
+func (c *Conn) SetPongHandler(h func(appData string) error) { c.pongHandler.set(h) }
 
 // PongHandler returns the handler for pongs.
-func (c *Conn) PongHandler() func(appData string) error {
-	if h := c.pongHandler.Load(); h != nil {
-		return *h
-	}
-	return func(string) error { return nil }
-}
+func (c *Conn) PongHandler() func(appData string) error { return c.pongHandler.get() }
 
 // SetCloseHandler sets the handler for the peer's Close frame, and for the one
 // the library sends after a protocol error by the peer. The package answers the
@@ -219,13 +202,13 @@ func (c *Conn) CloseHandler() func(code int, text string) error {
 // SetReadDeadline sets the deadline for reads, including one in progress. A
 // read that times out fails the connection, as in gorilla.
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	c.rd.set(t)
+	c.readDeadline.set(t)
 	return nil
 }
 
 // SetWriteDeadline sets the deadline for writes, including one in progress.
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	c.wr.set(t)
+	c.writeDeadline.set(t)
 	return nil
 }
 
@@ -240,34 +223,12 @@ func (c *Conn) NextReader() (messageType int, r io.Reader, err error) {
 	if err := c.beginRead(); err != nil {
 		return -1, nil, err
 	}
-	typ, wr, err := c.ws.Reader(c.rd.ctx)
+	typ, msg, err := c.ws.Reader(c.readDeadline.ctx)
 	if err := c.endRead(err); err != nil {
 		return -1, nil, err
 	}
-	c.mr = &msgReader{c: c, r: wr}
+	c.mr = &msgReader{c: c, r: msg}
 	return int(typ), c.mr, nil
-}
-
-// ReadMessage reads the next data message into a new buffer. Without a read
-// limit to count against, the library reads it whole, which is one cancellable
-// call instead of one per Read of a NextReader.
-func (c *Conn) ReadMessage() (messageType int, p []byte, err error) {
-	if c.readLimit > 0 {
-		messageType, r, err := c.NextReader()
-		if err != nil {
-			return messageType, nil, err
-		}
-		p, err = io.ReadAll(r)
-		return messageType, p, err
-	}
-	if err := c.beginRead(); err != nil {
-		return -1, nil, err
-	}
-	typ, p, err := c.ws.Read(c.rd.ctx)
-	if err := c.endRead(err); err != nil {
-		return -1, nil, err
-	}
-	return int(typ), bytes.Clone(p), nil // p is the library's until the next read
 }
 
 func (c *Conn) beginRead() error {
@@ -281,7 +242,7 @@ func (c *Conn) beginRead() error {
 		}
 		return c.readErr
 	}
-	if err := c.rd.begin(); err != nil {
+	if err := c.readDeadline.begin(); err != nil {
 		return c.failRead(err)
 	}
 	return nil
@@ -289,7 +250,7 @@ func (c *Conn) beginRead() error {
 
 // endRead ends a read begun by beginRead and retires the last NextReader.
 func (c *Conn) endRead(err error) error {
-	c.rd.end()
+	c.readDeadline.end()
 	if err != nil {
 		return c.failRead(c.readError(err))
 	}
@@ -300,26 +261,13 @@ func (c *Conn) endRead(err error) error {
 	return nil
 }
 
-// ReadJSON reads the next message and decodes it into v.
-func (c *Conn) ReadJSON(v any) error {
-	_, r, err := c.NextReader()
-	if err != nil {
-		return err
-	}
-	err = json.NewDecoder(r).Decode(v)
-	if errors.Is(err, io.EOF) {
-		return io.ErrUnexpectedEOF
-	}
-	return err
-}
-
 // readError maps an error back to the cause of a cancellation and calls the
 // close handler for the peer's Close frame.
 func (c *Conn) readError(err error) error {
-	if mapped := causeOf(err, &c.rd, &c.wr); mapped != err {
+	if mapped := causeOf(err, &c.readDeadline, &c.writeDeadline); mapped != err {
 		return mapped
 	}
-	if ce, ok := errors.AsType[websocket.CloseError](err); ok && ce.Code != closeAbnormalClosure {
+	if ce, ok := errors.AsType[websocket.CloseError](err); ok && ce.Code != websocket.StatusAbnormalClosure {
 		if h := c.closeHandler.Load(); h != nil {
 			c.inClose.Store(true)
 			herr := (*h)(int(ce.Code), ce.Reason)
@@ -353,14 +301,14 @@ func (r *msgReader) Read(p []byte) (int, error) {
 	if c.readErr != nil {
 		return 0, c.readErr
 	}
-	if err := c.rd.begin(); err != nil {
+	if err := c.readDeadline.begin(); err != nil {
 		return 0, c.failRead(err)
 	}
 	n, err := r.r.Read(p)
-	c.rd.end()
+	c.readDeadline.end()
 	r.n += int64(n)
 	if c.readLimit > 0 && r.n > c.readLimit {
-		_ = c.WriteControl(CloseMessage, FormatCloseMessage(closeMessageTooBig, ""), time.Now().Add(handlerWriteWait))
+		_ = c.WriteControl(CloseMessage, FormatCloseMessage(int(websocket.StatusMessageTooBig), ""), time.Now().Add(handlerWriteWait))
 		return 0, c.failRead(ErrReadLimit)
 	}
 	if err != nil && err != io.EOF {
@@ -375,7 +323,7 @@ func (r *msgReader) Read(p []byte) (int, error) {
 // WriteMessage writes a message; a control type is sent as WriteControl does.
 func (c *Conn) WriteMessage(messageType int, data []byte) error {
 	if isControl(messageType) {
-		return c.WriteControl(messageType, data, c.wr.time())
+		return c.WriteControl(messageType, data, c.writeDeadline.time())
 	}
 	if !isData(messageType) {
 		return errBadMessageType
@@ -383,7 +331,7 @@ func (c *Conn) WriteMessage(messageType int, data []byte) error {
 	if err := c.beginMessage(); err != nil {
 		return err
 	}
-	return c.endWrite(c.ws.Write(c.wr.ctx, websocket.MessageType(messageType), data))
+	return c.endWrite(c.ws.Write(c.writeDeadline.ctx, websocket.MessageType(messageType), data))
 }
 
 // NextWriter returns a writer for the next data message.
@@ -394,7 +342,7 @@ func (c *Conn) NextWriter(messageType int) (io.WriteCloser, error) {
 	if err := c.beginMessage(); err != nil {
 		return nil, err
 	}
-	w, err := c.ws.Writer(c.wr.ctx, websocket.MessageType(messageType))
+	w, err := c.ws.Writer(c.writeDeadline.ctx, websocket.MessageType(messageType))
 	if err := c.endWrite(err); err != nil {
 		return nil, err
 	}
@@ -416,21 +364,21 @@ func (c *Conn) beginWrite() error {
 	if c.closeSent.Load() {
 		return ErrCloseSent
 	}
-	if err := c.wr.begin(); err != nil {
+	if err := c.writeDeadline.begin(); err != nil {
 		return c.failWrite(err)
 	}
 	return nil
 }
 
 func (c *Conn) endWrite(err error) error {
-	c.wr.end()
+	c.writeDeadline.end()
 	return c.writeError(err)
 }
 
 // failWrite closes the connection after a write past its deadline, which
 // leaves gorilla's connection unusable too, so no write can wait on it.
 func (c *Conn) failWrite(err error) error {
-	c.wr.cancel(err)
+	c.writeDeadline.cancel(err)
 	_ = c.ws.CloseNow()
 	return err
 }
@@ -453,12 +401,12 @@ func (c *Conn) writeError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if mapped := causeOf(err, &c.wr, &c.rd); mapped != err {
+	if mapped := causeOf(err, &c.writeDeadline, &c.readDeadline); mapped != err {
 		return mapped
 	}
 	// A write fails with the CloseError once a close handshake, ours or the
 	// peer's that the library answered, has closed the connection.
-	if code, ok := CloseCode(err); ok && code != closeAbnormalClosure || errors.Is(err, net.ErrClosed) && c.closeSent.Load() {
+	if closedByFrame(err) || errors.Is(err, net.ErrClosed) && c.closeSent.Load() {
 		return ErrCloseSent
 	}
 	return err
@@ -545,7 +493,7 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 			defer close(closed)
 			defer cancel()
 			// The library gives up on a frame behind a blocked write after five seconds.
-			for ws.Close(ctx, code, reason) != nil && ctx.Err() == nil {
+			for errors.Is(ws.Close(ctx, code, reason), context.DeadlineExceeded) && ctx.Err() == nil {
 			}
 			_ = ws.CloseNow()
 		}()
@@ -581,7 +529,7 @@ func (c *Conn) awaitCloseFrame(ctx context.Context) error {
 		case <-time.After(wait):
 		case <-c.closed:
 			err := context.Cause(c.ws.Context())
-			if code, ok := CloseCode(err); ok && code != closeAbnormalClosure {
+			if closedByFrame(err) {
 				return nil // answered already
 			}
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -651,7 +599,7 @@ func (*Conn) SetCompressionLevel(level int) error {
 // FormatCloseMessage formats closeCode and text as a Close frame payload;
 // CloseNoStatusReceived gives an empty one.
 func FormatCloseMessage(closeCode int, text string) []byte {
-	if closeCode == closeNoStatusReceived {
+	if closeCode == int(websocket.StatusNoStatusReceived) {
 		return []byte{}
 	}
 	buf := make([]byte, 2+len(text))
@@ -664,7 +612,7 @@ func FormatCloseMessage(closeCode int, text string) []byte {
 // frame, so no status is sent as a normal closure.
 func parseClose(data []byte) (websocket.StatusCode, string) {
 	if len(data) < 2 {
-		return closeNormalClosure, ""
+		return websocket.StatusNormalClosure, ""
 	}
 	reason := string(data[2:])
 	if !utf8.ValidString(reason) {
@@ -679,6 +627,13 @@ func CloseCode(err error) (int, bool) {
 		return int(ce.Code), true
 	}
 	return 0, false
+}
+
+// closedByFrame reports whether err comes from a Close frame, not from a
+// connection that ended without one.
+func closedByFrame(err error) bool {
+	code, ok := CloseCode(err)
+	return ok && code != int(websocket.StatusAbnormalClosure)
 }
 
 // validCloseCode reports whether the library sends code, the codes RFC 6455
@@ -698,9 +653,10 @@ func deadlineContext(t time.Time) (context.Context, context.CancelFunc) {
 func isControl(t int) bool { return t == CloseMessage || t == PingMessage || t == PongMessage }
 func isData(t int) bool    { return t == TextMessage || t == BinaryMessage }
 
-// deadline emulates a net.Conn deadline for one direction. Its context lives
-// as long as the connection and is cancelled only when the deadline passes
-// during a call, which fails the connection as a socket timeout fails gorilla's.
+// deadline emulates a net.Conn deadline for one direction. Its context lives as
+// long as the connection. Cancelling it fails the connection, as a socket timeout
+// fails gorilla's: when the deadline passes during a call, for a write after it,
+// for an error of a ping or pong handler, and once the connection is done.
 type deadline struct {
 	ctx      context.Context //nolint:containedctx // one per connection, see above
 	cancelFn context.CancelCauseFunc

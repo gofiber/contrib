@@ -123,7 +123,7 @@ assertion:
 | Reason                                                     | Status                    |
 |:-----------------------------------------------------------|:--------------------------|
 | Origin not in `Origins` (RFC 6455 section 4.2.2)            | `403 Forbidden`           |
-| Only one of the `Upgrade`/`Connection` signals, `Connection: close`, HTTP/1.0, a request body, an unsupported version, or a missing, repeated or malformed `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, `Sec-WebSocket-Protocol` or `Sec-WebSocket-Extensions` | `400 Bad Request` |
+| Only one of the `Upgrade`/`Connection` signals, `Connection: close`, HTTP/1.0, a request body, an unsupported version, a missing, repeated or malformed `Sec-WebSocket-Key` or `Sec-WebSocket-Version`, or a malformed `Sec-WebSocket-Protocol` or `Sec-WebSocket-Extensions` | `400 Bad Request` |
 | Request method is not `GET`                                 | `405 Method Not Allowed`  |
 | Earlier middleware set `Sec-WebSocket-Extensions` on the response (application extensions are unsupported), or a `Sec-WebSocket-Protocol` that is not one token | `500 Internal Server Error` |
 
@@ -180,17 +180,17 @@ context-based API, with these differences:
   `errors.As` with `*github.com/fasthttp/websocket.CloseError` and comparisons with that
   package's `ErrCloseSent` or `ErrReadLimit` no longer match; use this package's.
   `UpgradeError.Err` is the library's error rather than a `HandshakeError`.
-- A connection the peer resets fails the read with a `CloseError` of code 1006 instead of the
-  `*net.OpError`: `errors.Is` with `syscall.ECONNRESET` no longer matches, and
+- A connection the peer resets fails reads and writes with a `CloseError` of code 1006 instead
+  of the `*net.OpError`: `errors.Is` with `syscall.ECONNRESET` no longer matches, and
   `IsUnexpectedCloseError` is true for it.
 - A text message that is not valid UTF-8 closes the connection with code 1007. Before, it was
   returned as it came.
 - The library answers every ping and the peer's Close frame itself. A ping handler cannot
-  withhold the Pong, and a close handler cannot change the reply; `WriteControl` returns nil
-  there without sending anything. An error a ping or pong handler returns ends the read, as
-  before, and also closes the connection. The close handler also runs for the Close frame the
-  library sends after a protocol error by the peer, which then fails the read with that
-  `CloseError`.
+  withhold the Pong. A close handler runs after the reply, so it cannot change it or send
+  anything else: `WriteControl` returns nil there, and other writes fail with `ErrCloseSent`. It
+  also runs for the Close frame the library sends after a protocol error by the peer, which then
+  fails the read with that `CloseError`. An error a ping or pong handler returns ends the read,
+  as before, and also closes the connection.
 - `WriteControl` sends a Ping from its own goroutine and returns without its write error. The
   Ping carries the library's payload rather than the one given, and is skipped while an
   earlier one waits for its Pong, at most until the earlier Ping's deadline
@@ -207,12 +207,15 @@ context-based API, with these differences:
   wait for the reply, and the connection is closed when it passes.
 - A ping whose Pong cannot be sent within five seconds, because a write is blocked, closes the
   connection. Before, that Pong was skipped.
-- A panic in a ping or pong handler closes the connection before `RecoverHandler` runs, so the
-  default one cannot send its message.
+- A panic in a ping, pong or close handler reaches `RecoverHandler` once the connection is
+  closed, so the default one cannot send its message.
+- `NextWriter` takes text and binary messages only. Send a control message with `WriteControl` or
+  `WriteMessage`.
+- `NextReader` also returns a message that is over the read limit; reading past the limit fails.
 - `EnableWriteCompression` and `SetCompressionLevel` have no effect.
 - A read or write that runs past its deadline closes the connection, and so does a write
-  started after its deadline. A `Read` of a `NextReader` after the read deadline fails even
-  when the rest of the message has already arrived.
+  started after its deadline. A read after the read deadline fails even when the message has
+  already arrived.
 - Writes of pipelined replies are no longer coalesced into fewer socket writes, and
   `c.NetConn()` returns the socket rather than a wrapper with an `UnsafeConn` method.
 - The handshake is checked more strictly; the `400` row above lists what is refused. A request
@@ -222,6 +225,7 @@ context-based API, with these differences:
   HTTP token. A Sec-WebSocket-Protocol set on the response by earlier middleware must be one
   subprotocol, and is only kept when the client offered it.
 - A refused handshake answers `405` with an `Allow: GET` header.
+- The methods of a zero `Conn` panic instead of returning an error.
 
 ## Note with cache middleware
 
@@ -250,7 +254,7 @@ own `RecoverHandler` — it receives the `*websocket.Conn` and calls `recover()`
 itself, so it can write whatever the application considers safe.
 
 Once the recover handler returns, the connection is closed: a handler that panicked
-cannot be assumed to still own it, and nothing else closes a hijacked connection.
+cannot be assumed to still own it.
 
 A handler that returns normally leaves the socket open, so it may hand the
 connection to another goroutine before returning and keep writing after. Whoever

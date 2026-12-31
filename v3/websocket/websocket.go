@@ -104,8 +104,9 @@ func defaultRecover(c *Conn) {
 // steady state per upgrade is a lock-free Load.
 var keepHijackedConnsServers sync.Map // map[*fasthttp.Server]*sync.Once
 
-// ensureKeepHijackedConns makes fasthttp leave upgraded connections open after
-// the handler returns. It runs once per server.
+// ensureKeepHijackedConns makes closing an upgraded connection close its socket
+// at once, also one the library cannot see through fasthttp's wrapper; without it
+// fasthttp would wait for the hijack handler to return. It runs once per server.
 func ensureKeepHijackedConns(server *fasthttp.Server) {
 	once, ok := keepHijackedConnsServers.Load(server)
 	if !ok {
@@ -176,7 +177,7 @@ func New(handler func(*Conn), config ...Config) fiber.Handler {
 		}
 		fctx := c.RequestCtx()
 		// No upgrade signal at all: answer 426 before copying the request. A partial
-		// handshake goes on to the upgrader for its 400.
+		// handshake goes on to Accept for its 400.
 		if !asksToUpgrade(fctx) {
 			// A 426 names the protocol it asks for (RFC 9110 section 15.5.22).
 			c.Set(fiber.HeaderUpgrade, "websocket")
@@ -207,8 +208,8 @@ func runHandler(conn *Conn, fconn *wsconn.Conn, recoverHandler, handler func(*Co
 
 	returned := false
 	// Runs after RecoverHandler. A handler that panicked cannot be trusted with
-	// the socket and nothing else closes a hijacked connection; a normal return
-	// leaves it open.
+	// the socket, which otherwise only garbage collection would close; a normal
+	// return leaves it open.
 	defer func() {
 		if !returned {
 			_ = fconn.Close()
@@ -282,11 +283,9 @@ func (e *UpgradeError) Unwrap() []error {
 	return []error{status, e.Err}
 }
 
-// The upgrader chose the RFC 6455 status: 403 for a bad Origin, 400 for a
-// malformed handshake, 405 for a non-GET. The 500 for application-set
-// Sec-WebSocket-Extensions is refused before the upgrader runs. Section 4.4
-// asks for the supported version on rejection. The *fiber.Error inside the
-// UpgradeError keeps it on the ErrorHandler path; reason is kept for errors.As.
+// rejectHandshake returns the refusal of a handshake. RFC 6455 section 4.4 asks
+// for the supported version on it. The *fiber.Error inside the UpgradeError keeps
+// it on the ErrorHandler path; reason is kept for errors.As.
 func rejectHandshake(c fiber.Ctx, status int, reason error) error {
 	c.Set(fiber.HeaderSecWebSocketVersion, supportedVersion)
 	return NewUpgradeError(status, reason)
@@ -303,8 +302,6 @@ type Conn struct {
 	headers map[string]string
 	queries map[string]string
 	ip      string
-	// Read goroutine state, like the library's own read limit.
-	readLimit int64
 }
 
 // A Conn is allocated per upgrade and never reused: the event helper reads
@@ -540,7 +537,7 @@ func IsUnexpectedCloseError(err error, expectedCodes ...int) bool {
 
 // asksToUpgrade reports whether the request carries any upgrade signal: an
 // Upgrade header or an upgrade token in Connection. Unlike IsWebSocketUpgrade
-// it accepts a partial handshake, so the upgrader can answer it with 400.
+// it accepts a partial handshake, which is then answered with 400.
 func asksToUpgrade(fctx *fasthttp.RequestCtx) bool {
 	h := &fctx.Request.Header
 	return h.ConnectionUpgrade() || len(h.Peek(fiber.HeaderUpgrade)) > 0
