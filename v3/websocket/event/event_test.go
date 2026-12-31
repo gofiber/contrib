@@ -539,7 +539,8 @@ func TestCloseAllWithAMessageInFlight(t *testing.T) {
 			require.NoError(t, err)
 			defer client.Close()
 			(<-accepted).Emit(make([]byte, size), BinaryMessage)
-			time.Sleep(50 * time.Millisecond)
+			_, r, err := client.NextReader() // the message has begun
+			require.NoError(t, err)
 
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
@@ -555,7 +556,7 @@ func TestCloseAllWithAMessageInFlight(t *testing.T) {
 				return
 			}
 			time.Sleep(300 * time.Millisecond)
-			_, msg, err := client.ReadMessage()
+			msg, err := io.ReadAll(r)
 			require.NoError(t, err)
 			require.Len(t, msg, size)
 			_, _, err = client.ReadMessage()

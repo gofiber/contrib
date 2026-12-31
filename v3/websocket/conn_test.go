@@ -247,7 +247,7 @@ func TestStaleReaderReturnsEOF(t *testing.T) {
 // without a deadline the peer may take as long to answer. The process may exit next, which closing the socket stands for.
 func TestWriteControlSendsTheCloseFrame(t *testing.T) {
 	const size = 6 << 20
-	answered := make(chan error, 1)
+	begun, answered := make(chan struct{}), make(chan error, 1)
 	app := setupTestApp(Config{}, func(c *Conn) {
 		if c.Query("read") != "" {
 			_ = c.WriteMessage(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""))
@@ -256,7 +256,7 @@ func TestWriteControlSendsTheCloseFrame(t *testing.T) {
 			return
 		}
 		go func() { _ = c.WriteMessage(BinaryMessage, make([]byte, size)) }()
-		time.Sleep(50 * time.Millisecond)
+		<-begun
 		_ = c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Time{})
 		_ = c.NetConn().Close()
 	})
@@ -267,9 +267,12 @@ func TestWriteControlSendsTheCloseFrame(t *testing.T) {
 	late, _, err := websocket.DefaultDialer.Dial("ws://localhost:3000/ws/message?read=1", nil)
 	require.NoError(t, err)
 	defer late.Close()
+	_, r, err := conn.NextReader()
+	require.NoError(t, err)
+	close(begun)
 	time.Sleep(5500 * time.Millisecond) // the library gives both five seconds
 
-	_, p, err := conn.ReadMessage()
+	p, err := io.ReadAll(r)
 	require.NoError(t, err)
 	assert.Len(t, p, size)
 	_, _, err = conn.ReadMessage()
