@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/gofiber/fiber/v3 v3.8.0
-	github.com/gofiber/utils/v2 v2.7.0
+	github.com/gofiber/utils/v2 v2.8.0
 	github.com/swaggo/files/v2 v2.0.2
 	github.com/swaggo/swag v1.16.6
 )
@@ -23,7 +23,7 @@ require (
 	github.com/go-openapi/swag/stringutils v0.31.0 // indirect
 	github.com/go-openapi/swag/typeutils v0.31.0 // indirect
 	github.com/go-openapi/swag/yamlutils v0.31.0 // indirect
-	github.com/gofiber/schema v1.11.5 // indirect
+	github.com/gofiber/schema v1.11.6 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect

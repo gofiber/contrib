@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fasthttp/websocket"
 	fws "github.com/gofiber/contrib/v3/websocket"
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -729,6 +729,28 @@ func dialSIO(t *testing.T, ln *fasthttputil.InmemoryListener) *websocket.Conn {
 	conn, _, err := dialer.Dial(wsURL, nil)
 	require.NoError(t, err)
 	return conn
+}
+
+// TestSocketIOCompression verifies that a session works once compression is
+// negotiated. The websocket module and github.com/klauspost/compress have to
+// fit together for that, and a dependency update can break the pair.
+func TestSocketIOCompression(t *testing.T) {
+	resetSIOGlobals(t)
+	app := fiber.New()
+	app.Get("/", New(func(_ *Websocket) {}, fws.Config{EnableCompression: true}))
+	ln := fasthttputil.NewInmemoryListener()
+	go func() { _ = app.Listener(ln) }()
+	defer func() { _ = app.ShutdownWithTimeout(5 * time.Second) }()
+
+	dialer := &websocket.Dialer{
+		NetDial:           func(_, _ string) (net.Conn, error) { return ln.Dial() },
+		EnableCompression: true,
+	}
+	conn, resp, err := dialer.Dial("ws://"+ln.Addr().String(), nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.Contains(t, resp.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate")
+	require.NoError(t, sioHandshake(t, conn))
 }
 
 // TestSocketIOHandshake verifies the full EIO / socket.io connection handshake.

@@ -4,7 +4,7 @@ go 1.26.10
 
 require (
 	github.com/gofiber/fiber/v3 v3.8.0
-	github.com/gofiber/utils/v2 v2.7.0
+	github.com/gofiber/utils/v2 v2.8.0
 	github.com/open-policy-agent/opa v1.23.3
 	github.com/stretchr/testify v1.12.1
 )
@@ -15,7 +15,7 @@ require (
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1 // indirect
 	github.com/gobwas/glob v1.1.0 // indirect
 	github.com/goccy/go-json v0.12.0 // indirect
-	github.com/gofiber/schema v1.11.5 // indirect
+	github.com/gofiber/schema v1.11.6 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/lestrrat-go/blackmagic v1.0.4 // indirect
@@ -23,7 +23,7 @@ require (
 	github.com/lestrrat-go/dsig-secp256k1 v1.0.0 // indirect
 	github.com/lestrrat-go/httpcc v1.0.2 // indirect
 	github.com/lestrrat-go/httprc/v3 v3.0.7 // indirect
-	github.com/lestrrat-go/jwx/v3 v3.6.1 // indirect
+	github.com/lestrrat-go/jwx/v3 v3.6.3 // indirect
 	github.com/lestrrat-go/option/v2 v2.0.0 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
