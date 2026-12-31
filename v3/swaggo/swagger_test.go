@@ -488,3 +488,39 @@ func Test_Swagger_Redirect_Location_From_Route_Without_Wildcard(t *testing.T) {
 		t.Fatalf(`Location: got %q - expected /v1/swag/index.html`, location)
 	}
 }
+
+func Test_Swagger_ConcurrentDocRequests(t *testing.T) {
+	registrationOnce.Do(func() {
+		swag.Register(swag.Name, &mockedSwag{})
+	})
+
+	app := fiber.New()
+	app.Get("/swag/*", New())
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+
+			req, err := http.NewRequest(http.MethodGet, "/swag/doc.json", nil)
+			if err != nil {
+				t.Errorf("new request: %v", err)
+				return
+			}
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Errorf("request: %v", err)
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("status: got %d, expected %d", resp.StatusCode, http.StatusOK)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+}

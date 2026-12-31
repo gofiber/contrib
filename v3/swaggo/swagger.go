@@ -66,8 +66,8 @@ func New(config ...Config) fiber.Handler {
 			c.Type("html")
 			return index.Execute(c, cfgCopy)
 		case defaultDocURL:
-			var doc string
-			if doc, err = swag.ReadDoc(cfgCopy.InstanceName); err != nil {
+			doc, err := swag.ReadDoc(cfgCopy.InstanceName)
+			if err != nil {
 				return err
 			}
 			return c.Type("json").SendString(doc)
