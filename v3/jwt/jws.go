@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -16,16 +17,24 @@ import (
 )
 
 // tokenGuard wraps a key function with what github.com/golang-jwt/jwt leaves
-// out: that a token is made of UTF-8 encoded JSON objects (RFC 7519), and that
-// its key is one RFC 7518 allows with the algorithm.
+// out: that a token is made of UTF-8 encoded JSON objects with names in the
+// right case (RFC 7519), and that its key and salt are what RFC 7518 allows with
+// the algorithm.
 func tokenGuard(next jwt.Keyfunc) jwt.Keyfunc {
 	return func(token *jwt.Token) (any, error) {
-		if err := checkTokenJSON(token.Raw); err != nil {
+		if err := checkTokenJSON(token); err != nil {
 			return nil, err
 		}
 		key, err := next(token)
 		if err != nil {
 			return nil, err
+		}
+		if method, ok := token.Method.(*jwt.SigningMethodRSAPSS); ok {
+			// Its VerifyOptions take a salt of any length, RFC 7518 Section 3.5
+			// only one as long as the hash.
+			strict := *method
+			strict.VerifyOptions = nil
+			token.Method = &strict
 		}
 		return checkKey(token.Method, key)
 	}
@@ -38,8 +47,8 @@ var segmentBuffers = sync.Pool{New: func() any { return new([]byte) }}
 // set are UTF-8 encoded JSON objects. encoding/json replaces invalid UTF-8 and
 // takes null for an object, and with jwt.WithJSONNumber the parser stops
 // reading where the claims end, which RFC 7515 Section 10.12 forbids.
-func checkTokenJSON(raw string) error {
-	header, rest, _ := strings.Cut(raw, ".")
+func checkTokenJSON(token *jwt.Token) error {
+	header, rest, _ := strings.Cut(token.Raw, ".")
 	payload, _, _ := strings.Cut(rest, ".")
 
 	buf, _ := segmentBuffers.Get().(*[]byte)
@@ -54,8 +63,37 @@ func checkTokenJSON(raw string) error {
 	if err != nil || !utf8.Valid(decoded) || !json.Valid(decoded) || !bytes.HasPrefix(bytes.TrimLeft(decoded, " \t\r\n"), []byte("{")) {
 		return fmt.Errorf("%w: the claims set is not a UTF-8 encoded JSON object", jwt.ErrTokenMalformed)
 	}
+	if reflect.Indirect(reflect.ValueOf(token.Claims)).Kind() == reflect.Struct {
+		return checkClaimNames(decoded)
+	}
 	return nil
 }
+
+// registeredClaims are the names of RFC 7519 Section 4.1.
+var registeredClaims = [...]string{"iss", "sub", "aud", "exp", "nbf", "iat", "jti"}
+
+// checkClaimNames refuses a claim such as "Exp". encoding/json stores it in the
+// struct field for "exp", while RFC 7519 Section 4 has a claim that is not
+// understood ignored.
+func checkClaimNames(claimsSet []byte) error {
+	var claims map[string]ignoredValue
+	if err := json.Unmarshal(claimsSet, &claims); err != nil {
+		return fmt.Errorf("%w: %w", jwt.ErrTokenMalformed, err)
+	}
+	for name := range claims {
+		for _, registered := range registeredClaims {
+			if name != registered && strings.EqualFold(name, registered) {
+				return fmt.Errorf("%w: claim %q is not %q", jwt.ErrTokenMalformed, name, registered)
+			}
+		}
+	}
+	return nil
+}
+
+// ignoredValue takes any JSON value and keeps nothing of it.
+type ignoredValue struct{}
+
+func (*ignoredValue) UnmarshalJSON([]byte) error { return nil }
 
 // decodeSegment appends a decoded segment to dst. The parser has already
 // accepted it, so padding is only there if jwt.WithPaddingAllowed allows it.

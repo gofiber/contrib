@@ -33,13 +33,15 @@ func signRaw(tb testing.TB, method jwt.SigningMethod, key any, header, payload s
 
 // TestTokenJSONIsValidated covers RFC 7519 Section 7.2 steps 4 and 10 and
 // RFC 7515 Section 10.12: the header and the claims set have to be UTF-8, and
-// the claims set one complete JSON object with nothing after it.
+// the claims set one complete JSON object with nothing after it. By RFC 7519
+// Section 4 a claim such as "Exp" is unknown and never read as "exp".
 func TestTokenJSONIsValidated(t *testing.T) {
 	t.Parallel()
 
 	const header = `{"alg":"HS256"}`
 	for _, tc := range []struct {
 		name, header, payload string
+		claims                jwt.Claims
 		options               []jwt.ParserOption
 		status                int
 	}{
@@ -51,12 +53,19 @@ func TestTokenJSONIsValidated(t *testing.T) {
 			name: "data after the claims", header: header, payload: `{"name":"a"}ABCD`,
 			options: []jwt.ParserOption{jwt.WithJSONNumber()}, status: fiber.StatusUnauthorized,
 		},
+		{name: "unknown claim", header: header, payload: `{"Exp":1}`, status: fiber.StatusOK},
+		{
+			name: "unknown claim over a known one", header: header, payload: `{"exp":1,"Exp":9999999999}`,
+			claims: &customClaims{}, status: fiber.StatusUnauthorized,
+		},
+		{name: "unknown claim a struct has a field for", header: header, payload: `{"ſub":"a"}`, claims: &customClaims{}, status: fiber.StatusUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			app := protectedApp(jwtware.Config{
 				SigningKey:    jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
+				Claims:        tc.claims,
 				ParserOptions: tc.options,
 			})
 			token := signRaw(t, jwt.SigningMethodHS256, []byte(defaultSigningKey), tc.header, tc.payload)
@@ -132,6 +141,21 @@ func TestUndersizedKeys(t *testing.T) {
 	token := signRaw(t, jwt.SigningMethodHS256, []byte("secret"), `{"alg":"HS256","kid":"k"}`, `{}`)
 	app := protectedApp(jwtware.Config{JWKSetURLs: []string{server.URL}})
 	require.Equal(t, fiber.StatusUnauthorized, doGet(t, app, "Bearer "+token).StatusCode)
+}
+
+// TestPSSSaltLength covers RFC 7518 Section 3.5: the salt is as long as the hash.
+func TestPSSSaltLength(t *testing.T) {
+	t.Parallel()
+
+	key, err := stdrsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	app := protectedApp(jwtware.Config{SigningKey: jwtware.SigningKey{JWTAlg: jwtware.PS256, Key: &key.PublicKey}})
+	for salt, status := range map[int]int{32: fiber.StatusOK, 20: fiber.StatusUnauthorized, stdrsa.PSSSaltLengthAuto: fiber.StatusUnauthorized} {
+		method := *jwt.SigningMethodPS256
+		method.Options = &stdrsa.PSSOptions{SaltLength: salt}
+		token := signRaw(t, &method, key, `{"alg":"PS256"}`, `{}`)
+		require.Equal(t, status, doGet(t, app, "Bearer "+token).StatusCode, "salt length %d", salt)
+	}
 }
 
 // TestECDSACurveMatchesAlgorithm covers RFC 7518 Section 3.4: ES512 is ECDSA

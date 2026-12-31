@@ -134,6 +134,14 @@ For an overview and additional examples, see the Fiber Extractors guide:
   whose key is too small for its algorithm gets a 401. **This is a breaking
   change**: v1.2.x and earlier accepted such keys, so replace a short secret and
   reissue its tokens before you upgrade.
+- **`PS256`, `PS384` and `PS512` signatures need a salt as long as the hash** ([RFC
+  7518 Section 3.5](https://www.rfc-editor.org/rfc/rfc7518#section-3.5)). **This is
+  a breaking change** for issuers that still sign with `dgrijalva/jwt-go`, which uses
+  a longer one.
+- **Claim names are case-sensitive** ([RFC 7519 Section
+  4](https://www.rfc-editor.org/rfc/rfc7519#section-4)). Go's JSON decoder would store
+  `Exp` in the struct field for `exp`, so with a `Claims` struct a token that has a
+  registered name in another case is refused.
 - **`exp` and `nbf`** are validated by default on every request by
   `github.com/golang-jwt/jwt/v5` ([RFC 7519 Sections 4.1.4 and
   4.1.5](https://www.rfc-editor.org/rfc/rfc7519#section-4.1.4)). Use
