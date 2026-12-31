@@ -15,8 +15,8 @@ github.com/gobwas/pool v0.2.1/go.mod h1:q8bcK0KcYlCgd9e7WYLm9LpyS+YeLd8JVDW6Wezm
 github.com/gobwas/ws v1.2.1/go.mod h1:hRKAFb8wOxFROYNsT1bqfWnhX+b5MFeJM9r2ZSwg/KY=
 github.com/gofiber/fiber/v3 v3.8.0 h1:yzYnmhu7/aOzVTjFuVwd5F7zx8Wgbp5oI7iPEIRMq+M=
 github.com/gofiber/fiber/v3 v3.8.0/go.mod h1:JTJy+LkEI+vMWcys5zjLJPyfmgQ4ykVVcPpbMNIg+OY=
-github.com/gofiber/schema v1.11.5 h1:HhPbIAA17BGANkvOpeEAjcbQCId2mxkx82NMFYVBMFs=
-github.com/gofiber/schema v1.11.5/go.mod h1:0BmodTM4V2EGMDwp3O/Ab8GNVYhhLkqb5vV2Mrn2ksw=
+github.com/gofiber/schema v1.11.6 h1:uDlj5+xe8IlSoqaYeoIFOrQixyuQuqtBimbKjmsBgGw=
+github.com/gofiber/schema v1.11.6/go.mod h1:7E+tnyZIvAd+mD7TwSpM560pnyEOMDRVczaV1wWmcyY=
 github.com/gofiber/utils/v2 v2.8.0 h1:qMXrDCC/ssPYgfrpLdaxLuZWIh/o4v892kgARN6jVFE=
 github.com/gofiber/utils/v2 v2.8.0/go.mod h1:wKmcShCOXz6llY7bzCEFV1D07Zs0pGF4AHdMxJD9hqU=
 github.com/google/pprof v0.0.0-20240227163752-401108e1b7e7/go.mod h1:czg5+yv1E0ZGTi6S6vVK1mke0fV+FaUhNGcd6VRS9Ik=
