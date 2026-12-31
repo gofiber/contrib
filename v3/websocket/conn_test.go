@@ -772,7 +772,12 @@ func TestRepeatedReadOfFailedConnectionPanics(t *testing.T) {
 func TestCloseStuckBehindWriteClosesTheConnection(t *testing.T) {
 	got, closed := make(chan error, 1), make(chan error, 1)
 	app := setupTestApp(Config{}, func(c *Conn) {
-		go func() { got <- c.WriteMessage(BinaryMessage, make([]byte, 64<<20)) }()
+		msg, writing := make([]byte, 64<<20), make(chan struct{})
+		go func() {
+			close(writing)
+			got <- c.WriteMessage(BinaryMessage, msg)
+		}()
+		<-writing // allocating msg in the goroutine could outlast the sleep, and the Close frame go out first
 		time.Sleep(100 * time.Millisecond)
 		closed <- c.WriteControl(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""), time.Now().Add(100*time.Millisecond))
 		time.Sleep(time.Second)
