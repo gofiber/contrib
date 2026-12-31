@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/gofiber/fiber/v3 v3.8.0
-	github.com/gofiber/utils/v2 v2.7.0
+	github.com/gofiber/utils/v2 v2.8.0
 	github.com/stretchr/testify v1.12.1
 	github.com/valyala/fasthttp v1.84.0
 	go.uber.org/zap v1.28.0
