@@ -208,7 +208,15 @@ type request struct {
 	customMetricAttrs []attribute.KeyValue
 }
 
+// handlingErrorKey is the c.Locals key set while the request's error handler runs.
+type handlingErrorKey struct{}
+
 func (m *middleware) handle(c fiber.Ctx) error {
+	// The error handler restarted routing: it gets that chain's error itself, and the request is recorded once.
+	if c.Locals(handlingErrorKey{}) != nil {
+		return c.Next()
+	}
+
 	// Don't execute middleware if Next returns true
 	if m.Next != nil && m.Next(c) {
 		return c.Next()
@@ -282,9 +290,7 @@ func (m *middleware) handle(c fiber.Ctx) error {
 			r.span.AddEvent(semconv.ExceptionEventName, oteltrace.WithAttributes(exceptionAttributes(chainErr)...))
 		}
 		// Run the error handler now, as Fiber's logger does, so the recorded status is the one sent.
-		if handlerErr := c.App().ErrorHandler(c, chainErr); handlerErr != nil {
-			_ = c.SendStatus(fiber.StatusInternalServerError) //nolint:errcheck // mirrors Fiber's own fallback
-		}
+		handleError(c, chainErr)
 	}
 	r.phase = phaseCallbacks
 
@@ -355,6 +361,25 @@ func (m *middleware) handle(c fiber.Ctx) error {
 		return chainErr
 	}
 	return nil
+}
+
+// handleError hands chainErr to the application's error handler, with the request marked meanwhile:
+// a handler that restarts routing gets the restarted chain's error itself.
+func handleError(c fiber.Ctx, chainErr error) {
+	// After a timeout c and its locals belong to the handler still running; App.ErrorHandler skips it as well.
+	if timedOutResponse(c) != nil {
+		return
+	}
+
+	c.Locals(handlingErrorKey{}, true)
+	err := c.App().ErrorHandler(c, chainErr)
+	if timedOutResponse(c) != nil {
+		return // the restarted chain timed out
+	}
+	c.Locals(handlingErrorKey{}, nil)
+	if err != nil {
+		_ = c.SendStatus(fiber.StatusInternalServerError) //nolint:errcheck // mirrors Fiber's own fallback
+	}
 }
 
 // withoutCaller keeps only the extracted baggage: the global tracer ignores WithNewRoot until an

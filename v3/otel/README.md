@@ -329,7 +329,8 @@ The middleware runs the application's error handler on an error returned by
 the handler chain, so that the recorded status is the one the client
 receives, and returns `nil`. It picks the handler Fiber would: a mounted
 sub-app's own `ErrorHandler` for its routes, and a 500 when the error handler
-itself fails.
+itself fails. An error handler that calls `c.RestartRouting()` gets the error of
+the restarted chain itself, and the request is still recorded once.
 
 A request Fiber's `timeout` middleware answered is recorded with the response
 that middleware sent, a 503 by default. `c` stays with the handler, which may
