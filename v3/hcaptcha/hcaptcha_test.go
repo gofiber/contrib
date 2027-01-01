@@ -16,6 +16,7 @@ import (
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 const (
@@ -464,4 +465,37 @@ func TestDefaultResponseKeyFunc(t *testing.T) {
 		assert.Equal(t, fiber.StatusBadRequest, res.StatusCode)
 		assert.Equal(t, "hcaptcha token is empty", string(body))
 	})
+}
+
+func TestDefaultResponseKeyFuncContentEncoding(t *testing.T) {
+	server := newSiteVerifyServer(t, true)
+	defer server.Close()
+
+	app := fiber.New()
+	app.Post("/", New(Config{SecretKey: TestSecretKey, SiteVerifyURL: server.URL}), func(c fiber.Ctx) error {
+		return c.SendString("ok")
+	})
+
+	plain := []byte(`{"hcaptcha_token":"abc"}`)
+	gzipped := fasthttp.AppendGzipBytes(nil, plain)
+	for _, tt := range []struct {
+		codings    []string // one header line each
+		body       []byte
+		wantStatus int
+		wantAccept string
+	}{
+		{[]string{"identity, ,X-Gzip"}, gzipped, 200, ""},
+		{[]string{"deflate"}, fasthttp.AppendDeflateBytes(nil, plain), 200, ""},
+		{[]string{"br"}, fasthttp.AppendBrotliBytes(nil, plain), 400, "gzip, deflate"},
+		{[]string{"gzip", "gzip"}, fasthttp.AppendGzipBytes(nil, gzipped), 400, "gzip, deflate"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tt.body))
+		req.Header["Content-Encoding"] = tt.codings
+		res, err := app.Test(req, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+		require.NoError(t, err)
+		require.NoError(t, res.Body.Close())
+
+		assert.Equal(t, tt.wantStatus, res.StatusCode, tt.codings)
+		assert.Equal(t, tt.wantAccept, res.Header.Get("Accept-Encoding"), tt.codings)
+	}
 }

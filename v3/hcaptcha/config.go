@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
@@ -32,8 +33,14 @@ type Config struct {
 	ValidateFunc func(success bool, c fiber.Ctx) error
 }
 
-// DefaultResponseKeyFunc is the default function to get the HCaptcha token from the request body
+// DefaultResponseKeyFunc is the default function to get the HCaptcha token from the request body.
+// The body may have one gzip or deflate coding, others are refused.
 func DefaultResponseKeyFunc(c fiber.Ctx) (string, error) {
+	if !cheapToDecode(c) {
+		c.Set(fiber.HeaderAcceptEncoding, "gzip, deflate")
+		return "", fmt.Errorf("unsupported content encoding")
+	}
+
 	data := struct {
 		HCaptchaToken string `json:"hcaptcha_token"`
 	}{}
@@ -49,4 +56,21 @@ func DefaultResponseKeyFunc(c fiber.Ctx) (string, error) {
 	}
 
 	return data.HCaptchaToken, nil
+}
+
+// cheapToDecode reports whether c.Body() has at most one gzip or deflate coding to undo.
+// BodyLimit bounds the size of the result, not the work: br can be slow for its size, and codings add up.
+func cheapToDecode(c fiber.Ctx) bool {
+	codings := 0
+	list := strings.ToLower(strings.Join(c.GetAll(fiber.HeaderContentEncoding), ","))
+	for coding := range strings.SplitSeq(list, ",") {
+		switch utils.TrimSpace(coding) {
+		case "", fiber.StrIdentity:
+		case fiber.StrGzip, "x-gzip", fiber.StrDeflate:
+			codings++
+		default:
+			return false
+		}
+	}
+	return codings <= 1
 }
