@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -668,6 +669,33 @@ func TestEngineMiddlewareAnswersMalformedRequestWithBadRequest(t *testing.T) {
 
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected status %d, got %d", http.StatusBadRequest, resp.StatusCode)
+	}
+}
+
+func TestEngineMiddlewareSetsServerAddrAndPort(t *testing.T) {
+	engine, err := newTestEngineWithRules(t, `SecRuleEngine On
+SecRule SERVER_ADDR "@ipMatch fe80::1" "id:1001,phase:1,deny,status:403,chain"
+SecRule SERVER_PORT "@eq 8443" ""`)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+	app := newInstanceApp(engine, MiddlewareConfig{})
+
+	for _, tc := range []struct {
+		local net.Addr
+		want  int
+	}{
+		{&net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 8443, Zone: "eth0"}, http.StatusForbidden},
+		{&net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 8444}, http.StatusOK},
+		{&net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, http.StatusOK},
+	} {
+		var ctx fasthttp.RequestCtx
+		ctx.Init2(localConn{addr: tc.local}, nil, false)
+		ctx.Request.SetRequestURI("/")
+		app.Handler()(&ctx)
+		if got := ctx.Response.StatusCode(); got != tc.want {
+			t.Fatalf("%v: expected status %d, got %d", tc.local, tc.want, got)
+		}
 	}
 }
 
@@ -1867,6 +1895,14 @@ func performRequest(t *testing.T, app *fiber.App, req *http.Request) *http.Respo
 
 	return resp
 }
+
+type localConn struct {
+	net.Conn
+	addr net.Addr
+}
+
+func (c localConn) LocalAddr() net.Addr { return c.addr }
+func (localConn) RemoteAddr() net.Addr  { return &net.TCPAddr{} }
 
 type nilSnapshotCollector struct{}
 

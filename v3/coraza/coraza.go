@@ -642,8 +642,12 @@ func defaultErrorHandler(_ fiber.Ctx, mwErr MiddlewareError) error {
 
 func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*types.Interruption, error) {
 	client, cport := splitRemoteAddr(req.RemoteAddr)
+	// An address without a port, such as that of a unix socket, leaves both unset, as in Coraza's connector.
+	server, port, _ := net.SplitHostPort(c.LocalAddr().String())
+	server, _, _ = strings.Cut(server, "%") // @ipMatch reads no zone, and c.IP() has none either
+	sport, _ := strconv.Atoi(port)
 
-	tx.ProcessConnection(client, cport, "", 0)
+	tx.ProcessConnection(client, cport, server, sport)
 	tx.ProcessURI(req.URL.String(), req.Method, req.Proto)
 
 	for k, values := range req.Header {
