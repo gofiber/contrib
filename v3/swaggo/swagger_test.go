@@ -5,6 +5,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -330,6 +331,28 @@ func Test_Swagger_Ignored_Forwarded_Prefix_Not_Cached(t *testing.T) {
 	_, body := swaggerRequest(t, app, "/swag/index.html", "/tenant")
 	if !strings.Contains(body, `"url":"/tenant/swag/doc.json"`) {
 		t.Fatal(`index.html does not load the spec from /tenant/swag/doc.json`)
+	}
+}
+
+// RFC 9110 Section 5.1: field names are case-insensitive, also where the app
+// keeps them as sent.
+func Test_Swagger_Forwarded_Prefix_In_Any_Case(t *testing.T) {
+	cfg := trustTestProxy
+	cfg.DisableHeaderNormalizing = true
+	app := fiber.New(cfg)
+	app.Get("/swag/*", New())
+
+	req := httptest.NewRequest(http.MethodGet, "/swag/", nil)
+	req.Header["x-forwarded-prefix"] = []string{"/tenant"}
+	resp, err := app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if location := resp.Header.Get("Location"); location != "/tenant/swag/index.html" {
+		t.Errorf(`Location: got %q - expected /tenant/swag/index.html`, location)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "private" {
+		t.Errorf(`Cache-Control: got %q - expected private`, cc)
 	}
 }
 

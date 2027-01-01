@@ -132,7 +132,7 @@ func getForwardedPrefix(c fiber.Ctx) string {
 		return ""
 	}
 
-	header := c.GetReqHeaders()[headerForwardedPrefix]
+	header := c.GetAll(headerForwardedPrefix)
 
 	if len(header) == 0 {
 		return ""
@@ -199,7 +199,7 @@ func isHex(ch byte) bool {
 // on the header but not on proxy trust, so any request carrying it gets private.
 func setForwardedPrefixCaching(c fiber.Ctx) {
 	c.Vary(headerForwardedPrefix)
-	if len(c.Request().Header.PeekAll(headerForwardedPrefix)) > 0 {
+	if c.HasHeader(headerForwardedPrefix) {
 		c.Append(fiber.HeaderCacheControl, "private")
 	}
 }
