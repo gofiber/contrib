@@ -217,17 +217,22 @@ func TestARequestTheServerCouldNotReadMeetsThePolicies(t *testing.T) {
 	app := fiber.New(fiber.Config{BodyLimit: 1})
 	var seen, runs int
 	app.Use(func(c fiber.Ctx) error { seen = c.Response().StatusCode(); return c.Next() })
-	app.Use(failsafe.New(failsafe.Config{
-		RateLimiter: ratelimiter.NewBursty[any](1, time.Hour), CircuitBreaker: breaker,
+	app.Use(recover.New(), failsafe.New(failsafe.Config{
+		RateLimiter: ratelimiter.NewBursty[any](2, time.Hour), CircuitBreaker: breaker,
 		IsFailure: func(fiber.Ctx, error) bool { return true },
 	}))
-	app.Use(func(fiber.Ctx) error { runs++; return nil })
-	for range 2 {
+	app.Use(func(fiber.Ctx) error {
+		if runs++; runs == 2 {
+			panic("boom")
+		}
+		return nil
+	})
+	for range 3 {
 		_, err := app.Test(httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("over the limit")))
 		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
 		require.Equal(t, fiber.StatusRequestEntityTooLarge, seen)
 	}
-	require.Equal(t, 1, runs, "there was one permit")
+	require.Equal(t, 2, runs, "there were two permits")
 	require.Equal(t, uint(1), breaker.Metrics().Executions())
 	require.Zero(t, breaker.Metrics().Failures(), "the status is the server's, not a handler's")
 }
@@ -269,6 +274,7 @@ func TestWhatCountsAsAFailure(t *testing.T) {
 			var in struct{ A int }
 			return c.Bind().JSON(&in)
 		}, false},
+		"panic": {func(fiber.Ctx) error { panic(fiber.ErrNotFound) }, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -552,7 +558,7 @@ func TestAPanicFreesEverySlot(t *testing.T) {
 	t.Parallel()
 	full := bulkhead.New[any](1)
 	limiter := adaptivelimiter.NewBuilder[any]().WithLimits(1, 1, 1).Build()
-	breaker := newBreaker(1)
+	breaker := circuitbreaker.NewBuilder[any]().WithFailureThresholdRatio(2, 2).WithDelay(time.Hour).Build()
 	breaker.HalfOpen()
 	app := fiber.New()
 	app.Use(recover.New(), failsafe.New(failsafe.Config{
@@ -563,7 +569,25 @@ func TestAPanicFreesEverySlot(t *testing.T) {
 	require.Equal(t, fiber.StatusInternalServerError, status)
 	require.True(t, full.TryAcquirePermit(), "bulkhead slot")
 	require.Zero(t, limiter.Inflight(), "limiter slot")
-	require.True(t, breaker.TryAcquirePermit(), "half-open probe")
+	require.Equal(t, uint(1), breaker.Metrics().Failures())
+	for range 2 {
+		require.True(t, breaker.TryAcquirePermit(), "half-open trial")
+	}
+	require.False(t, breaker.TryAcquirePermit(), "a trial was freed twice")
+}
+
+// Like an error, it must not fail a trial if the request was admitted before the breaker opened.
+func TestALatePanicDoesNotCount(t *testing.T) {
+	t.Parallel()
+	breaker := newBreaker(1)
+	app := fiber.New()
+	app.Use(recover.New(), failsafe.New(failsafe.Config{CircuitBreaker: breaker}))
+	app.Get("/", func(fiber.Ctx) error {
+		breaker.HalfOpen()
+		panic("boom")
+	})
+	get(t, app, "/")
+	require.True(t, breaker.IsHalfOpen())
 }
 
 func TestPriorityReachesTheLimiterAndTheHandler(t *testing.T) {

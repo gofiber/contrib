@@ -43,8 +43,14 @@ func New(config Config) fiber.Handler {
 			c.SetContext(ctx)
 		}
 
-		var ran, succeeded bool
+		var ran, panicked, succeeded bool
 		var handlerErr, refusal error
+		var admitted circuitbreaker.State
+		defer func() {
+			if panicked && !unread {
+				countPanic(&cfg, admitted)
+			}
+		}()
 
 		// A copy, as a usage tracker keeps it and the original may be in memory that Fiber reuses.
 		user := utils.CopyString(priority.UserFromContext(ctx))
@@ -72,8 +78,12 @@ func New(config Config) fiber.Handler {
 				return nil, nil
 			}
 			refusal = run(ctx, inner, func() (any, error) {
-				ran = true
+				if cfg.CircuitBreaker != nil {
+					admitted = cfg.CircuitBreaker.State()
+				}
+				ran, panicked = true, true
 				handlerErr = c.Next()
+				panicked = false
 				err, refused := outcome(c, handlerErr)
 				if refused || unread { // not the handler's doing
 					return nil, nil
@@ -148,6 +158,18 @@ func run(ctx context.Context, executor failsafego.Executor[any], fn func() (any,
 	}
 	_, err := executor.WithContext(ctx).Get(fn)
 	return err
+}
+
+// countPanic records a request whose handler panicked as a failure, which a policy does not do:
+// it only frees the permit. Like other outcomes, a panic does not count if the breaker has left
+// the state that admitted the request.
+func countPanic(cfg *Config, admitted circuitbreaker.State) {
+	if cfg.AdaptiveThrottler != nil {
+		cfg.AdaptiveThrottler.RecordFailure()
+	}
+	if b := cfg.CircuitBreaker; b != nil && b.State() == admitted && b.TryAcquirePermit() {
+		b.RecordFailure() // frees the permit again
+	}
 }
 
 // awaitBody waits for the body of a request that may become a trial of a half-open breaker, and

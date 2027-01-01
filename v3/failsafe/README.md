@@ -234,7 +234,7 @@ Only the throttler and the breaker care whether a request failed. Everything tha
 - Set your own rules there, not on a policy's builder. The policy decides after `IsFailure`, so `HandleErrors` can only narrow it. `HandleIf` and `HandleResult` also see every success, as a nil result and a nil error.
 - For a handler that core's `timeout` gave up on, it always gets `fiber.ErrServiceUnavailable`, even if `OnTimeout` picked another status. The handler may still be running then, so read `c` only when there is no error.
 - A handler can also return a timeout error itself, for example when its own shorter deadline ends. `IsFailure` then gets only what `OnTimeout` made of it, so a 408 is not a failure. Answer with a 5xx in `OnTimeout`, count the 408 in `IsFailure`, or add `timeout` before `failsafe`.
-- A panic frees every slot that the request held. It is a failure only if `recover` runs between `failsafe` and the handler.
+- A panic is a failure, and it frees every slot that the request held. `IsFailure` is not asked, unless `recover` runs between `failsafe` and the handler and makes it an error.
 
 ### What happens to refused requests
 

@@ -61,6 +61,7 @@ type Config struct {
 	// If core's timeout gave up on a handler, err is always fiber.ErrServiceUnavailable.
 	// The handler may still be using c then, so read c only if err is nil. If the handler
 	// returned a timeout error in time, IsFailure gets what OnTimeout made of it.
+	// It is not asked about a panic that passes the middleware, which is a failure.
 	//
 	// Optional. Default: ConfigDefault.IsFailure, which counts a 5xx status except 501.
 	// An error counts as the status that Fiber answers it with by default, but input
