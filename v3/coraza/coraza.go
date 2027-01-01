@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,9 +30,6 @@ import (
 )
 
 const defaultBlockMessage = "Request blocked by Web Application Firewall"
-
-// maxContentCodings bounds the decoders run per request, each of which may inflate to BodyLimit.
-const maxContentCodings = 5
 
 // maxDecodedFormArgs is net/url's default limit. A reader of the form allocates many times an argument's two bytes.
 const maxDecodedFormArgs = 10000
@@ -760,44 +756,41 @@ func decodeRequestBody(fiberReq *fasthttp.Request, req *http.Request, bodyLimit 
 	if len(codings) == 0 || len(fiberReq.Body()) == 0 {
 		return nil
 	}
-	if len(codings) > maxContentCodings {
-		return fmt.Errorf("%d content codings exceed the limit of %d", len(codings), maxContentCodings)
+	// A decoder's work grows with what it reads, and only the first one reads no more than was received.
+	if len(codings) > 1 {
+		return fmt.Errorf("%d content codings, only one is supported", len(codings))
 	}
 
-	// Codings are listed in the order they were applied.
-	for _, coding := range slices.Backward(codings) {
-		var (
-			body []byte
-			err  error
-		)
-		switch coding {
-		case fiber.StrGzip, "x-gzip":
-			body, err = fiberReq.BodyGunzipWithLimit(bodyLimit)
-		case fiber.StrBr, fiber.StrBrotli:
-			body, err = fiberReq.BodyUnbrotliWithLimit(bodyLimit)
-		case fiber.StrDeflate:
-			body, err = fiberReq.BodyInflateWithLimit(bodyLimit)
-		case fiber.StrZstd:
-			body, err = fiberReq.BodyUnzstdWithLimit(bodyLimit)
-		default:
-			err = fmt.Errorf("unsupported content coding %q", coding)
-		}
-		if err != nil {
-			return err
-		}
-		// Pool the replaced buffer only at the request's reset: BodyRaw results taken ahead of
-		// this middleware may still alias it.
-		keep := fiberReq.KeepBodyBuffer
-		fiberReq.KeepBodyBuffer = true
-		fiberReq.SetBodyRaw(body)
-		fiberReq.KeepBodyBuffer = keep
+	var (
+		body []byte
+		err  error
+	)
+	switch codings[0] {
+	case fiber.StrGzip, "x-gzip":
+		body, err = fiberReq.BodyGunzipWithLimit(bodyLimit)
+	case fiber.StrBr, fiber.StrBrotli:
+		body, err = fiberReq.BodyUnbrotliWithLimit(bodyLimit)
+	case fiber.StrDeflate:
+		body, err = fiberReq.BodyInflateWithLimit(bodyLimit)
+	case fiber.StrZstd:
+		body, err = fiberReq.BodyUnzstdWithLimit(bodyLimit)
+	default:
+		err = fmt.Errorf("unsupported content coding %q", codings[0])
 	}
-
-	body := fiberReq.Body()
+	if err != nil {
+		return err
+	}
 	if strings.HasPrefix(strings.ToLower(req.Header.Get(fiber.HeaderContentType)), fiber.MIMEApplicationForm) &&
 		bytes.Count(body, []byte("&")) >= maxDecodedFormArgs {
 		return fmt.Errorf("form has more than %d arguments: %w", maxDecodedFormArgs, fasthttp.ErrBodyTooLarge)
 	}
+
+	// Pool the replaced buffer only at the request's reset: BodyRaw results taken ahead of
+	// this middleware may still alias it.
+	keep := fiberReq.KeepBodyBuffer
+	fiberReq.KeepBodyBuffer = true
+	fiberReq.SetBodyRaw(body)
+	fiberReq.KeepBodyBuffer = keep
 
 	for _, name := range names {
 		fiberReq.Header.Del(name)

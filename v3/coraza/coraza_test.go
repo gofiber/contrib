@@ -376,12 +376,11 @@ SecRule ARGS|REQUEST_BODY "@contains attack" "id:1002,phase:2,deny,status:403,ms
 	// Long enough to be compressed rather than stored, which would leave it readable.
 	deniedBody := []byte("pad=" + strings.Repeat("a", 256) + "&payload=attack")
 	for encoding, body := range map[string][]byte{
-		"gzip":          fasthttp.AppendGzipBytes(nil, deniedBody),
-		"x-gzip":        fasthttp.AppendGzipBytes(nil, deniedBody),
-		"deflate":       fasthttp.AppendDeflateBytes(nil, deniedBody),
-		"br":            fasthttp.AppendBrotliBytes(nil, deniedBody),
-		"zstd":          fasthttp.AppendZstdBytes(nil, deniedBody),
-		"deflate, GZIP": fasthttp.AppendGzipBytes(nil, fasthttp.AppendDeflateBytes(nil, deniedBody)),
+		"GZIP, identity": fasthttp.AppendGzipBytes(nil, deniedBody),
+		"x-gzip":         fasthttp.AppendGzipBytes(nil, deniedBody),
+		"deflate":        fasthttp.AppendDeflateBytes(nil, deniedBody),
+		"br":             fasthttp.AppendBrotliBytes(nil, deniedBody),
+		"zstd":           fasthttp.AppendZstdBytes(nil, deniedBody),
 	} {
 		if status, got := send(body, fiber.MIMEApplicationForm, encoding); status != http.StatusForbidden {
 			t.Fatalf("%s: expected status 403 for an encoded body the rule denies, got %d with body %q", encoding, status, got)
@@ -428,17 +427,9 @@ SecRule ARGS|REQUEST_BODY "@contains attack" "id:1002,phase:2,deny,status:403,ms
 		}
 	}
 
-	stacked := deniedBody
-	for layers := 1; layers <= maxContentCodings+1; layers++ {
-		stacked = fasthttp.AppendGzipBytes(nil, stacked)
-		want := http.StatusForbidden
-		if layers > maxContentCodings {
-			want = http.StatusUnsupportedMediaType
-		}
-		encoding := strings.TrimSuffix(strings.Repeat("gzip,", layers), ",")
-		if status, got := send(stacked, fiber.MIMEApplicationForm, encoding); status != want {
-			t.Fatalf("%d codings: expected status %d, got %d with body %q", layers, want, status, got)
-		}
+	stacked := fasthttp.AppendGzipBytes(nil, fasthttp.AppendGzipBytes(nil, []byte("payload=clean")))
+	if status, got := send(stacked, fiber.MIMEApplicationForm, "gzip, gzip"); status != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected status 415 for two codings, got %d with body %q", status, got)
 	}
 
 	oversized := fasthttp.AppendGzipBytes(nil, bytes.Repeat([]byte("a"), 8192))
