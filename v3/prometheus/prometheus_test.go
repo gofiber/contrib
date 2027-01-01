@@ -2344,6 +2344,23 @@ func TestNewWithoutConfigHonorsConfigDefault(t *testing.T) {
 	}
 }
 
+// TestNextFromConfigDefault covers a Config that leaves Next unset: it takes the metrics
+// path from ConfigDefault, and so has to take the Next set for it.
+func TestNextFromConfigDefault(t *testing.T) {
+	original := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = original })
+	ConfigDefault.Next = func(fiber.Ctx) bool { return true }
+
+	app := newAppWithMiddleware(Config{ServiceName: "billing"}, "")
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/metrics", nil), noTimeoutConfig)
+	if err != nil {
+		t.Fatalf("unexpected request error: %v", err)
+	}
+	if resp.StatusCode != fiber.StatusNotFound {
+		t.Fatalf("expected ConfigDefault.Next to skip the middleware, got status %d", resp.StatusCode)
+	}
+}
+
 // nilRouteCtx reports a match without exposing a route, which DefaultCtx never
 // does but a Ctx supplied through fiber.NewWithCustomCtx may.
 type nilRouteCtx struct {

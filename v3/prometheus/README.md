@@ -78,6 +78,9 @@ var ConfigDefault = Config{
 }
 ```
 
+A `Config` that leaves `Namespace`, `MetricsPath`, `UnmatchedRouteLabel` or
+`Next` unset takes them from `ConfigDefault`.
+
 ## Example
 
 ```go

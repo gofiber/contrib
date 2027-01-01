@@ -200,7 +200,9 @@ var (
 // endpoint, say - reaches the argument-less call. The bucket fields are the one
 // exception: they are shared with every copy taken from here, so an argument-less
 // New takes its bounds from the package's own arrays rather than from whatever
-// those fields now hold. Pass a Config to choose different buckets.
+// those fields now hold. Pass a Config to choose different buckets. A supplied
+// Config takes Namespace, MetricsPath, UnmatchedRouteLabel and Next from here where
+// it leaves them unset, and nothing else.
 var ConfigDefault = Config{
 	Namespace:           "http",
 	MetricsPath:         "/metrics",
@@ -257,6 +259,11 @@ func configDefault(config ...Config) Config {
 
 	if cfg.Namespace == "" {
 		cfg.Namespace = ConfigDefault.Namespace
+	}
+
+	// Next may have been set for the metrics path, which falls back to ConfigDefault too.
+	if cfg.Next == nil {
+		cfg.Next = ConfigDefault.Next
 	}
 
 	// Trimmed like the list-valued options, so that a value carrying the
