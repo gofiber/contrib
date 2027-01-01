@@ -960,6 +960,38 @@ func TestNeutralProbesMakeRoomForOthers(t *testing.T) {
 	require.Equal(t, 1, probe(9, time.Second), "the next half-open state starts over")
 }
 
+// Nor must requests that outlast their slot, which would hand it on to the next one of the same client.
+func TestOverdueNeutralProbeMakesRoomForOthers(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock()
+	cb := circuitbreaker.New(circuitbreaker.Config{FailureThreshold: 1, Timeout: time.Minute, Clock: clock.Now})
+	app := newApp(cb)
+	entered, firstOut, secondOut := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	for path, out := range map[string]chan struct{}{"/first": firstOut, "/second": secondOut} {
+		app.Get(path, func(fiber.Ctx) error {
+			entered <- struct{}{}
+			<-out
+			return fiber.ErrNotFound
+		})
+	}
+	releaseFirst, releaseSecond := releaser(t, firstOut), releaser(t, secondOut)
+
+	trip(t, app, 1)
+	clock.Advance(time.Minute)
+	first := inBackground(app, "/first")
+	awaitEntry(t, entered, "the first probe was not admitted")
+	clock.Advance(time.Minute)
+	second := inBackground(app, "/second")
+	awaitEntry(t, entered, "the overdue probe's slot was not lent on")
+
+	releaseFirst()
+	first.wait(t)
+	require.Equal(t, fiber.StatusOK, get(t, app, "/ok").StatusCode)
+	releaseSecond()
+	second.wait(t)
+}
+
 func TestBindErrorsAreNeutral(t *testing.T) {
 	t.Parallel()
 
@@ -1282,6 +1314,27 @@ func TestTimedOutRequestsAreFailures(t *testing.T) {
 			require.Equal(t, int64(1), cb.Metrics()["failures"])
 		})
 	}
+}
+
+// A timeout.New in front can give up after the handler has answered, while IsFailure runs.
+func TestTimeoutDuringIsFailureIsAFailure(t *testing.T) {
+	t.Parallel()
+
+	answered, judged := make(chan struct{}), make(chan struct{})
+	cb := circuitbreaker.New(circuitbreaker.Config{IsFailure: func(fiber.Ctx, error) bool {
+		<-answered
+		return false
+	}})
+	app := fiber.New()
+	app.Get("/", timeout.New(func(c fiber.Ctx) error {
+		defer close(judged)
+		return circuitbreaker.Middleware(cb)(c)
+	}, timeout.Config{Timeout: time.Millisecond}), func(c fiber.Ctx) error { return c.SendString("OK") })
+
+	get(t, app, "/")
+	close(answered)
+	<-judged
+	require.Equal(t, int64(1), cb.Metrics()["failures"])
 }
 
 // The recover middleware in front answers with a 500, which the circuit breaker does not see.

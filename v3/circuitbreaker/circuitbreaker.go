@@ -260,8 +260,9 @@ func (cb *CircuitBreaker) serve(c fiber.Ctx, next func() error) error {
 	err := next()
 	panicked = false
 
-	// A timeout comes first, as IsFailure must not get a c that the handler may still be using.
-	if !refused && (timedOut(c) || cb.config.IsFailure(c, err)) {
+	// A timeout comes first, as IsFailure must not get a c that the handler may still be using. One in front of
+	// the circuit breaker may also end while IsFailure runs.
+	if !refused && (timedOut(c) || cb.config.IsFailure(c, err) || timedOut(c)) {
 		cb.recordFailure(cb.clock(), adm)
 		return err
 	}
@@ -537,6 +538,8 @@ func (cb *CircuitBreaker) recordSuccess(now time.Time, adm admission) bool {
 // service take up all of them: the first at once, another after each further
 // Timeout they held them. Otherwise a client whose requests all end that way
 // could keep everybody else out, and the circuit would never get its answer.
+// That includes a probe that outlasted its slot: the next request of that
+// client may have taken it over.
 func (cb *CircuitBreaker) recordNeutral(now time.Time, adm admission) {
 	if adm.state != StateHalfOpen {
 		return
