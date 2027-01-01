@@ -129,10 +129,10 @@ func servedHost(c fiber.Ctx) string {
 	return utilsstrings.ToLower(utils.TrimRight(c.Hostname(), '.'))
 }
 
-// servesHost reports whether the route serves the host, as no or every Domain it is behind matches it.
+// servesHost reports whether the route can serve the host: it is behind no Domain, or all of them match. A param of a
+// Domain matches any label here, also one that the router rejects, as no route may be left out by mistake.
 func servesHost(route *fiber.Route, host string) bool {
 	for _, domain := range route.Domains() {
-		// A part that begins with ":" is a param.
 		if !slices.EqualFunc(strings.Split(domain, "."), strings.Split(host, "."), func(part, label string) bool {
 			return part == label || strings.HasPrefix(part, ":")
 		}) {
