@@ -77,10 +77,15 @@ func New(conf ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		// A profile is no tunnel, which is what a 2xx to CONNECT announces (RFC 9110, 9.3.6)
-		if c.Path() == fgProfPath && c.Method() != fiber.MethodConnect {
+		if c.Path() == fgProfPath {
 			// A profile is live, and maybe meant for this client only: no cache may replay it.
 			c.Set(fiber.HeaderCacheControl, "no-store")
+
+			// Mounted with app.Use, this runs for every method
+			if method := c.Method(); method != fiber.MethodGet && method != fiber.MethodHead {
+				c.Set(fiber.HeaderAllow, fiber.MethodGet+", "+fiber.MethodHead)
+				return fiber.ErrMethodNotAllowed
+			}
 			return fgprofHandler(c)
 		}
 		return c.Next()

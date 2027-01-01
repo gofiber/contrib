@@ -250,17 +250,6 @@ func Test_Fgprof_ConfigDefault_Prefix(t *testing.T) {
 	assert.Equal(t, 200, resp.StatusCode)
 }
 
-// go test -run Test_Fgprof_Connect
-func Test_Fgprof_Connect(t *testing.T) {
-	app := fiber.New()
-	app.Use(New())
-
-	// RFC 9110, 9.3.6: a 2xx would announce a tunnel
-	resp, err := app.Test(httptest.NewRequest(fiber.MethodConnect, "/debug/fgprof?seconds=1", nil), fiber.TestConfig{Timeout: 5 * time.Second})
-	assert.Equal(t, nil, err)
-	assert.Equal(t, 404, resp.StatusCode)
-}
-
 // go test -run Test_Fgprof_Cache
 func Test_Fgprof_Cache(t *testing.T) {
 	requests := 0
@@ -276,5 +265,24 @@ func Test_Fgprof_Cache(t *testing.T) {
 		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/debug/fgprof?seconds=1", nil), fiber.TestConfig{Timeout: 5 * time.Second})
 		assert.Equal(t, nil, err)
 		assert.Equal(t, status, resp.StatusCode)
+	}
+}
+
+// go test -run Test_Fgprof_Method
+func Test_Fgprof_Method(t *testing.T) {
+	app := fiber.New()
+	app.Use(New())
+
+	for _, method := range app.Config().RequestMethods {
+		status, allow := 405, "GET, HEAD"
+		if method == fiber.MethodGet || method == fiber.MethodHead {
+			status, allow = 200, ""
+		}
+
+		resp, err := app.Test(httptest.NewRequest(method, "/debug/fgprof?seconds=1", nil), fiber.TestConfig{Timeout: 5 * time.Second})
+		assert.Equal(t, nil, err)
+		assert.Equal(t, status, resp.StatusCode, method)
+		assert.Equal(t, allow, resp.Header.Get(fiber.HeaderAllow), method)
+		assert.Equal(t, "no-store", resp.Header.Get(fiber.HeaderCacheControl), method)
 	}
 }
