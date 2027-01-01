@@ -319,6 +319,10 @@ type safePool struct {
 	conn map[string]ws
 	// snap caches the last snapshot until conn changes.
 	snap []ws
+	// members holds the connections in conn by their number in order of joining,
+	// for each to walk. joined is the last number given.
+	members sync.Map // map[ws]uint64
+	joined  uint64
 	// closed is the last CloseAll.
 	closed *closedAll
 }
@@ -343,7 +347,24 @@ func (p *safePool) set(ws ws) *closedAll {
 	}
 	p.conn[ws.GetUUID()] = ws
 	p.snap = nil
+	p.joined++
+	p.members.Store(ws, p.joined)
 	return nil
+}
+
+// each calls f for every connection that is in the pool now and still is when
+// its turn comes. f may block for as long as a peer reads slowly, so each keeps
+// neither a lock nor a copy of the pool meanwhile.
+func (p *safePool) each(f func(conn ws)) {
+	p.RLock()
+	last := p.joined
+	p.RUnlock()
+	p.members.Range(func(conn, number any) bool {
+		if number.(uint64) <= last {
+			f(conn.(ws))
+		}
+		return true
+	})
 }
 
 // closeAll returns the connections to close. Every other one that has asked to
@@ -389,6 +410,7 @@ func (p *safePool) get(key string) (ws, error) {
 
 func (p *safePool) delete(key string) {
 	p.Lock()
+	p.members.Delete(p.conn[key])
 	delete(p.conn, key)
 	p.snap = nil
 	p.Unlock()
@@ -702,37 +724,36 @@ func emitTarget(uuid string) (ws, error) {
 
 // Broadcast emits to all active connections, skipping the originating
 // connection (kws) when except is true. Each failed target fires EventError on
-// kws; the package-level Broadcast does not.
+// kws; the package-level Broadcast does not. One that leaves while Broadcast
+// waits for a slow peer is skipped.
 func (kws *Websocket) Broadcast(message []byte, except bool, mType ...int) {
 	// One copy for every queue: the senders only read it.
 	t, message := msgType(mType), cloneBytes(message)
-	for _, conn := range pool.snapshot() {
+	pool.each(func(conn ws) {
 		// Identity rather than UUID: no lock, and right under a concurrent SetUUID.
 		if except && conn == ws(kws) {
-			continue
+			return
 		}
 		// Not a member yet: its New callback or EventConnect may still refuse it.
 		if conn != ws(kws) && conn.isPending() {
-			continue
+			return
 		}
-		// The snapshot already resolved every target; one that died meanwhile still
-		// reports EventError on kws.
 		if !conn.IsAlive() {
 			kws.fireOwnedEvent(EventError, []byte(conn.GetUUID()), ErrorInvalidConnection)
-			continue
+			return
 		}
 		conn.write(t, message)
-	}
+	})
 }
 
 // Broadcast emits to all active connections.
 func Broadcast(message []byte, mType ...int) {
 	t, message := msgType(mType), cloneBytes(message)
-	for _, kws := range pool.snapshot() {
+	pool.each(func(kws ws) {
 		if !kws.isPending() {
 			kws.write(t, message)
 		}
-	}
+	})
 }
 
 // On registers a listener for the event on this connection only. Unlike the
@@ -1282,11 +1303,14 @@ func stopTimer(timer *time.Timer) {
 func fireGlobalEvent(event string, data []byte, err error) {
 	// Every connection gets its own copy: Data is mutable, and one listener must
 	// not change what another connection's listeners see.
-	for _, kws := range pool.snapshot() {
-		if !kws.isPending() {
-			kws.fireEvent(event, data, err)
+	pool.each(func(conn ws) {
+		kws, ok := conn.(*Websocket)
+		if !ok || kws.isPending() || !kws.hold() {
+			return
 		}
-	}
+		defer kws.release()
+		kws.fireEvent(event, data, err)
+	})
 }
 
 // fireEvent delivers event to every listener with a copy of data, so a

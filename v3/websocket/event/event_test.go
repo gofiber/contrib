@@ -71,6 +71,7 @@ func resetState() {
 	pool.Lock()
 	pool.conn = make(map[string]ws)
 	pool.snap = nil
+	pool.members.Clear()
 	pool.closed = nil
 	pool.Unlock()
 	listeners.list.Store(nil)
@@ -2475,6 +2476,66 @@ func TestGlobalFireGivesEachConnectionItsOwnData(t *testing.T) {
 	require.Equal(t, byte('a'), seen["c0"])
 	require.Equal(t, byte('a'), seen["c1"])
 	require.Equal(t, "abc", string(payload))
+}
+
+// A peer that reads slowly can hold up any number of callers.
+func TestWaitingFanOutsKeepNoCopyOfThePool(t *testing.T) {
+	const members, callers = 4096, 64
+	liveHeap := func() int {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		return int(m.HeapAlloc)
+	}
+	for name, fanOut := range map[string]func(kws *Websocket){
+		"Broadcast":        func(*Websocket) { Broadcast([]byte("hi")) },
+		"Broadcast method": func(kws *Websocket) { kws.Broadcast([]byte("hi"), true) },
+		"Fire":             func(*Websocket) { Fire("custom", nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			defer resetState()
+			synctest.Test(t, func(t *testing.T) {
+				On("custom", func(p *EventPayload) { p.Kws.Emit([]byte("hi")) })
+				for range members {
+					kws := createWS()
+					kws.queue <- message{} // full, and nothing sends
+					pool.set(kws)
+					defer kws.disconnected(nil)
+				}
+				before := liveHeap()
+				for range callers {
+					kws := createWS()
+					kws.pending.Store(true)
+					pool.set(kws) // each caller finds another pool
+					go fanOut(kws)
+					synctest.Wait()
+				}
+				// A copy takes 16 bytes per member.
+				require.Less(t, liveHeap()-before, 4*members*callers)
+			})
+		})
+	}
+}
+
+func TestFireReachesWhoIsConnectedThroughout(t *testing.T) {
+	resetState()
+	a, b := createWS(), createWS()
+	pool.set(a)
+	pool.set(b)
+	fired := 0
+	On("custom", func(*EventPayload) {
+		fired++
+		// Whichever is first, the other one leaves while the Fire is under way, and more join.
+		a.Close()
+		b.Close()
+		for range 64 {
+			pool.set(createWS())
+		}
+	})
+	Fire("custom", nil)
+	require.Equal(t, 1, fired)
+	resetState()
 }
 
 func TestMethodBroadcastSkipsSelfAndReportsDead(t *testing.T) {
