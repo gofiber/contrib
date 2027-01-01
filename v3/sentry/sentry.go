@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/getsentry/sentry-go"
 	"github.com/gofiber/fiber/v3"
@@ -165,7 +166,11 @@ func copyPanicText(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
 }
 
 func copyText(text string) string {
-	return utils.CopyString(text[:min(len(text), maxPanicTextBytes)])
+	end := min(len(text), maxPanicTextBytes)
+	for end < len(text) && end > maxPanicTextBytes-utf8.UTFMax && !utf8.RuneStart(text[end]) {
+		end-- // not in the middle of a character
+	}
+	return utils.CopyString(text[:end])
 }
 
 // MustGetHubFromContext returns the Sentry hub from context.

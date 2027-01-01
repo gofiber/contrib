@@ -501,7 +501,8 @@ func Test_Sentry_HubOutlivesRequest(t *testing.T) {
 
 func Test_Sentry_CutsPanicText(t *testing.T) {
 	events := captureEvents(t)
-	long := strings.Repeat("a", 2*maxPanicTextBytes)
+	kept := strings.Repeat("a", maxPanicTextBytes-1)
+	long := kept + strings.Repeat("€", maxPanicTextBytes) // its first byte alone would still fit
 
 	for _, value := range []any{long, fmt.Errorf("%s: %w", long, errors.New(long))} {
 		app := fiber.New()
@@ -517,7 +518,7 @@ func Test_Sentry_CutsPanicText(t *testing.T) {
 			texts = []string{event.Exception[0].Value, event.Exception[1].Value}
 		}
 		for _, text := range texts {
-			require.Equal(t, long[:maxPanicTextBytes], text)
+			require.Equal(t, kept, text)
 		}
 	}
 }
