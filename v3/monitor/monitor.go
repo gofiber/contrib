@@ -3,6 +3,7 @@ package monitor
 
 import (
 	"fmt"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -103,6 +104,13 @@ func (m *middleware) instrument(c fiber.Ctx) error {
 	}
 	request.SetUserValue(handlingErrorKey{m}, true)
 
+	// A request refused with a 5xx (the peer reset the connection, an unsupported
+	// transfer coding) tells nothing about the service, so it is not counted.
+	refusal := refusalStatus(c)
+	if refusal >= fiber.StatusInternalServerError {
+		return c.Next()
+	}
+
 	started := time.Now()
 	sequence := m.requests.Add(1)
 	m.inFlight.Add(1)
@@ -111,7 +119,8 @@ func (m *middleware) instrument(c fiber.Ctx) error {
 	defer m.inFlight.Add(^uint64(0))
 
 	err := c.Next()
-	if err != nil {
+	// For a refusal Fiber runs the error handler, and the headers a run here set would go out with that answer.
+	if err != nil && refusal == 0 {
 		handlerErr := c.App().ErrorHandler(c, err)
 		// If the error handler restarted a chain that timed out, the response is still in use there.
 		if handlerErr != nil && request.LastTimeoutErrorResponse() == nil {
@@ -122,23 +131,51 @@ func (m *middleware) instrument(c fiber.Ctx) error {
 	// Fiber's timeout middleware parks its response separately because the timed
 	// out handler can still own the live response buffer. Read that response when
 	// present so a client-visible timeout status (503 by default) is not classified as a 200.
-	response := c.Response()
-	// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
+	var status int
 	var result error
-	if timedOut := request.LastTimeoutErrorResponse(); timedOut != nil {
-		response = timedOut
+	switch timedOut := request.LastTimeoutErrorResponse(); {
+	case timedOut != nil:
+		status = timedOut.StatusCode()
+		// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
 		result = err
-	} else {
+	case refusal != 0:
+		// The mark stays: Fiber runs the error handler next, and that may restart routing.
+		status = refusal
+	default:
+		status = c.Response().StatusCode()
 		request.SetUserValue(handlingErrorKey{m}, nil)
 	}
-	m.recordStatus(response.StatusCode())
+	m.recordStatus(status)
 
 	elapsed := max(time.Since(started), 0)
 	m.latency.observeSharded(uint64(elapsed.Nanoseconds()), sequence)
 	return result
 }
 
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refusalStatus returns 0, or the status Fiber gave a request the server refused while reading it.
+// Fiber runs the Use chain for such a request all the same, with the routes skipped, discards the
+// error and the body the chain produced, and sends its own answer with the headers the chain left.
+// Call it before the chain runs: the chain may overwrite the status.
+func refusalStatus(c fiber.Ctx) (status int) {
+	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		if key != nil && reflect.TypeOf(key).PkgPath() == replayPackage {
+			status = c.Response().StatusCode()
+		}
+	})
+	return status
+}
+
 func (m *middleware) serveMonitor(c fiber.Ctx) error {
+	// No route guarding the dashboard ran for a refused request, and the headers set
+	// here would go out with Fiber's answer to the refusal.
+	if refusalStatus(c) != 0 {
+		return c.Next()
+	}
+
 	method := c.Method()
 	if method != fiber.MethodGet && method != fiber.MethodHead {
 		c.Set(headerAllow, "GET, HEAD")

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -308,6 +309,51 @@ func TestRestartedChainTimesOut(t *testing.T) {
 	<-done
 	assert.Equal(t, fiber.StatusOK, status, "the response was written to")
 	assert.NotNil(t, mark, "the locals were written to")
+}
+
+// Fiber runs the Use chain for a request it refused to read, and then the error handler, once, for the refusal.
+func TestRefusedRequestIsLeftToFiber(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	fails := func(fiber.Ctx) error { return fiber.ErrForbidden }
+	answers := func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNoContent) }
+	timesOut := timeout.New(func(fiber.Ctx) error { <-release; return nil }, timeout.Config{Timeout: 10 * time.Millisecond})
+	tooLarge := []error{fiber.ErrRequestEntityTooLarge}
+	for name, tc := range map[string]struct {
+		path              string
+		transferEncoding  []string
+		next              fiber.Handler
+		handled           []error
+		requests, status4 uint64
+	}{
+		"chain fails":        {path: "/", next: fails, handled: tooLarge, requests: 1, status4: 1},
+		"chain answers":      {path: "/", next: answers, handled: tooLarge, requests: 1, status4: 1},
+		"chain times out":    {path: "/", next: timesOut, requests: 1}, // the client gets the 503
+		"refused with a 5xx": {path: "/", transferEncoding: []string{"gzip", "chunked"}, next: answers, handled: []error{fiber.ErrNotImplemented}},
+		"monitor endpoint":   {path: "/metrics", next: fails, handled: tooLarge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, err := newMiddleware(Config{Next: func(c fiber.Ctx) bool { return c.Path() != "/metrics" }})
+			require.NoError(t, err)
+			var handled []error
+			app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+				assert.Empty(t, c.GetRespHeader(headerCacheControl), "the dashboard was served")
+				if handled = append(handled, err); len(handled) < 10 {
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(m.handler(), tc.next)
+
+			req := httptest.NewRequest(fiber.MethodGet, tc.path, strings.NewReader("too large"))
+			req.TransferEncoding = tc.transferEncoding
+			_, err = app.Test(req)
+			require.Error(t, err, "Test reports the read error of a refused request")
+			assert.Equal(t, tc.handled, handled)
+			assert.Equal(t, tc.requests, m.requests.Load())
+			assert.Equal(t, tc.status4, m.status4.Load())
+		})
+	}
 }
 
 func TestFiberTimeoutIsRecordedAsTimeout(t *testing.T) {
