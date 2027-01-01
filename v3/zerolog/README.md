@@ -73,6 +73,8 @@ registered before it, such as `cache`, leaves that response alone. An
 error-handling middleware registered before it receives that error too, so it
 should check `c.IsAbandoned()` before it writes a response. Register the logger
 before `timeout.New`: after it, the logger runs before that middleware answers.
+A request is logged once, or not at all if `Next` skipped it, also when the
+`ErrorHandler` or a handler after the logger calls `c.RestartRouting()`.
 A multipart form that fasthttp parsed within `BodyLimit` is marshaled back for
 `body`, as in Fiber's logger; use `SkipField` to leave it out. `body` does not
 decode a `Content-Encoding`: such a body is logged as received.

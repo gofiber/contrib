@@ -9,6 +9,10 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+// handlingErrorKey is the key of the user value that marks a request while the logger with this cfg
+// logs it and is the one to handle its error.
+type handlingErrorKey struct{ cfg *Config }
+
 // New creates a new middleware handler
 func New(config ...Config) fiber.Handler {
 	// Set default config
@@ -16,10 +20,24 @@ func New(config ...Config) fiber.Handler {
 
 	// Return new handler
 	return func(c fiber.Ctx) error {
-		// Don't execute middleware if Next returns true
+		// Routing was restarted. The pass under way logs the request, and the error of this chain
+		// goes to whoever restarted it.
+		request := c.RequestCtx()
+		if request.UserValue(handlingErrorKey{&cfg}) != nil {
+			return c.Next()
+		}
+		request.SetUserValue(handlingErrorKey{&cfg}, true)
+
+		// Don't execute middleware if Next returns true. The mark stays, or a restart would bring the request back.
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
 		}
+		defer func() {
+			// After a timeout the handler may still be using the user values.
+			if request.LastTimeoutErrorResponse() == nil {
+				request.SetUserValue(handlingErrorKey{&cfg}, nil)
+			}
+		}()
 
 		start := time.Now()
 		// What the entry of a request that times out shows of it is read now: its handler goes on using c.
@@ -32,7 +50,12 @@ func New(config ...Config) fiber.Handler {
 		if chainErr != nil {
 			// Manually call error handler
 			if err := c.App().ErrorHandler(c, chainErr); err != nil {
-				_ = c.SendStatus(fiber.StatusInternalServerError)
+				if request.LastTimeoutErrorResponse() != nil {
+					// It restarted a chain that timed out, whose handler may still be using the response.
+					chainErr = err
+				} else {
+					_ = c.SendStatus(fiber.StatusInternalServerError)
+				}
 			}
 		}
 

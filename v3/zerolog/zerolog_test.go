@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/gofiber/fiber/v3"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
@@ -1094,6 +1095,53 @@ func Test_Body_LoggedAsReceived(t *testing.T) {
 	}
 }
 
+// A chain restarted behind the logger returns its error to whoever restarted it, and the request has one entry, or none
+// if Next skipped it. The logger is done with a request when it panicked or when middleware in front restarts routing.
+func Test_Logger_RestartedRouting(t *testing.T) {
+	t.Parallel()
+
+	for path, entries := range map[string]int{"/behind": 1, "/skipped": 0, "/in-front": 2, "/panics": 1} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+
+			calls := 0
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				if calls++; calls < 10 { // ends what would overflow the stack
+					c.Path("/error")
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(recoverer.New(), func(c fiber.Ctx) error {
+				if c.Path() != "/in-front" {
+					return c.Next()
+				}
+				assert.NoError(t, c.Next())
+				c.Path("/missing")
+				return c.RestartRouting()
+			})
+			var logs [2]bytes.Buffer
+			for i := range logs {
+				logger := zerolog.New(&logs[i])
+				app.Use(New(Config{Logger: &logger, Next: func(c fiber.Ctx) bool { return c.Path() == "/skipped" }}))
+			}
+			app.Get("/behind", func(c fiber.Ctx) error {
+				c.Path("/missing")
+				err := c.RestartRouting()
+				assert.ErrorIs(t, err, fiber.ErrNotFound)
+				return err
+			})
+			app.Get("/panics", func(fiber.Ctx) error { panic("test") })
+
+			_, err := app.Test(httptest.NewRequest(http.MethodGet, path, nil))
+			assert.NoError(t, err)
+			for i := range logs {
+				assert.Equal(t, entries, strings.Count(logs[i].String(), "\n"))
+			}
+		})
+	}
+}
+
 func Test_Logger_TimedOutHandler(t *testing.T) {
 	t.Parallel()
 
@@ -1303,21 +1351,30 @@ func Test_Logger_TimedOutHandler_Request(t *testing.T) {
 	}
 }
 
-// The entry shows the request as it came in and the response the client got, and the handler keeps its context.
+// The entry shows the request as it came in and the response the client got, and the handler keeps what is on c.
 func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
 	t.Parallel()
 
-	// In an app run on c.RequestCtx(), timeout.New abandons the Ctx of that app, not the logger's.
-	for name, byHand := range map[string]bool{"same app": false, "app run by hand": true} {
+	for name, tc := range map[string]struct {
+		byHand bool   // in an app run on c.RequestCtx(), timeout.New abandons the Ctx of that app, not the logger's
+		path   string // "/missing" gets to the handler by a restart of the error handler
+	}{
+		"same app":        {path: "/upload"},
+		"app run by hand": {path: "/upload", byHand: true},
+		"restarted chain": {path: "/missing"},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			var buf bytes.Buffer
 			logger := zerolog.New(&buf)
-			answered := make(chan struct{})
-			contextErr := make(chan error, 1)
+			var status int
+			var mark any
+			var contextErr error
+			answered, done := make(chan struct{}), make(chan struct{})
 
 			handler := timeout.New(func(c fiber.Ctx) error {
+				defer close(done)
 				c.Method(fiber.MethodPut)
 				c.Path("/late")
 				c.Request().SetRequestURI("/late?b=2")
@@ -1325,10 +1382,15 @@ func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
 				c.Request().Header.SetProtocol("HTTP/1.0")
 				c.Request().Header.SetContentLength(9)
 				<-answered
-				contextErr <- c.Context().Err()
+				status, contextErr = c.Response().StatusCode(), c.Context().Err()
+				c.RequestCtx().VisitUserValuesAll(func(key, value any) {
+					if _, ok := key.(handlingErrorKey); ok {
+						mark = value
+					}
+				})
 				return nil
 			}, timeout.Config{Timeout: 10 * time.Millisecond})
-			if byHand {
+			if tc.byHand {
 				inner := fiber.New()
 				inner.Post("/upload", handler)
 				handler = func(c fiber.Ctx) error {
@@ -1338,7 +1400,10 @@ func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
 			}
 
 			var returned error
-			app := fiber.New()
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+				c.Path("/upload")
+				return c.RestartRouting()
+			}})
 			app.Use(func(c fiber.Ctx) error {
 				c.SetContext(context.WithValue(c.Context(), ctxValueKey{}, "set"))
 				returned = c.Next()
@@ -1349,14 +1414,17 @@ func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
 			}}))
 			app.Post("/upload", handler)
 
-			resp, err := app.Test(httptest.NewRequest(http.MethodPost, "/upload?a=1", strings.NewReader("body")))
+			resp, err := app.Test(httptest.NewRequest(http.MethodPost, tc.path+"?a=1", strings.NewReader("body")))
 			close(answered)
+			<-done
 			assert.NoError(t, err)
 			assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
-			assert.Error(t, returned)
-			assert.ErrorIs(t, <-contextErr, context.DeadlineExceeded)
+			assert.Equal(t, fiber.ErrServiceUnavailable, returned)
+			assert.Equal(t, fiber.StatusOK, status, "the handler's response was written to")
+			assert.NotNil(t, mark, "the handler's user values were written to")
+			assert.ErrorIs(t, contextErr, context.DeadlineExceeded)
 			assert.JSONEq(t, `{"level":"error","message":"Server error","status":503,"error":"Service Unavailable","method":"POST",
-				"path":"/upload","url":"/upload?a=1","host":"example.com","protocol":"HTTP/1.1","bytesReceived":4}`, buf.String())
+				"path":"`+tc.path+`","url":"`+tc.path+`?a=1","host":"example.com","protocol":"HTTP/1.1","bytesReceived":4}`, buf.String())
 		})
 	}
 }
