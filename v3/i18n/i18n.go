@@ -125,7 +125,7 @@ func languageList(list string) string {
 	var last byte
 	for part := range strings.FieldsFuncSeq(list, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
 		first := part[0]
-		if inQuality := first == ';' || first == '=' || last == '=' || last == ';' && first == 'q'; !inQuality {
+		if inQuality := first == ';' || first == '=' || last == '=' || last == ';' && (part == "q" || strings.HasPrefix(part, "q=")); !inQuality {
 			if count++; count > maxLanguages {
 				break
 			}

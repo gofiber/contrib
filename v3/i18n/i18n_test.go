@@ -436,6 +436,7 @@ func TestLocalizeAcceptLanguageHeader(t *testing.T) {
 		"zh-CN en; q=0.9":                     "你好",
 		"en ; q = 0.1 zh":                     "你好",
 		"zh-CN,en;,fr":                        "你好", // an empty one
+		"zh-CN;,qu":                           "你好", // with Quechua behind it
 	} {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
 		require.NoError(t, err)
