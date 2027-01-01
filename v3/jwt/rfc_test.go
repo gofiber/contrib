@@ -528,6 +528,48 @@ func TestClaimsAreNotSharedBetweenRequests(t *testing.T) {
 	require.Empty(t, configured.Name, "the configured claims value must not be written to")
 }
 
+// TestClaimsWithAnEmbeddedPointer covers claims types that take the methods of
+// jwt.Claims from a pointer they embed. encoding/json leaves it nil for a token
+// without any claim it holds, and the methods are called all the same.
+func TestClaimsWithAnEmbeddedPointer(t *testing.T) {
+	t.Parallel()
+
+	type embedded struct {
+		*jwt.RegisteredClaims
+	}
+	type named struct {
+		*jwt.RegisteredClaims `json:"registered"`
+	}
+	type Base struct {
+		*jwt.RegisteredClaims
+	}
+	type nested struct {
+		*Base
+	}
+
+	for _, test := range []struct {
+		claims  jwt.Claims
+		payload jwt.MapClaims
+	}{
+		{claims: &embedded{}, payload: jwt.MapClaims{}},
+		{claims: &named{}, payload: jwt.MapClaims{"registered": nil}},
+		{claims: nested{}, payload: jwt.MapClaims{}},
+	} {
+		app := fiber.New()
+		app.Use(recoverer.New(), jwtware.New(jwtware.Config{
+			Claims: test.claims,
+			KeyFunc: func(token *jwt.Token) (any, error) {
+				_, err := token.Claims.GetIssuer()
+				return []byte(defaultSigningKey), err
+			},
+		}))
+		app.Get("/ok", func(c fiber.Ctx) error { return c.SendString("OK") })
+
+		resp := doGet(t, app, "Bearer "+signWith(t, test.payload, nil))
+		require.Equal(t, fiber.StatusOK, resp.StatusCode, "%T", test.claims)
+	}
+}
+
 // TestQueryTokenResponseIsPrivate covers RFC 6750 Section 2.3: a token in the
 // query string travels in the URL, so a shared cache must not keep the response.
 func TestQueryTokenResponseIsPrivate(t *testing.T) {

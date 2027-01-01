@@ -48,7 +48,7 @@ func New(config ...Config) fiber.Handler {
 	// Hoisting the fields out of the config keeps the request path from chasing
 	// the same pointers on every call.
 	extract := cfg.Extractor.Extract
-	keyFunc := cfg.KeyFunc
+	keyFunc := allocateEmbedded(cfg.KeyFunc, newClaims())
 	next := cfg.Next
 	processToken := cfg.TokenProcessorFunc
 	successHandler := cfg.SuccessHandler
@@ -388,6 +388,40 @@ func claimsFactory(configured jwt.Claims) func() jwt.Claims {
 		// The assertion held for this type when the middleware was built.
 		claims, _ := reflect.TypeAssert[jwt.Claims](reflect.New(claimsType))
 		return claims
+	}
+}
+
+// allocateEmbedded wraps a key function for a claims type that takes the methods
+// of jwt.Claims from a pointer it embeds, such as *jwt.RegisteredClaims.
+// encoding/json leaves it nil for a token without any claim it holds, and
+// calling the methods, which starts here, would then panic.
+func allocateEmbedded(next jwt.Keyfunc, claims jwt.Claims) jwt.Keyfunc {
+	claimsType := reflect.Indirect(reflect.ValueOf(claims)).Type()
+	if claimsType.Kind() != reflect.Struct {
+		return next
+	}
+
+	// Outer pointers come before the ones inside them.
+	var embedded [][]int
+	for _, field := range reflect.VisibleFields(claimsType) {
+		if field.Anonymous && field.IsExported() && field.Type.Kind() == reflect.Pointer &&
+			field.Type.Implements(reflect.TypeFor[jwt.Claims]()) {
+			embedded = append(embedded, field.Index)
+		}
+	}
+	if len(embedded) == 0 {
+		return next
+	}
+
+	return func(token *jwt.Token) (any, error) {
+		value := reflect.Indirect(reflect.ValueOf(token.Claims))
+		for _, index := range embedded {
+			// The error is for a pointer around it that only its own package can set.
+			if pointer, err := value.FieldByIndexErr(index); err == nil && pointer.IsNil() {
+				pointer.Set(reflect.New(pointer.Type().Elem()))
+			}
+		}
+		return next(token)
 	}
 }
 
