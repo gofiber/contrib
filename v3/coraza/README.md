@@ -143,7 +143,7 @@ chain, not just WAF inspection.
 
 When running behind Nginx, Caddy, Traefik, Cloudflare, or any other reverse proxy,
 make sure Fiber trusted proxy settings are configured correctly before relying on
-`c.IP()` or Coraza rules that depend on `REMOTE_ADDR`.
+`c.IP()` or Coraza rules that depend on `REMOTE_ADDR` or `SERVER_NAME`.
 
 If trusted proxy validation is not configured correctly, spoofed forwarding headers
 may cause Coraza to evaluate rules against attacker-controlled client IP values.
@@ -151,6 +151,8 @@ may cause Coraza to evaluate rules against attacker-controlled client IP values.
 ## Notes
 
 - Request headers and request bodies are inspected.
+- Where Fiber reads a request differently from how it was sent, that reading is inspected as well, in a transaction of its own, and has to pass too: the path in lower case (unless `CaseSensitive` is set), without trailing slashes (under `StrictRouting` also with them) and with `_` for `%2F` and `%5C`, which separate no segments in Fiber; `GET` for `HEAD`; `c.Hostname()` as the host; and the type `c.Bind().Body` decodes a `+json` or `+xml` type as. Write paths in rules and exclusions in lower case, with `t:lowercase` and without a trailing slash, and name both hosts where a trusted proxy sends another `X-Forwarded-Host` than `Host`.
+- `c.Bind().JSON` and `c.Bind().XML` decode a body of any type: where handlers use them, deny other types with a rule.
 - A cookie value sent in quotes is in `REQUEST_COOKIES` twice: as sent, and without the quotes as `c.Cookies` returns it.
 - `SERVER_ADDR` and `SERVER_PORT` hold the local address of the connection: behind a proxy the one the proxy connected to, and on a unix socket an empty value and `0`.
 - Request body size follows the Fiber app `BodyLimit`; a body Fiber accepted is handed to Coraza as a whole, where `SecRequestBodyLimit` and `SecRequestBodyLimitAction` apply. A streamed body (`StreamRequestBody`) beyond `BodyLimit` is refused through `ErrorHandler` with code `waf_request_convert_failed` and status `413`. A request Fiber cannot convert because it is malformed, such as one with a stray `%` in its path, is refused with the same code and status `400`.

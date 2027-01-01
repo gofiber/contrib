@@ -3,6 +3,7 @@ package coraza
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	corazawaf "github.com/corazawaf/coraza/v3"
 	"github.com/corazawaf/coraza/v3/debuglog"
 	"github.com/corazawaf/coraza/v3/types"
 	"github.com/gofiber/fiber/v3"
@@ -699,6 +701,94 @@ func TestEngineMiddlewareAnswersMalformedRequestWithBadRequest(t *testing.T) {
 
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected status %d, got %d", http.StatusBadRequest, resp.StatusCode)
+	}
+}
+
+func TestEngineMiddlewareInspectsARequestAsFiberServesIt(t *testing.T) {
+	engine, err := newTestEngineWithRules(t, `SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_HEADERS:Content-Type "@rx ^application/json" "id:900,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule REQUEST_HEADERS:Content-Type "@rx ^application/[a-z.]+[+]json" "id:901,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule REQUEST_HEADERS:Content-Type "@rx ^(?:application|text)/xml" "id:902,phase:1,pass,nolog,ctl:requestBodyProcessor=XML"
+SecRule REQUEST_FILENAME "@beginsWith /hooks" "id:903,phase:1,t:normalizePathWin,pass,nolog,ctl:ruleRemoveById=1005"
+SecRule REQUEST_FILENAME "@within /admin /" "id:1001,phase:1,deny,status:403"
+SecRule REQUEST_METHOD "@streq GET" "id:1002,phase:1,deny,status:403,chain"
+SecRule REQUEST_URI_RAW "@within /purge /p%3Bq" ""
+SecRule REQUEST_FILENAME "@rx ^/orgs/[^/]+/export$" "id:1003,phase:1,deny,status:403"
+SecRule SERVER_NAME "@streq admin.example.com" "id:1004,phase:1,deny,status:403"
+SecRule ARGS|XML:/* "@contains <b>" "id:1005,phase:2,deny,status:403"
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:1006,phase:2,deny,status:400"
+SecRule REQUEST_HEADERS:Content-Type "@rx ^$" "id:1007,phase:1,deny,status:400"
+SecRule REQUEST_FILENAME "@beginsWith /team/" "id:1008,phase:1,deny,status:403"`)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+	waf := &countingWAF{WAF: engine.waf}
+	engine.waf, engine.state = waf, newRuntimeState(waf)
+	engine.setWAFOptionsStateLocked(waf)
+
+	const (
+		form      = fiber.MIMEApplicationForm
+		jsonBody  = `{"text":"\u003cb>"}`
+		xmlBody   = `<c><text>&lt;b></text></c>`
+		multipart = "--A\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\nhi\r\n--A--\r\n"
+	)
+	for _, tc := range []struct {
+		method, target, host, forwarded, contentType, encoding, body string
+		config                                                       fiber.Config
+		want, transactions                                           int
+	}{
+		{method: "GET", target: "/admin", want: 403, transactions: 1},
+		{method: "GET", target: "/ADMIN", want: 403, transactions: 2},
+		{method: "GET", target: "/Admin//", want: 403, transactions: 2},
+		{method: "GET", target: "//", want: 403, transactions: 2},
+		{method: "GET", target: "/admin/", config: fiber.Config{StrictRouting: true}, want: 403, transactions: 2},
+		{method: "GET", target: "/TEAM/", config: fiber.Config{StrictRouting: true}, want: 403, transactions: 3},
+		{method: "GET", target: "/ADMIN", config: fiber.Config{CaseSensitive: true}, want: 200, transactions: 1},
+		{method: "HEAD", target: "/purge", want: 403, transactions: 2},
+		{method: "HEAD", target: "/p%3Bq", want: 403, transactions: 2},
+		{method: "GET", target: "/orgs/a%2Fb/export", want: 403, transactions: 2},
+		{method: "GET", target: "/posts/1/..%5C..%5Chooks?text=%3Cb%3E", want: 403, transactions: 2},
+		{method: "GET", target: "/caf%C3%A9%20x", want: 200, transactions: 1},
+		{method: "GET", target: "/X", want: 200, transactions: 2},
+
+		{method: "GET", target: "/x", host: "Example.com.:8080", want: 200, transactions: 1},
+		{method: "GET", target: "/x", host: "admin.example.com..", want: 403, transactions: 2},
+		{method: "GET", target: "/x", host: "example.com", forwarded: "Admin.example.com.", want: 403, transactions: 2},
+		{method: "GET", target: "/x", host: "admin.example.com", forwarded: "example.com", want: 403, transactions: 1},
+
+		{method: "POST", target: "/x", contentType: form, body: "text=hi", want: 200, transactions: 1},
+		{method: "POST", target: "/X/", contentType: form, body: "text=hi", want: 200, transactions: 2},
+		{method: "POST", target: "/X/", contentType: "application/a,b+json", encoding: "gzip", body: jsonBody, want: 403, transactions: 2},
+		{method: "POST", target: "/x", contentType: "application/vnd.api+json", body: `{"text":"hi"}`, want: 200, transactions: 1},
+		{method: "POST", target: "/x", contentType: "application/a,b+json", body: jsonBody, want: 403, transactions: 2},
+		{method: "POST", target: "/x", contentType: "application/problem+xml", body: xmlBody, want: 403, transactions: 2},
+		{method: "POST", target: "/x", contentType: "application/json+xml", body: `"` + xmlBody + `"`, want: 403, transactions: 2},
+		{method: "POST", target: "/x", contentType: "multipart/form-data; boundary=A", body: multipart, want: 200, transactions: 1},
+		{method: "POST", target: "/x", contentType: "multipart/form-data; xBOUNDARY=B; boundary=A", body: multipart, want: 400, transactions: 2},
+	} {
+		tc.config.TrustProxy, tc.config.TrustProxyConfig.Proxies = true, []string{"0.0.0.0"}
+		app := fiber.New(tc.config)
+		app.Use(engine.Middleware())
+		app.Use(func(c fiber.Ctx) error { return c.SendStatus(http.StatusOK) })
+
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(tc.method)
+		ctx.Request.SetRequestURI(tc.target)
+		ctx.Request.Header.SetHost(cmp.Or(tc.host, "example.com"))
+		ctx.Request.Header.Set(fiber.HeaderXForwardedHost, tc.forwarded)
+		ctx.Request.Header.SetContentType(tc.contentType)
+		ctx.Request.SetBodyString(tc.body)
+		if tc.encoding == "gzip" {
+			ctx.Request.Header.Set(fiber.HeaderContentEncoding, tc.encoding)
+			ctx.Request.SetBody(fasthttp.AppendGzipBytes(nil, []byte(tc.body)))
+		}
+		waf.transactions = 0
+		app.Handler()(&ctx)
+		if got := ctx.Response.StatusCode(); got != tc.want || waf.transactions != tc.transactions {
+			t.Errorf("%s %s%s (forwarded %q, type %q): expected status %d from %d transactions, got %d from %d",
+				tc.method, tc.host, tc.target, tc.forwarded, tc.contentType, tc.want, tc.transactions, got, waf.transactions)
+		}
 	}
 }
 
@@ -2030,6 +2120,17 @@ func performRequest(t *testing.T, app *fiber.App, req *http.Request) *http.Respo
 	}
 
 	return resp
+}
+
+// countingWAF counts the transactions of the WAF it wraps.
+type countingWAF struct {
+	corazawaf.WAF
+	transactions int
+}
+
+func (w *countingWAF) NewTransaction() types.Transaction {
+	w.transactions++
+	return w.WAF.NewTransaction()
 }
 
 type localConn struct {

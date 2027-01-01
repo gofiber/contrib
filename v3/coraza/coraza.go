@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -27,6 +28,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
 
@@ -34,6 +36,10 @@ const defaultBlockMessage = "Request blocked by Web Application Firewall"
 
 // maxDecodedFormArgs is net/url's default limit. A reader of the form allocates many times an argument's two bytes.
 const maxDecodedFormArgs = 10000
+
+// plainSeparators writes an escaped slash or backslash as an ordinary character: the router leaves it in its
+// segment, where Coraza would decode it into a separator.
+var plainSeparators = strings.NewReplacer("%2F", "_", "%2f", "_", "%5C", "_", "%5c", "_")
 
 var (
 	errRequestBodyDecode = errors.New("failed to decode request body")
@@ -400,19 +406,34 @@ func (e *Engine) inspectRequest(
 		}
 	}
 
-	if currentSupportsOptions && currentWAFWithOptions != nil {
-		tx = currentWAFWithOptions.NewTransactionWithOptions(experimental.Options{
-			Context: stdReq.Context(),
-		})
-	} else {
-		tx = currentWAF.NewTransaction()
+	newTransaction := func() types.Transaction {
+		if currentSupportsOptions && currentWAFWithOptions != nil {
+			return currentWAFWithOptions.NewTransactionWithOptions(experimental.Options{
+				Context: stdReq.Context(),
+			})
+		}
+		return currentWAF.NewTransaction()
 	}
 
+	tx = newTransaction()
 	if tx.IsRuleEngineOff() {
 		return nil, nil
 	}
 
 	it, err := processRequest(tx, stdReq, c)
+	if it == nil && err == nil {
+		for _, served := range requestsAsServed(tx, stdReq, c) {
+			e.finishTransaction(c, tx, &mwErr)
+			tx = nil
+			if mwErr != nil {
+				return nil, mwErr
+			}
+			tx = newTransaction()
+			if it, err = processRequest(tx, served, c); it != nil || err != nil {
+				break
+			}
+		}
+	}
 	switch {
 	case err == nil:
 		return it, nil
@@ -653,6 +674,72 @@ func defaultBlockHandler(c fiber.Ctx, details InterruptionDetails) error {
 
 func defaultErrorHandler(_ fiber.Ctx, mwErr MiddlewareError) error {
 	return fiber.NewError(mwErr.StatusCode, mwErr.Message)
+}
+
+// requestsAsServed returns req, which tx has inspected, the way Fiber reads it for its handlers, unless it was
+// sent that way. What was sent has to pass as well: mounted net/http handlers and upstreams go by it.
+func requestsAsServed(tx types.Transaction, req *http.Request, c fiber.Ctx) []*http.Request {
+	st, ok := tx.(plugintypes.TransactionState)
+	if !ok {
+		return nil
+	}
+	cfg := c.App().Config()
+
+	method := req.Method
+	if method == http.MethodHead { // answered by GET handlers
+		method = http.MethodGet
+	}
+
+	// Escaped, the path is ASCII, so this folds no more than the router does.
+	path := req.URL.EscapedPath()
+	if !cfg.CaseSensitive {
+		path = strings.ToLower(path)
+	}
+	if strings.Contains(path, "%") {
+		path, _ = url.PathUnescape(plainSeparators.Replace(path))
+	}
+	paths := []string{"/" + strings.TrimRight(strings.TrimPrefix(path, "/"), "/")}
+	if cfg.StrictRouting && path != paths[0] {
+		// A trailing slash counts for most routes then, but not for Use handlers and optional parameters.
+		paths = append(paths, path)
+	}
+
+	// Domain routes trim every trailing dot, and go by X-Forwarded-Host behind a trusted proxy.
+	host := req.Host
+	if name := strings.TrimRight(c.Hostname(), "."); !strings.EqualFold(name, st.Variables().ServerName().Get()) {
+		host = utils.CopyString(name)
+	}
+
+	// c.MultipartForm() folds parameter names in the header. c.Bind().Body picks its decoder by the suffix of a
+	// type, where Coraza and its recommended rules go by the start.
+	sent := req.Header.Get(fiber.HeaderContentType)
+	contentType := string(c.Request().Header.ContentType())
+	if strings.Contains(contentType, "+") && req.ContentLength > 0 {
+		switch decoder := c.Bind().DecoderMediaType(); decoder {
+		case fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML, fiber.MIMETextXML:
+			if !strings.HasSuffix(decoder, "/"+strings.ToLower(st.Variables().RequestBodyProcessor().Get())) {
+				contentType = decoder
+			}
+		}
+	}
+
+	var requests []*http.Request
+	for _, path := range paths {
+		if method == req.Method && path == req.URL.Path && host == req.Host && contentType == sent {
+			continue
+		}
+		served := req.Clone(req.Context())
+		served.Method, served.Host = method, host
+		if path != req.URL.Path {
+			served.URL.Path, served.URL.RawPath = path, ""
+		}
+		if contentType != sent {
+			served.Header.Set(fiber.HeaderContentType, contentType)
+		}
+		served.Body = io.NopCloser(bytes.NewReader(c.Request().Body()))
+		requests = append(requests, served)
+	}
+	return requests
 }
 
 func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*types.Interruption, error) {
@@ -1002,11 +1089,6 @@ func convertFiberToStdRequest(c fiber.Ctx) (*http.Request, error) {
 	req, err := adaptor.ConvertRequest(c, false)
 	if err != nil {
 		return nil, err
-	}
-
-	// Header values alias the Fiber request, whose Content-Length decodeRequestBody rewrites.
-	if cl := req.Header[fiber.HeaderContentLength]; len(cl) > 0 && len(req.Header[fiber.HeaderContentEncoding]) > 0 {
-		cl[0] = strings.Clone(cl[0])
 	}
 
 	req.RemoteAddr = net.JoinHostPort(c.IP(), c.Port())
