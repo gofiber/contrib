@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -576,6 +577,49 @@ func Test_Res_Headers_RedactsSensitiveValues(t *testing.T) {
 			assert.Equal(t, "[REDACTED]", logs["Location"])
 			assert.Equal(t, "[REDACTED]", logs["X-Csrf-Token"])
 			assert.Equal(t, "visible", logs["X-Safe"])
+		})
+	}
+}
+
+// Without normalizing, a header can have the name of a field. The entry has it under its canonical name, while
+// SkipHeader and RedactHeader get the name as it was sent.
+func Test_Headers_NamedLikeFields(t *testing.T) {
+	t.Parallel()
+
+	for wrapHeaders, want := range map[bool]string{
+		false: `{"level":"warn","status":403,"url":"/","message":"Client error",
+			"Level":"info","Status":["200","200"],"Secret":"[REDACTED]","Url":"/other"}`,
+		true: `{"level":"warn","status":403,"url":"/","message":"Client error",
+			"reqHeaders":{"Level":"info","Status":["200","200"],"Secret":"[REDACTED]"},"resHeaders":{"Url":"/other"}}`,
+	} {
+		t.Run(fmt.Sprintf("wrap=%t", wrapHeaders), func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+			app.Use(New(Config{
+				Logger: &logger,
+				Fields: []string{FieldStatus, FieldURL, FieldReqHeaders, FieldResHeaders},
+				SkipHeader: func(header string, _ fiber.Ctx) bool {
+					return slices.Contains([]string{"skipped", "Host", "Content-Type"}, header)
+				},
+				RedactHeader: func(header string, _ fiber.Ctx) bool { return header == "secret" },
+				WrapHeaders:  wrapHeaders,
+			}))
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set("url", "/other")
+				return c.SendStatus(fiber.StatusForbidden)
+			})
+
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header = http.Header{
+				"level": {"info"}, "status": {"200"}, "STATUS": {"200"}, "secret": {"value"}, "skipped": {"value"},
+			}
+			_, err := app.Test(req)
+			assert.NoError(t, err)
+			assert.JSONEq(t, want, buf.String())
 		})
 	}
 }

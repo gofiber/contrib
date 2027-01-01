@@ -2,6 +2,7 @@ package zerolog
 
 import (
 	"io"
+	"net/textproto"
 	"os"
 	"time"
 
@@ -228,100 +229,54 @@ func (c *Config) logger(fc fiber.Ctx, resp *fasthttp.Response, timedOut bool, re
 			if c.FieldsSnakeCase {
 				field = fieldReqHeaders_
 			}
-			if c.WrapHeaders {
-				dict := zerolog.Dict()
-				for header, values := range fc.GetReqHeaders() {
-					if len(values) == 0 {
-						continue
-					}
-
-					if c.SkipHeader != nil && c.SkipHeader(header, fc) {
-						continue
-					}
-					if c.RedactHeader != nil && c.RedactHeader(header, fc) {
-						values = redactHeaderValues(values)
-					}
-
-					if len(values) == 1 {
-						dict.Str(header, values[0])
-						continue
-					}
-
-					dict.Strs(header, values)
-				}
-				zc = zc.Dict(field, dict)
-			} else {
-				for header, values := range fc.GetReqHeaders() {
-					if len(values) == 0 {
-						continue
-					}
-
-					if c.SkipHeader != nil && c.SkipHeader(header, fc) {
-						continue
-					}
-					if c.RedactHeader != nil && c.RedactHeader(header, fc) {
-						values = redactHeaderValues(values)
-					}
-
-					if len(values) == 1 {
-						zc = zc.Str(header, values[0])
-						continue
-					}
-
-					zc = zc.Strs(header, values)
-				}
-			}
+			zc = c.addHeaders(zc, field, fc.GetReqHeaders(), fc)
 		case FieldResHeaders:
 			if c.FieldsSnakeCase {
 				field = fieldResHeaders_
 			}
-			if c.WrapHeaders {
-				dict := zerolog.Dict()
-				for header, values := range responseHeaders(fc.App(), resp) {
-					if len(values) == 0 {
-						continue
-					}
-
-					if c.SkipHeader != nil && c.SkipHeader(header, fc) {
-						continue
-					}
-					if c.RedactHeader != nil && c.RedactHeader(header, fc) {
-						values = redactHeaderValues(values)
-					}
-
-					if len(values) == 1 {
-						dict.Str(header, values[0])
-						continue
-					}
-
-					dict.Strs(header, values)
-				}
-				zc = zc.Dict(field, dict)
-			} else {
-				for header, values := range responseHeaders(fc.App(), resp) {
-					if len(values) == 0 {
-						continue
-					}
-
-					if c.SkipHeader != nil && c.SkipHeader(header, fc) {
-						continue
-					}
-					if c.RedactHeader != nil && c.RedactHeader(header, fc) {
-						values = redactHeaderValues(values)
-					}
-
-					if len(values) == 1 {
-						zc = zc.Str(header, values[0])
-						continue
-					}
-
-					zc = zc.Strs(header, values)
-				}
-			}
+			zc = c.addHeaders(zc, field, responseHeaders(fc.App(), resp), fc)
 		}
 	}
 
 	return zc.Logger()
+}
+
+// addHeaders adds headers to the entry, in a dictionary named field with WrapHeaders. They get their canonical names:
+// under DisableHeaderNormalizing, a header sent as level or ip would otherwise pass for that field of the entry.
+func (c *Config) addHeaders(zc zerolog.Context, field string, headers map[string][]string, fc fiber.Ctx) zerolog.Context {
+	logged := make(map[string][]string, len(headers))
+	for header, values := range headers {
+		if c.SkipHeader != nil && c.SkipHeader(header, fc) {
+			continue
+		}
+		if c.RedactHeader != nil && c.RedactHeader(header, fc) {
+			values = redactHeaderValues(values)
+		}
+
+		name := textproto.CanonicalMIMEHeaderKey(header)
+		logged[name] = append(logged[name], values...)
+	}
+
+	if c.WrapHeaders {
+		dict := zerolog.Dict()
+		for name, values := range logged {
+			if len(values) == 1 {
+				dict.Str(name, values[0])
+			} else {
+				dict.Strs(name, values)
+			}
+		}
+		return zc.Dict(field, dict)
+	}
+
+	for name, values := range logged {
+		if len(values) == 1 {
+			zc = zc.Str(name, values[0])
+		} else {
+			zc = zc.Strs(name, values)
+		}
+	}
+	return zc
 }
 
 // readsRequest reports whether field reads the headers, query or body, which fasthttp parses on first use.

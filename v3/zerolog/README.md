@@ -83,6 +83,11 @@ A multipart form that fasthttp pre-parsed within `BodyLimit` is marshaled back f
 `body`, as in Fiber's logger; use `SkipField` to leave it out. `body` does not
 decode a `Content-Encoding`: such a body is logged as received.
 
+Headers are logged under their canonical name, such as `X-Request-Id`, also with
+`DisableHeaderNormalizing`; `SkipHeader` and `RedactHeader` get the name as it was
+sent. A reader that ignores the case of keys, such as Go's `encoding/json`, can
+still take the header `Ip` for the field `ip`: set `WrapHeaders` for it.
+
 Zerolog hooks get `c.Context()` through `e.GetCtx()`, not `c` itself: what
 `c.SetContext` stored, such as the span of an `otel` middleware registered
 before the logger, with its cancellation and deadline, and a fallback to
