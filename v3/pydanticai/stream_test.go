@@ -1727,6 +1727,41 @@ func Test_RejectsEncodedBodiesWhateverTheSpellingOfTheHeader(t *testing.T) {
 	}
 }
 
+func Test_RejectsLongIDs(t *testing.T) {
+	t.Parallel()
+
+	agent := ai.NewAgent[struct{}, string](fakes.NewTestModel())
+	aguiLimit := func(limit int) fiber.Handler { return AGUI(agent, AGUIConfig[struct{}]{MaxIDBytes: limit}) }
+	for name, test := range map[string]struct {
+		body    string
+		handler func(limit int) fiber.Handler
+	}{
+		"AG-UI threadId": {strings.Replace(aguiBody, "thread-1", "%s", 1), aguiLimit},
+		"AG-UI runId":    {strings.Replace(aguiBody, "run-1", "%s", 1), aguiLimit},
+		"Vercel id": {strings.Replace(vercelBody, "chat-1", "%s", 1), func(limit int) fiber.Handler {
+			return Vercel(agent, VercelConfig[struct{}]{MaxIDBytes: limit})
+		}},
+		"Run conversation_id": {`{"prompt":"Hello","conversation_id":"%s"}`, func(limit int) fiber.Handler {
+			return Run(agent, RunConfig[struct{}, string]{MaxIDBytes: limit})
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			status := func(limit int, id string) int {
+				resp, _ := post(t, newApp("/", test.handler(limit)), "/", fmt.Sprintf(test.body, id))
+				return resp.StatusCode
+			}
+			require.Equal(t, fiber.StatusOK, status(0, strings.Repeat("a", 256)))
+			require.Equal(t, fiber.StatusBadRequest, status(0, strings.Repeat("a", 257)))
+			// The decoded ID counts, which has three bytes for each invalid one.
+			require.Equal(t, fiber.StatusBadRequest, status(0, strings.Repeat("\xff", 86)))
+			require.Equal(t, fiber.StatusOK, status(300, strings.Repeat("a", 300)))
+			require.Panics(t, func() { test.handler(-1) })
+		})
+	}
+}
+
 func Test_Next(t *testing.T) {
 	t.Parallel()
 

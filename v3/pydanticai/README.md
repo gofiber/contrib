@@ -374,6 +374,7 @@ Both are forms of one type, `StreamConfig`, whose `Adapter` is an `agui.Config` 
 | OnClose           | `func(Deps, error)`                       | Called once when the stream is over. The error is `nil` for a normal end.                                    | `nil`                                  |
 | OnRunEnd          | `func(Deps, *ai.RunInfo, error)`          | Called once when the run has ended, before `OnClose`, with what the run consumed.                            | `nil`                                  |
 | Adapter           | `agui.Config` or `vercel.Config`          | Settings of the protocol: its version, the request limits and the sanitization of the history of the client. | the zero value                         |
+| MaxIDBytes        | `int`                                     | Limits each ID that the client chooses: `threadId` and `runId` of AG-UI, the chat `id` of Vercel AI.         | `256`                                  |
 | Timeout           | `time.Duration`                           | Ends a run that takes longer.                                                                                | `0` (no timeout)                       |
 | WriteTimeout      | `time.Duration`                           | Closes the connection of a client that has not taken a write for that long. A negative value turns it off.   | `5 * time.Second`                      |
 | HeartbeatInterval | `time.Duration`                           | Interval of the comment lines that keep a stream open and reveal a client that left.                         | `5 * time.Second`                      |
@@ -391,6 +392,7 @@ Both are forms of one type, `StreamConfig`, whose `Adapter` is an `agui.Config` 
 | Respond          | `func(fiber.Ctx, *ai.RunResult[Output]) error` | Writes the response for a completed run.                                                     | JSON `{"output", "run_id", "conversation_id"}` |
 | OnRunEnd         | `func(Deps, *ai.RunInfo, error)`               | Called once the agent has run, with what the run consumed and the error that ended it.       | `nil`                                          |
 | MaxRequestBytes  | `int64`                                        | Limits the body that the default `Prompt` reads.                                             | 10 MiB                                         |
+| MaxIDBytes       | `int`                                          | Limits the `conversation_id` that the default `Prompt` reads.                                | `256`                                          |
 | Timeout          | `time.Duration`                                | Ends a run that takes longer, with `504`. A negative value turns it off.                     | `5 * time.Minute`                              |
 | CancelOnShutdown | `bool`                                         | Cancels the run when the server starts shutting down, with `503`, instead of waiting for it. | `false`                                        |
 
@@ -460,6 +462,7 @@ app.Post("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[Deps]{Deps: d
 | `415`  | The content type is not `application/json`, or the body has a `Content-Encoding` other than `identity`: bodies are not decompressed.                      |
 | `413`  | The body is larger than `MaxRequestBytes`, 10 MiB by default.                                                                                             |
 | `400`  | The body does not decode into the request of the protocol, or a `Run` request has no `prompt`, or a blank `prompt` or `conversation_id`.                  |
+| `400`  | An ID that the client chose is longer than `MaxIDBytes`, 256 by default.                                                                                  |
 | `400`  | The adapter rejects the messages or tools of the request, such as a tool without a name or a Vercel AI request without a chat `id`. The message says why. |
 
 - **Body limit.** Fiber's `BodyLimit`, 4 MiB by default, applies as well: raise it to accept larger bodies, such as inline images. `AGUI` and `Vercel` release a body of more than 64 KiB once it is decoded, so a middleware that runs after them sees an empty body.

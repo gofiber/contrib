@@ -80,6 +80,13 @@ type RunConfig[Deps, Output any] struct {
 	// Optional. Default: 10 MiB
 	MaxRequestBytes int64
 
+	// MaxIDBytes bounds the conversation ID that the default Prompt reads: a longer one
+	// is answered with 400. pydantic-ai-go remembers the last conversations by their ID,
+	// for as long as a day.
+	//
+	// Optional. Default: 256
+	MaxIDBytes int
+
 	// Timeout bounds the duration of one run, which fails with 504 Gateway Timeout.
 	// A negative value turns it off.
 	//
@@ -121,6 +128,7 @@ func Run[Deps, Output any](agent *ai.Agent[Deps, Output], config ...RunConfig[De
 		panic("pydanticai: maximum request bytes must not be negative")
 	}
 	limits := newRequestLimits(nil, cfg.MaxRequestBytes, false)
+	limits.maxIDBytes = limitOf(cfg.MaxIDBytes, defaultMaxIDBytes, "ID bytes")
 
 	return func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {
@@ -152,6 +160,9 @@ func Run[Deps, Output any](agent *ai.Agent[Deps, Output], config ...RunConfig[De
 			if id := request.input.ConversationID; id != nil {
 				if utils.TrimSpace(*id) == "" {
 					return fiber.NewError(fiber.StatusBadRequest, "conversation_id must not be blank")
+				}
+				if err = limits.checkIDs(*id); err != nil {
+					return err
 				}
 				options = append([]ai.RunOption{ai.WithConversationID(*id)}, options...)
 			}
@@ -299,6 +310,8 @@ const (
 	// defaultMaxRequestBytes mirrors the default of the pydantic-ai-go adapters.
 	defaultMaxRequestBytes int64 = 10 << 20
 
+	defaultMaxIDBytes = 256
+
 	releaseBodySize = 64 << 10
 )
 
@@ -314,6 +327,7 @@ type requestLimits struct {
 	// plain are the bare media types: a header that spells one is accepted unparsed.
 	plain                []string
 	maxBytes             int64
+	maxIDBytes           int
 	skipContentTypeCheck bool
 	// releaseBody lets admit release a large body once it is decoded: for a stream,
 	// whose response can take minutes. Run keeps it for Respond and the middleware.
@@ -337,6 +351,14 @@ func newRequestLimits(contentTypes []string, maxBytes int64, skipContentTypeChec
 		}
 	}
 	return limits
+}
+
+// limitOf returns the limit that a config sets, fallback if it sets none.
+func limitOf(configured, fallback int, what string) int {
+	if configured < 0 {
+		panic("pydanticai: maximum " + what + " must not be negative")
+	}
+	return cmp.Or(configured, fallback)
 }
 
 func (l requestLimits) allowsContentType(contentType string) bool {
@@ -380,6 +402,16 @@ func (l requestLimits) check(c fiber.Ctx) error {
 			if !utils.EqualFold(encoding, fiber.StrIdentity) {
 				return fiber.NewError(fiber.StatusUnsupportedMediaType, "unsupported content encoding")
 			}
+		}
+	}
+	return nil
+}
+
+// checkIDs returns the 400 for a decoded ID of the client that is too long.
+func (l requestLimits) checkIDs(ids ...string) error {
+	for _, id := range ids {
+		if len(id) > l.maxIDBytes {
+			return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("an ID is longer than %d bytes", l.maxIDBytes))
 		}
 	}
 	return nil

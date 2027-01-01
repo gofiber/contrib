@@ -88,6 +88,14 @@ type StreamConfig[Deps, A any] struct {
 	// Optional. Default: the zero value
 	Adapter A
 
+	// MaxIDBytes bounds each ID that the client chooses, the threadId and the runId of
+	// AG-UI or the id of a Vercel AI chat: a longer one is answered with 400.
+	// pydantic-ai-go remembers the last conversations by their ID, for as long as a day,
+	// and repeats the runId in the events of a stream.
+	//
+	// Optional. Default: 256
+	MaxIDBytes int
+
 	// Timeout bounds the duration of one run: when it elapses the run is canceled
 	// and the stream ends. The deadline of the request context does not apply.
 	//
@@ -144,8 +152,7 @@ func AGUI[Deps, Output any](agent *ai.Agent[Deps, Output], config ...AGUIConfig[
 		cfg = config[0]
 	}
 	adapter := agui.NewAdapter(agent, cfg.Adapter)
-	limits := newRequestLimits(cfg.Adapter.AllowedContentTypes, cfg.Adapter.MaxRequestBytes, cfg.Adapter.DisableContentTypeCheck)
-	limits.releaseBody = true
+	limits := cfg.limits(cfg.Adapter.AllowedContentTypes, cfg.Adapter.MaxRequestBytes, cfg.Adapter.DisableContentTypeCheck)
 
 	return func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {
@@ -154,6 +161,9 @@ func AGUI[Deps, Output any](agent *ai.Agent[Deps, Output], config ...AGUIConfig[
 
 		request, err := admit[Deps, agui.RunAgentInput](c, limits, "AG-UI", cfg.Deps, cfg.RunOptions)
 		if err != nil {
+			return err
+		}
+		if err = limits.checkIDs(request.input.ThreadID, request.input.RunID); err != nil {
 			return err
 		}
 		return stream(c, &cfg, request, &aguiProtocol, adapter.RunStream)
@@ -174,8 +184,7 @@ func Vercel[Deps, Output any](agent *ai.Agent[Deps, Output], config ...VercelCon
 		cfg = config[0]
 	}
 	adapter := vercel.NewAdapter(agent, cfg.Adapter)
-	limits := newRequestLimits(cfg.Adapter.AllowedContentTypes, cfg.Adapter.MaxRequestBytes, cfg.Adapter.DisableContentTypeCheck)
-	limits.releaseBody = true
+	limits := cfg.limits(cfg.Adapter.AllowedContentTypes, cfg.Adapter.MaxRequestBytes, cfg.Adapter.DisableContentTypeCheck)
 
 	return func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {
@@ -186,8 +195,19 @@ func Vercel[Deps, Output any](agent *ai.Agent[Deps, Output], config ...VercelCon
 		if err != nil {
 			return err
 		}
+		if err = limits.checkIDs(request.input.ID); err != nil {
+			return err
+		}
 		return stream(c, &cfg, request, &vercelProtocol, adapter.RunStream)
 	}
+}
+
+// limits returns the limits of the adapter config together with those of cfg.
+func (cfg *StreamConfig[Deps, A]) limits(contentTypes []string, maxBytes int64, skipContentTypeCheck bool) requestLimits {
+	limits := newRequestLimits(contentTypes, maxBytes, skipContentTypeCheck)
+	limits.maxIDBytes = limitOf(cfg.MaxIDBytes, defaultMaxIDBytes, "ID bytes")
+	limits.releaseBody = true
+	return limits
 }
 
 func heartbeatInterval(interval time.Duration) time.Duration {
