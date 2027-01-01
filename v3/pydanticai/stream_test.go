@@ -3,6 +3,7 @@ package pydanticai
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -3248,11 +3249,14 @@ func Test_ARequestCtxBuiltWithInit(t *testing.T) {
 
 // app.Test hands the body over once the handler is done, so these tests use a real socket.
 
-func listen(t *testing.T, app *fiber.App) string {
+func listen(t *testing.T, app *fiber.App, wrap ...func(net.Listener) net.Listener) string {
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	for _, wrapped := range wrap {
+		ln = wrapped(ln)
+	}
 	served := make(chan error, 1)
 	go func() {
 		served <- app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true})
@@ -3608,6 +3612,77 @@ func Test_TheEndOfAStreamToAClientThatStoppedReadingIsCut(t *testing.T) {
 			require.NoError(t, conn.SetReadDeadline(time.Now().Add(observeTimeout)))
 			_, err = io.Copy(io.Discard, conn)
 			require.NoError(t, err, "the connection of the client was not closed")
+		})
+	}
+}
+
+// slowConn delays every write, as a client that reads slowly but steadily does.
+type slowConn struct{ net.Conn }
+
+func (c slowConn) Write(p []byte) (int, error) {
+	time.Sleep(10 * time.Millisecond)
+	return c.Conn.Write(p)
+}
+
+type slowListener struct{ net.Listener }
+
+func (l slowListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	return slowConn{conn}, err
+}
+
+// No write takes as long as the write timeout, but all of them together take longer.
+func Test_AnOverdueStreamToASlowClientIsCut(t *testing.T) {
+	t.Parallel()
+
+	// The answer is one event, which the server still writes when the run has completed.
+	oneEvent := ai.NewAgent[struct{}, string](answeringModel(strings.Repeat("y", 256<<10)))
+	for _, test := range []struct {
+		name         string
+		agent        *ai.Agent[struct{}, string]
+		timeout      time.Duration
+		writeTimeout time.Duration
+		shutdown     bool
+		ended        error
+		cut          bool
+	}{
+		{name: "Timeout during the run", agent: talkativeAgent(), timeout: 100 * time.Millisecond, ended: context.DeadlineExceeded, cut: true},
+		{name: "Timeout after the run", agent: oneEvent, timeout: 100 * time.Millisecond},
+		{name: "shutdown during the run", agent: talkativeAgent(), shutdown: true, ended: ai.ErrRunCancelled, cut: true},
+		{name: "shutdown after the run", agent: oneEvent, shutdown: true, cut: true},
+		{name: "WriteTimeout turned off", agent: slowAgent(), timeout: 100 * time.Millisecond, writeTimeout: -1, ended: context.DeadlineExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			ends := make(chan error, 1)
+			app := newApp("/agui", AGUI(test.agent, AGUIConfig[struct{}]{
+				Timeout: test.timeout, WriteTimeout: cmp.Or(test.writeTimeout, 200*time.Millisecond), CancelOnShutdown: test.shutdown,
+				OnRunEnd: func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
+			}))
+			url := listen(t, app, func(ln net.Listener) net.Listener { return slowListener{ln} })
+			response, _ := openStream(t, url+"/agui", aguiBody)
+			read := make(chan error, 1)
+			go func() {
+				_, err := io.Copy(io.Discard, response.Body)
+				read <- err
+			}()
+
+			if test.ended == nil {
+				require.NoError(t, receive(t, ends, "OnRunEnd"))
+			}
+			if test.shutdown {
+				require.NoError(t, app.ShutdownWithTimeout(observeTimeout))
+			}
+			if test.ended != nil {
+				require.ErrorIs(t, receive(t, ends, "OnRunEnd"), test.ended)
+			}
+			err := receive(t, read, "the end of the response")
+			if test.cut {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the client decided how long the stream went on")
+			} else {
+				require.NoError(t, err, "the stream was cut")
+			}
 		})
 	}
 }

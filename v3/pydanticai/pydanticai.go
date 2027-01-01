@@ -444,6 +444,16 @@ func serverDone(ctx *fasthttp.RequestCtx) (done <-chan struct{}) {
 	return ctx.Done()
 }
 
+// isClosed reports whether channel is closed; a nil channel never is.
+func isClosed(channel <-chan struct{}) bool {
+	select {
+	case <-channel:
+		return true
+	default:
+		return false
+	}
+}
+
 // shutdownSignal is serverDone if cancelOnShutdown, else nil.
 func shutdownSignal(c fiber.Ctx, cancelOnShutdown bool) <-chan struct{} {
 	if !cancelOnShutdown {

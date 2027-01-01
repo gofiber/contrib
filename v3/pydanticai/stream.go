@@ -1,10 +1,12 @@
 package pydanticai
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"slices"
 	"sync"
@@ -96,11 +98,13 @@ type StreamConfig[Deps, A any] struct {
 	// its connection open without reading makes a write block instead of fail: once
 	// one has been blocked for this long, the connection is closed, which ends the
 	// run as well if it is still going, with sse.ErrWriteTimeout. Waiting for the
-	// next event does not count. A negative value turns the cut off: the deadline
-	// of fiber.Config.WriteTimeout then applies to the stream as to any response,
-	// and the first write after it fails and ends the stream. Without that deadline,
-	// a write to a client that stopped reading stays blocked, and neither Timeout
-	// nor a shutdown ends the stream. Timeout bounds the run itself.
+	// next event does not count. Once Timeout has cut off the run, or the server shuts
+	// down with CancelOnShutdown, the writes of the rest of the stream get this long in
+	// total. A negative value turns the cut off: the deadline of
+	// fiber.Config.WriteTimeout then applies to the stream as to any response, and the
+	// first write after it fails and ends the stream. Without that deadline, a write to
+	// a client that stopped reading stays blocked, and neither Timeout nor a shutdown
+	// ends the stream. Timeout bounds the run itself.
 	//
 	// Optional. Default: 5 * time.Second
 	WriteTimeout time.Duration
@@ -481,11 +485,12 @@ func serveStream[Deps, A any](
 	}
 
 	// The run outlives the handler: keep the request values, not its cancellation.
+	shutdown := shutdownSignal(c, opts.CancelOnShutdown)
 	run, options := supervise(context.WithoutCancel(parent), supervision[Deps]{
 		Deps:     deps,
 		OnRunEnd: opts.OnRunEnd,
 		Timeout:  opts.Timeout,
-		Shutdown: shutdownSignal(c, opts.CancelOnShutdown),
+		Shutdown: shutdown,
 	}, options)
 	end := newStreamEnd(run, func(err error) {
 		if opts.OnClose != nil {
@@ -502,7 +507,11 @@ func serveStream[Deps, A any](
 		Handler: func(_ fiber.Ctx, stream *sse.Stream) error {
 			err := serve(stream.Context(), run, options, func(data []byte) error {
 				// Safe: Event writes the string before it returns.
-				return stream.Event(sse.Event{Data: utils.UnsafeString(data)})
+				if err := stream.Event(sse.Event{Data: utils.UnsafeString(data)}); err != nil {
+					// A run that was cut off before its stream ended for that reason.
+					return cmp.Or(context.Cause(run.Context()), err)
+				}
+				return nil
 			})
 			// The verdict of serve is the end of the stream: the sse middleware would report
 			// a heartbeat that failed after the last event of a run that completed.
@@ -521,7 +530,11 @@ func serveStream[Deps, A any](
 	}
 	// sse derives the context of the stream from that of the request: make it the run's.
 	c.SetContext(run.Context())
-	err := sse.New(config)(c)
+	err := sse.New(config)(streamCtx{Ctx: c, body: streamBody{
+		// A run that ended within Timeout had its context canceled before the deadline.
+		overdue: func() bool { return isClosed(shutdown) || errors.Is(run.Context().Err(), context.DeadlineExceeded) },
+		left:    config.WriteTimeout,
+	}})
 	c.SetContext(parent)
 	// A middleware gave up on the request while the stream was set up: it is answered as
 	// above. The stream is taken back, and as it never started, there is no end of it to report.
@@ -538,6 +551,46 @@ func serveStream[Deps, A any](
 		return newError(cause)
 	}
 	return err
+}
+
+// streamCtx is the request as the sse middleware sees it: body goes around what it sends.
+type streamCtx struct {
+	fiber.Ctx
+	body streamBody
+}
+
+func (c streamCtx) SendStream(stream io.Reader, size ...int) error {
+	if inner, ok := stream.(io.ReadCloser); ok && c.body.left > 0 {
+		c.body.ReadCloser = inner
+		stream = &c.body
+	}
+	return c.Ctx.SendStream(stream, size...)
+}
+
+// streamBody ends the response of an overdue stream once writing it has taken left in
+// total since then. The write timeout of sse starts again with every piece that the
+// client takes, and a run ends only when its events are written: a client that reads
+// slowly would decide how long a run that was cut off, or a shutdown, takes.
+type streamBody struct {
+	io.ReadCloser
+	overdue func() bool
+	left    time.Duration
+	// since is when the server began to write what it got last, zero if that does not count.
+	since time.Time
+}
+
+func (b *streamBody) Read(p []byte) (int, error) {
+	// The server is back for more, so it has written what the last Read returned.
+	if !b.since.IsZero() {
+		if b.left -= time.Since(b.since); b.left <= 0 {
+			return 0, sse.ErrWriteTimeout
+		}
+	}
+	n, err := b.ReadCloser.Read(p)
+	if b.overdue() {
+		b.since = time.Now()
+	}
+	return n, err
 }
 
 // supervised is the run whose end a stream reports: a supervisedRun, or the fake of a test.
