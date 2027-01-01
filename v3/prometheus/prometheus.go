@@ -965,8 +965,13 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 			errorHandlerStart = time.Since(start)
 		}
 		err = ctx.App().ErrorHandler(ctx, err)
-		// The chain it restarted may have timed out: then the response is in use there.
-		if err != nil && timedOutResponse(ctx) == nil {
+		if timedOut := timedOutResponse(ctx); timedOut != nil {
+			// The chain it restarted has timed out, so the response is in use there. Middleware before us gets
+			// that error, not another one the error handler may return.
+			if fiberErr, ok := errors.AsType[*fiber.Error](err); !ok || fiberErr == nil || fiberErr.Code != timedOut.StatusCode() {
+				err = nil
+			}
+		} else if err != nil {
 			_ = ctx.SendStatus(fiber.StatusInternalServerError) //nolint:errcheck // mirrors Fiber's own fallback
 		}
 		if m.requestDuration != nil {

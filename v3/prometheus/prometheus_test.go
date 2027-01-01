@@ -4937,14 +4937,15 @@ func TestFiberTimeoutLeavesTheRequestToItsHandler(t *testing.T) {
 // Ctx of that app.
 func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 	for name, tc := range map[string]struct {
-		target   string // "/fails" gets to the handler by a restart of the error handler
-		keepsErr bool   // which may keep the error of that chain
-		byHand   bool
+		target  string                // "/fails" gets to the handler by a restart of the error handler
+		returns func(err error) error // which may return another error than that chain
+		byHand  bool
 	}{
-		"same app":                    {target: "/slow"},
-		"restarted chain":             {target: "/fails"},
-		"restarted chain, error kept": {target: "/fails", keepsErr: true},
-		"app run by hand":             {target: "/slow", byHand: true},
+		"same app":                     {target: "/slow"},
+		"restarted chain":              {target: "/fails"},
+		"restarted chain, error kept":  {target: "/fails", returns: func(error) error { return nil }},
+		"restarted chain, other error": {target: "/fails", returns: func(error) error { return fiber.ErrNotFound }},
+		"app run by hand":              {target: "/slow", byHand: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := newMiddleware(Config{DynamicLabels: map[string]func(fiber.Ctx) string{
@@ -4973,10 +4974,11 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 
 			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
 				c.Path("/slow")
-				if err := c.RestartRouting(); !tc.keepsErr {
-					return err
+				err := c.RestartRouting()
+				if tc.returns != nil {
+					return tc.returns(err)
 				}
-				return nil
+				return err
 			}})
 			var returned *fiber.Error
 			var abandoned bool
