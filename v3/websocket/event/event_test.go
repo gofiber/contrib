@@ -22,6 +22,7 @@ import (
 	"github.com/fasthttp/websocket"
 	fws "github.com/gofiber/contrib/v3/websocket"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -2535,6 +2536,27 @@ func TestFireReachesWhoIsConnectedThroughout(t *testing.T) {
 	})
 	Fire("custom", nil)
 	require.Equal(t, 1, fired)
+	resetState()
+}
+
+// The name can be a view of a buffer that is reused, as with c.Params.
+func TestListenerMayKeepTheNameOfAFiredEvent(t *testing.T) {
+	for name, fire := range map[string]func(kws *Websocket, event string){
+		"Fire":        func(_ *Websocket, event string) { Fire(event, nil) },
+		"Fire method": func(kws *Websocket, event string) { kws.Fire(event, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			kws := createWS()
+			pool.set(kws)
+			var kept *EventPayload
+			On("joined", func(p *EventPayload) { kept = p })
+			buf := []byte("joined")
+			fire(kws, utils.UnsafeString(buf))
+			copy(buf, "reused")
+			require.Equal(t, "joined", kept.Name)
+		})
+	}
 	resetState()
 }
 

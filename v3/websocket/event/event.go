@@ -774,14 +774,16 @@ func (kws *Websocket) Off(event string) {
 	kws.localListeners.remove(event)
 }
 
-// Fire fires a custom event on the current connection.
+// Fire fires a custom event on the current connection. The name and data are
+// copied, so listeners may keep them.
 func (kws *Websocket) Fire(event string, data []byte) {
-	kws.fireEvent(event, data, nil)
+	kws.fireEvent(utils.CopyString(event), data, nil)
 }
 
-// Fire fires a custom event on all active connections.
+// Fire fires a custom event on all active connections. The name and data are
+// copied, so listeners may keep them.
 func Fire(event string, data []byte) {
-	fireGlobalEvent(event, data, nil)
+	fireGlobalEvent(utils.CopyString(event), data, nil)
 }
 
 // Emit writes a message to the current connection. The message is copied, so
