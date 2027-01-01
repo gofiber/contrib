@@ -5,13 +5,16 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/casbin/casbin/v3"
 	"github.com/casbin/casbin/v3/model"
 	"github.com/casbin/casbin/v3/persist"
+	stringadapter "github.com/casbin/casbin/v3/persist/string-adapter"
 	"github.com/gofiber/fiber/v3"
 	"github.com/valyala/fasthttp"
 )
@@ -220,6 +223,74 @@ func Test_RequiresPermission(t *testing.T) {
 
 			if resp.StatusCode != tC.statusCode {
 				t.Errorf(`StatusCode: got %v - expected %v`, resp.StatusCode, tC.statusCode)
+			}
+		})
+	}
+}
+
+// bob is moved from user to admin between two checks and never holds the permissions of both.
+func Test_RequiresPermissions_OnePolicyForAll(t *testing.T) {
+	type syncedEnforcer interface {
+		casbin.IEnforcer
+		GetLock() *sync.RWMutex
+	}
+
+	testCases := []struct {
+		desc string
+		new  func(params ...any) (syncedEnforcer, error)
+	}{
+		{"SyncedEnforcer", func(params ...any) (syncedEnforcer, error) { return casbin.NewSyncedEnforcer(params...) }},
+		{"SyncedCachedEnforcer", func(params ...any) (syncedEnforcer, error) { return casbin.NewSyncedCachedEnforcer(params...) }},
+		{"SyncedContextEnforcer", func(params ...any) (syncedEnforcer, error) { return casbin.NewSyncedContextEnforcer(params...) }},
+		{"DistributedEnforcer", func(params ...any) (syncedEnforcer, error) { return casbin.NewDistributedEnforcer(params...) }},
+	}
+
+	for _, tC := range testCases {
+		t.Run(tC.desc, func(t *testing.T) {
+			m, err := model.NewModelFromString(strings.Replace(modelConf, "m = ", "m = checking(r.sub) && ", 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			enf, err := tC.new(m, stringadapter.NewAdapter(policyList))
+			if err != nil {
+				t.Fatal(err)
+			}
+			enf.EnableAutoSave(false)
+
+			var once sync.Once
+			moved := make(chan error, 1)
+			enf.AddFunction("checking", func(...any) (any, error) {
+				once.Do(func() {
+					go func() {
+						_, err := enf.UpdateGroupingPolicy([]string{"bob", "user"}, []string{"bob", "admin"})
+						moved <- err
+					}()
+					// The update is next in line once it keeps new readers out.
+					for enf.GetLock().TryRLock() {
+						enf.GetLock().RUnlock()
+						runtime.Gosched()
+					}
+				})
+				return true, nil
+			})
+
+			app := fiber.New()
+			app.Get("/", New(Config{Enforcer: enf, Lookup: subjectBob}).RequiresPermissions([]string{"comment:create", "blog:create"}), func(c fiber.Ctx) error {
+				return c.SendStatus(fiber.StatusOK)
+			})
+			req, err := http.NewRequest(fiber.MethodGet, "/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != fiber.StatusForbidden {
+				t.Errorf("StatusCode: got %v - expected %v", resp.StatusCode, fiber.StatusForbidden)
+			}
+			if err := <-moved; err != nil {
+				t.Error(err)
 			}
 		})
 	}

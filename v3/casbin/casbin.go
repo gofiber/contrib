@@ -2,7 +2,9 @@ package casbin
 
 import (
 	"fmt"
+	"slices"
 
+	"github.com/casbin/casbin/v3"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
 )
@@ -16,9 +18,10 @@ type Middleware struct {
 
 	allowAmbiguousSlashes bool
 
-	// enforce and getRolesForUser are set by New to call the enforcer without
-	// exposing the concrete Casbin type to the request handlers.
+	// enforce, enforceAll and getRolesForUser are set by New to call the enforcer
+	// without exposing the concrete Casbin type to the request handlers.
 	enforce         func(rvals ...any) (bool, error)
+	enforceAll      func(requests [][]any) (bool, error)
 	getRolesForUser func(name string, domain ...string) ([]string, error)
 }
 
@@ -35,6 +38,7 @@ func New(config ...Config) *Middleware {
 		unauthorized:    withStatus(fiber.StatusUnauthorized, cfg.Unauthorized),
 		forbidden:       withStatus(fiber.StatusForbidden, cfg.Forbidden),
 		enforce:         cfg.Enforcer.Enforce,
+		enforceAll:      enforceAll(cfg.Enforcer),
 		getRolesForUser: cfg.Enforcer.GetRolesForUser,
 
 		allowAmbiguousSlashes: cfg.AllowAmbiguousSlashes,
@@ -47,6 +51,34 @@ func withStatus(status int, handler fiber.Handler) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		c.Status(status)
 		return handler(c)
+	}
+}
+
+// enforceAll returns a function that reports whether the policy allows all of the
+// requests. Casbin's synchronized enforcers decide in one call, as the policy can
+// change between two and parts of both would add up. Any other type is only asked
+// through Enforce, which may be all that a wrapper overrides.
+func enforceAll(enforcer casbin.IEnforcer) func(requests [][]any) (bool, error) {
+	synchronized := false
+	switch enforcer.(type) {
+	case *casbin.SyncedEnforcer, *casbin.SyncedCachedEnforcer, *casbin.SyncedContextEnforcer, *casbin.DistributedEnforcer:
+		synchronized = true
+	}
+
+	return func(requests [][]any) (bool, error) {
+		if synchronized && len(requests) > 1 {
+			results, err := enforcer.BatchEnforce(requests)
+			if slices.Contains(results, false) {
+				return false, nil
+			}
+			return err == nil, err
+		}
+		for _, request := range requests {
+			if ok, err := enforcer.Enforce(request...); err != nil || !ok {
+				return false, err
+			}
+		}
+		return true, nil
 	}
 }
 
@@ -67,13 +99,15 @@ func (m *Middleware) RequiresPermissions(permissions []string, opts ...Option) f
 
 		switch options.ValidationRule {
 		case MatchAllRule:
-			for _, permission := range permissions {
+			requests := make([][]any, len(permissions))
+			for i, permission := range permissions {
 				vals := append([]string{sub}, options.PermissionParser(permission)...)
-				if ok, err := m.enforce(stringSliceToInterfaceSlice(vals)...); err != nil {
-					return c.SendStatus(fiber.StatusInternalServerError)
-				} else if !ok {
-					return m.forbidden(c)
-				}
+				requests[i] = stringSliceToInterfaceSlice(vals)
+			}
+			if ok, err := m.enforceAll(requests); err != nil {
+				return c.SendStatus(fiber.StatusInternalServerError)
+			} else if !ok {
+				return m.forbidden(c)
 			}
 			return c.Next()
 		case AtLeastOneRule:
