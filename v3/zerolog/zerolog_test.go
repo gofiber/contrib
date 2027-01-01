@@ -1596,6 +1596,57 @@ func Test_Logger_HookReadsUserContext(t *testing.T) {
 	assert.Equal(t, "rid-123", logs["hook_request_id"])
 }
 
+// A hook may keep the context and go on using it elsewhere: c.Locals is then out of reach, c.Context() is not.
+func Test_Logger_HookKeepsContext(t *testing.T) {
+	t.Parallel()
+
+	for _, level := range []zerolog.Level{zerolog.InfoLevel, zerolog.PanicLevel} {
+		t.Run(level.String(), func(t *testing.T) {
+			t.Parallel()
+
+			var last context.Context
+			kept, done := make(chan context.Context), make(chan struct{})
+			logger := zerolog.New(io.Discard).Hook(zerolog.HookFunc(func(e *zerolog.Event, _ zerolog.Level, _ string) {
+				last = e.GetCtx()
+				kept <- last
+			}))
+			go func() {
+				defer close(done)
+				for ctx := range kept {
+					for range 50 { // while the logger returns and c gets the next request
+						_, _ = ctx.Value("local"), fmt.Sprint(ctx)
+					}
+				}
+			}()
+
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				defer func() {
+					_ = recover()
+					assert.Nil(t, last.Value("local"))
+					assert.Equal(t, "from-user-context", last.Value(ctxValueKey{}))
+				}()
+				return c.Next()
+			})
+			app.Use(New(Config{Logger: &logger, Levels: []zerolog.Level{level}}))
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Locals("local", "local")
+				c.SetContext(context.WithValue(c.Context(), ctxValueKey{}, "from-user-context"))
+				return c.SendStatus(fiber.StatusOK)
+			})
+
+			handler := app.Handler()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.SetRequestURI("/")
+			for range 200 {
+				handler(fctx)
+			}
+			close(kept)
+			<-done
+		})
+	}
+}
+
 func Test_Logger_TimedOutHandler_HookContext(t *testing.T) {
 	t.Parallel()
 

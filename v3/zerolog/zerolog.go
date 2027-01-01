@@ -2,7 +2,9 @@ package zerolog
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -121,7 +123,10 @@ func New(config ...Config) fiber.Handler {
 		logger := cfg.logger(c, response, timedOut, received, announced, latency, chainErr)
 		ctx := reqCtx
 		if !timedOut {
-			ctx = logContext{Context: c.Context(), c: c}
+			hookCtx := &logContext{Context: c.Context(), c: c}
+			// Deferred, as a panic level or a hook may panic.
+			defer hookCtx.detach()
+			ctx = hookCtx
 		}
 
 		switch level {
@@ -146,17 +151,37 @@ func New(config ...Config) fiber.Handler {
 }
 
 // logContext is c.Context() for zerolog hooks, falling back to c.Value so
-// values kept only in c.Locals (e.g. the request ID) stay visible.
+// values kept only in c.Locals (e.g. the request ID) stay visible. A hook may
+// keep it, but c serves other requests later, so the fallback ends with detach.
 type logContext struct {
 	context.Context
-	c fiber.Ctx
+	mu sync.Mutex
+	c  fiber.Ctx // nil once detached
 }
 
-func (l logContext) Value(key any) any {
+func (l *logContext) Value(key any) any {
 	if v := l.Context.Value(key); v != nil {
 		return v
 	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.c == nil {
+		return nil
+	}
 	return l.c.Value(key)
+}
+
+// String keeps fmt from reading c, which it would do without the lock.
+func (l *logContext) String() string {
+	return fmt.Sprint(l.Context)
+}
+
+// detach returns once no lookup is using c any more.
+func (l *logContext) detach() {
+	l.mu.Lock()
+	l.c = nil
+	l.mu.Unlock()
 }
 
 // replayPackage is the package of the key Fiber marks a refused request with. Being internal, it

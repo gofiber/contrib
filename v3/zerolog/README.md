@@ -86,10 +86,12 @@ decode a `Content-Encoding`: such a body is logged as received.
 Zerolog hooks get `c.Context()` through `e.GetCtx()`, not `c` itself: what
 `c.SetContext` stored, such as the span of an `otel` middleware registered
 before the logger, with its cancellation and deadline, and a fallback to
-`c.Locals`. For a request the `timeout` middleware answered, the timed-out
-handler may still be using `c`, so hooks get the context `c` had when the
-logger was reached, without that fallback; `PassLocalsToContext` puts values
-such as the request ID in that context as well.
+`c.Locals`. That fallback ends once the entry is written, so a hook that keeps
+the context for later must read the locals it needs first. For a request the
+`timeout` middleware answered, the timed-out handler may still be using `c`, so
+hooks get the context `c` had when the logger was reached, without the fallback.
+`PassLocalsToContext` puts values such as the request ID in the context itself,
+where hooks find them in both cases.
 
 ## Example
 
