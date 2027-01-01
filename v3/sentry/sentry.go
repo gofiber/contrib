@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/getsentry/sentry-go"
 	"github.com/gofiber/fiber/v3"
@@ -26,15 +27,10 @@ func New(config ...Config) fiber.Handler {
 
 	// Return new handler
 	return func(c fiber.Ctx) (retErr error) {
-		r, err := adaptor.ConvertRequest(withoutBody(c), true)
-		if err != nil {
-			return err
-		}
-
 		// Init sentry hub
 		hub := sentry.CurrentHub().Clone()
 		scope := hub.Scope()
-		scope.SetRequest(r)
+		scope.SetRequest(convertRequest(c))
 		scope.SetRequestBody(requestBody(c))
 		fiber.StoreInContext(c, hubKey, hub)
 
@@ -62,6 +58,20 @@ func New(config ...Config) fiber.Handler {
 	}
 }
 
+// convertRequest returns a copy of the request for the scope. The adaptor refuses a target net/http cannot parse, such
+// as "/100%", which is for the app to decide. It then converts "/" instead, and the path is put in here.
+func convertRequest(c fiber.Ctx) *http.Request {
+	bc := withoutBody(c)
+	r, err := adaptor.ConvertRequest(bc, true)
+	if err != nil {
+		bc.path = "/"
+		if r, err = adaptor.ConvertRequest(bc, true); err == nil {
+			r.URL.Path = utils.CopyString(c.Path())
+		}
+	}
+	return r
+}
+
 // requestBody returns a copy of the body as received, or nil for a stream, which is the handler's to read, and for a
 // multipart form, which would be written out again, files included, once it is parsed.
 func requestBody(c fiber.Ctx) []byte {
@@ -78,16 +88,17 @@ func requestBody(c fiber.Ctx) []byte {
 	return utils.CopyBytes(body)
 }
 
-// bodylessCtx is a fiber.Ctx with a copy of its request that has no body.
+// bodylessCtx is a fiber.Ctx with a copy of its request that has no body, and with a path of its own.
 type bodylessCtx struct {
 	fiber.Ctx
 	fctx fasthttp.RequestCtx
+	path string
 }
 
 // withoutBody wraps c for adaptor.ConvertRequest, which reads the whole body and changes the request line. What it
 // returns may alias the copy, so that is never reused: sentry-go reads the request after the handler has returned.
-func withoutBody(c fiber.Ctx) fiber.Ctx {
-	bc, fctx := &bodylessCtx{Ctx: c}, c.RequestCtx()
+func withoutBody(c fiber.Ctx) *bodylessCtx {
+	bc, fctx := &bodylessCtx{Ctx: c, path: c.Path()}, c.RequestCtx()
 	bc.fctx.Init2(fctx.Conn(), nil, true)
 	bc.fctx.SetRemoteAddr(fctx.RemoteAddr())
 	fctx.Request.Header.CopyTo(&bc.fctx.Request.Header)
@@ -96,6 +107,7 @@ func withoutBody(c fiber.Ctx) fiber.Ctx {
 	return bc
 }
 
+func (c *bodylessCtx) Path(...string) string            { return c.path }
 func (c *bodylessCtx) Request() *fasthttp.Request       { return &c.fctx.Request }
 func (c *bodylessCtx) RequestCtx() *fasthttp.RequestCtx { return &c.fctx }
 

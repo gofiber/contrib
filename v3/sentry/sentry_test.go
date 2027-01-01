@@ -473,7 +473,7 @@ func Test_Sentry_HubOutlivesRequest(t *testing.T) {
 
 	var hub *sentry.Hub
 	app := fiber.New()
-	app.Get("/first", func(c fiber.Ctx) error {
+	app.Get("/first%", func(c fiber.Ctx) error {
 		c.SetContext(context.WithoutCancel(c.RequestCtx())) // answers with the values of whatever request is served
 		return c.Next()
 	}, New(), func(c fiber.Ctx) error {
@@ -482,19 +482,20 @@ func Test_Sentry_HubOutlivesRequest(t *testing.T) {
 	})
 	app.Get("/other", func(c fiber.Ctx) error {
 		c.Locals(key{}, "other")
+		require.NotNil(t, hub)
 		hub.CaptureMessage("late")
 		return nil
 	})
 
 	ctx := &fasthttp.RequestCtx{}
-	for _, path := range []string{"/first", "/other"} {
+	for _, path := range []string{"/first%", "/other"} {
 		ctx.Request.SetRequestURI("http://example.com" + path)
 		ctx.Request.SetBodyString(`{"path":"` + path + `"}`)
 		app.Handler()(ctx)
 	}
 	event := <-events
-	require.Equal(t, "http://example.com/first", event.Request.URL)
-	require.Equal(t, `{"path":"/first"}`, event.Request.Data)
+	require.Equal(t, "http://example.com/first%", event.Request.URL)
+	require.Equal(t, `{"path":"/first%"}`, event.Request.Data)
 	require.Nil(t, value)
 }
 
@@ -571,5 +572,38 @@ func Test_Sentry_ErrorWhoseMethodsPanic(t *testing.T) {
 			require.Contains(t, frames[len(frames)-1].Function, t.Name(), "the trace ends in the handler")
 			require.True(t, hint.RecoveredException == any(value), "the hint holds the original value")
 		}
+	}
+}
+
+func Test_Sentry_LeavesTargetToApp(t *testing.T) {
+	events := captureEvents(t)
+	app := fiber.New()
+	app.Use(New())
+	app.Post("/*", func(c fiber.Ctx) error {
+		MustGetHubFromContext(c).CaptureMessage("target")
+		return nil
+	})
+
+	for target, url := range map[string]string{
+		"/a%20b?q=1":       "http://example.com/a b",
+		"/100%?q=1":        "http://example.com/100%",
+		"//a/http://b?q=1": "http://example.com//a/http://b",
+	} {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(http.MethodPost)
+		ctx.Request.Header.SetHost("example.com")
+		ctx.Request.SetRequestURI(target)
+		ctx.Request.SetBodyString(`{"k":"v"}`)
+		app.Handler()(ctx)
+
+		require.Equal(t, http.StatusOK, ctx.Response.StatusCode(), target)
+		require.Equal(t, &sentry.Request{
+			URL:         url,
+			Method:      http.MethodPost,
+			QueryString: "q=1",
+			Headers:     map[string]string{"Host": "example.com"},
+			Data:        `{"k":"v"}`,
+			Env:         map[string]string{"REMOTE_ADDR": "0.0.0.0", "REMOTE_PORT": "0"},
+		}, (<-events).Request)
 	}
 }
