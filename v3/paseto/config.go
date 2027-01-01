@@ -29,8 +29,8 @@ type Config struct {
 	// ErrorHandler defines a function which is executed for an invalid token.
 	// It may be used to define a custom PASETO error.
 	//
-	// The default answers with a fixed text. Of an error from Validate or
-	// Extractor, it only sends the message of a *fiber.Error.
+	// The default sends a fixed text for the errors of this package, the message
+	// of a *fiber.Error, and the text below for any other error.
 	//
 	// Optional. Default: 401 Invalid or expired PASETO
 	ErrorHandler fiber.ErrorHandler
