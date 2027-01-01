@@ -123,9 +123,9 @@ type mcpAskInput struct {
 // MCP returns a handler that serves agent as an MCP server over Streamable HTTP,
 // with one tool that runs the agent with the question of the caller (see
 // ExampleMCP). It has no sessions: each request is answered with one JSON
-// response. A message of more than 4 MiB gets 413, whatever it holds, and a
-// JSON-RPC batch gets 400. It panics when agent is nil, the tool name is invalid
-// or an allowed origin is malformed.
+// response. A message of more than 4 MiB or 100,000 array elements gets 413,
+// whatever it holds, and a JSON-RPC batch gets 400. It panics when agent is nil,
+// the tool name is invalid or an allowed origin is malformed.
 func MCP[Deps, Output any](agent *ai.Agent[Deps, Output], config ...MCPConfig[Deps]) fiber.Handler {
 	if agent == nil {
 		panic("pydanticai: agent must not be nil")
@@ -152,7 +152,7 @@ func MCP[Deps, Output any](agent *ai.Agent[Deps, Output], config ...MCPConfig[De
 		SchemaCache:  mcpsdk.NewSchemaCache(),
 	}
 	httpOptions := &mcpsdk.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: maxMCPRequestBytes}
-	limits := requestLimits{maxBytes: maxMCPRequestBytes}
+	limits := requestLimits{maxBytes: maxMCPRequestBytes, maxArrayElements: defaultMaxArrayElements}
 
 	return func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {

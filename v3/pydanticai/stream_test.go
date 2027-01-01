@@ -1762,6 +1762,65 @@ func Test_RejectsLongIDs(t *testing.T) {
 	}
 }
 
+func Test_RejectsTooManyArrayElements(t *testing.T) {
+	t.Parallel()
+
+	const (
+		vercelWith = `{"trigger":"submit-message","id":"chat-1","messages":[{"id":"1","role":"assistant",%s},` +
+			`{"id":"2","role":"user","parts":[{"type":"text","text":"Hello, you, there"}]}]}`
+		// Messages that an earlier run left pending, which the agent decodes again.
+		pending = `"metadata":{"pydantic_ai_go_pending_messages":"[{\"messages\":\"[0,0,0,0,0,0,0]\"}]"}`
+	)
+	agent := ai.NewAgent[struct{}, string](fakes.NewTestModel())
+	handlers := map[string]fiber.Handler{
+		"/agui": AGUI(agent, AGUIConfig[struct{}]{MaxArrayElements: 5}),
+		"/chat": Vercel(agent, VercelConfig[struct{}]{MaxArrayElements: 5}),
+		"/mcp":  MCP(agent),
+	}
+	for name, test := range map[string]struct {
+		path, body string
+		status     int
+	}{
+		"AG-UI, at the limit": {"/agui", strings.Replace(aguiBody, "{", `{"state":["[,,,,]",{},0],`, 1), fiber.StatusOK},
+		"AG-UI, above it":     {"/agui", strings.Replace(aguiBody, "{", `{"state":[0,0,0,0,0],`, 1), fiber.StatusRequestEntityTooLarge},
+		"Vercel, at the limit": {"/chat", fmt.Sprintf(vercelWith,
+			`"parts":[{"type":"text","text":"Hi"},{"type":"text"}]`), fiber.StatusOK},
+		"Vercel, above it": {"/chat", fmt.Sprintf(vercelWith,
+			`"parts":[{"type":"text","text":"Hi"},{"type":"text"},{"type":"text"}]`), fiber.StatusRequestEntityTooLarge},
+		"Vercel, pending": {"/chat", fmt.Sprintf(vercelWith, pending), fiber.StatusRequestEntityTooLarge},
+		"Vercel, pending in an enqueued message": {"/chat", fmt.Sprintf(vercelWith,
+			`"parts":[{"type":"data-enqueued-messages","data":{"messages":[{`+pending+`}]}}]`), fiber.StatusRequestEntityTooLarge},
+		"MCP, above the default": {"/mcp", strings.Replace(callMessage, `"arguments"`,
+			`"x":[0`+strings.Repeat(",0", 100_000)+`],"arguments"`, 1), fiber.StatusRequestEntityTooLarge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// Above the BodyLimit, fasthttp streams the body, and the handler reads it.
+			for _, config := range []fiber.Config{{}, {StreamRequestBody: true, BodyLimit: 1}} {
+				resp, body := post(t, newApp(test.path, handlers[test.path], config), test.path, test.body)
+				require.Equal(t, test.status, resp.StatusCode, body)
+			}
+		})
+	}
+	require.Panics(t, func() { Vercel(agent, VercelConfig[struct{}]{MaxArrayElements: -1}) })
+}
+
+func Test_arrayElements(t *testing.T) {
+	t.Parallel()
+
+	for body, want := range map[string]int{
+		`{"a":1,"b":{"c":2,"d":3}}`:               0,
+		` [1, 2, 3] `:                             3,
+		`[[1,2],[{"a":3,"b":[4]}]]`:               6,
+		`{"a":["[1,2]","\"[,","\\",{"b":",:,"}]}`: 4,
+		`[{},[]]`: 4, // an empty object or array counts as one
+		`"[1,2`:   0,
+	} {
+		require.Equal(t, want, arrayElements([]byte(body)), body)
+	}
+}
+
 func Test_Next(t *testing.T) {
 	t.Parallel()
 

@@ -312,6 +312,8 @@ const (
 
 	defaultMaxIDBytes = 256
 
+	defaultMaxArrayElements = 100_000
+
 	releaseBodySize = 64 << 10
 )
 
@@ -319,6 +321,8 @@ var (
 	defaultContentTypes = []string{fiber.MIMEApplicationJSON}
 
 	errBodyTooLarge = fiber.NewError(fiber.StatusRequestEntityTooLarge, "request body too large")
+
+	errTooManyElements = fiber.NewError(fiber.StatusRequestEntityTooLarge, "too many array elements in the request body")
 )
 
 // requestLimits repeats the checks of the net/http handlers of pydantic-ai-go.
@@ -328,6 +332,7 @@ type requestLimits struct {
 	plain                []string
 	maxBytes             int64
 	maxIDBytes           int
+	maxArrayElements     int // zero is none: the request of Run has no arrays
 	skipContentTypeCheck bool
 	// releaseBody lets admit release a large body once it is decoded: for a stream,
 	// whose response can take minutes. Run keeps it for Respond and the middleware.
@@ -417,14 +422,44 @@ func (l requestLimits) checkIDs(ids ...string) error {
 	return nil
 }
 
-// read returns the body if it has at most maxBytes. A streamed body that it reads
+// checkElements returns the 413 for a body with too many array elements. Decoded, one
+// can take hundreds of times the memory of its bytes.
+func (l requestLimits) checkElements(body []byte) error {
+	if l.maxArrayElements > 0 && arrayElements(body) > l.maxArrayElements {
+		return errTooManyElements
+	}
+	return nil
+}
+
+// arrayElements returns how many elements the arrays of the JSON text body have in
+// total. What follows a [, a { or a comma is an element or the member of an object,
+// and each member has a colon. An empty array or object counts as one element.
+func arrayElements(body []byte) (elements int) {
+	for i := 0; i < len(body); i++ {
+		switch body[i] {
+		case '[', '{', ',':
+			elements++
+		case ':':
+			elements--
+		case '"':
+			for i++; i < len(body) && body[i] != '"'; i++ {
+				if body[i] == '\\' {
+					i++
+				}
+			}
+		}
+	}
+	return elements
+}
+
+// read returns the body if it is within the limits. A streamed body that it reads
 // stays the body of the request, as a buffered one does, for Respond and the
 // middleware.
 func (l requestLimits) read(c fiber.Ctx) ([]byte, error) {
 	stream := c.BodyStream()
 	if stream == nil {
 		if body := c.BodyRaw(); int64(len(body)) <= l.maxBytes {
-			return body, nil
+			return body, l.checkElements(body)
 		}
 		return nil, errBodyTooLarge
 	}
@@ -444,7 +479,7 @@ func (l requestLimits) read(c fiber.Ctx) ([]byte, error) {
 	// Only for a streamed body: SetBodyRaw puts the buffer of a buffered one back in
 	// the pool, while the body would still point into it.
 	c.Request().SetBodyRaw(body)
-	return body, nil
+	return body, l.checkElements(body)
 }
 
 func resolve[Deps any](

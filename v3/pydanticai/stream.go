@@ -9,6 +9,7 @@ import (
 	"io"
 	"iter"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -95,6 +96,13 @@ type StreamConfig[Deps, A any] struct {
 	//
 	// Optional. Default: 256
 	MaxIDBytes int
+
+	// MaxArrayElements bounds how many elements the arrays of the body have in total:
+	// messages, their parts, and lists in the results of tools. A body with more is
+	// answered with 413, as an element takes far more memory than it has bytes.
+	//
+	// Optional. Default: 100_000
+	MaxArrayElements int
 
 	// Timeout bounds the duration of one run: when it elapses the run is canceled
 	// and the stream ends. The deadline of the request context does not apply.
@@ -198,6 +206,9 @@ func Vercel[Deps, Output any](agent *ai.Agent[Deps, Output], config ...VercelCon
 		if err = limits.checkIDs(request.input.ID); err != nil {
 			return err
 		}
+		if pendingElements(request.input.Messages) > limits.maxArrayElements {
+			return errTooManyElements
+		}
 		return stream(c, &cfg, request, &vercelProtocol, adapter.RunStream)
 	}
 }
@@ -206,8 +217,24 @@ func Vercel[Deps, Output any](agent *ai.Agent[Deps, Output], config ...VercelCon
 func (cfg *StreamConfig[Deps, A]) limits(contentTypes []string, maxBytes int64, skipContentTypeCheck bool) requestLimits {
 	limits := newRequestLimits(contentTypes, maxBytes, skipContentTypeCheck)
 	limits.maxIDBytes = limitOf(cfg.MaxIDBytes, defaultMaxIDBytes, "ID bytes")
+	limits.maxArrayElements = limitOf(cfg.MaxArrayElements, defaultMaxArrayElements, "array elements")
 	limits.releaseBody = true
 	return limits
+}
+
+// pendingElements counts, by their commas, the elements that arrayElements does not see
+// but the agent decodes: messages that an earlier run left pending, as JSON in a string
+// of the metadata, also in that of a message which was enqueued.
+func pendingElements(messages []vercel.UIMessage) (elements int) {
+	for _, message := range messages {
+		elements += strings.Count(fmt.Sprint(message.Metadata[ai.PendingMessagesMetadataKey]), ",")
+		for _, part := range message.Parts {
+			if part.Type == string(vercel.ChunkDataEnqueuedMessages) {
+				elements += strings.Count(fmt.Sprint(part.Data), ",")
+			}
+		}
+	}
+	return elements
 }
 
 func heartbeatInterval(interval time.Duration) time.Duration {

@@ -352,7 +352,7 @@ app.Post("/mcp", pydanticai.MCP(agent, pydanticai.MCPConfig[Deps]{
 - **The tool.** The client sees one tool, `ask`, with the argument `question`. Its result is the output of the agent as text, and as structured content too when the output is a JSON object. `Tool` and `Description` name the tool and tell the model of the client what it is for.
 - **Callers.** Derive `Deps` from the authenticated request, never from the arguments of the tool. `Deps` and `RunOptions` are called for every message of a client, also for those that only list the tool, so keep them cheap.
 - **Browsers.** A request with an `Origin` header gets `403` unless `AllowedOrigins` lists that origin. A client that is not a browser sends none.
-- **Messages.** The server keeps no session and answers every message with one JSON response, so it cannot send progress, sampling or elicitation requests. A JSON-RPC batch gets `400`, and a message of more than 4 MiB `413`.
+- **Messages.** The server keeps no session and answers every message with one JSON response, so it cannot send progress, sampling or elicitation requests. A JSON-RPC batch gets `400`, and a message of more than 4 MiB or 100,000 array elements `413`.
 - **Errors.** A failed run is an error of the tool, with the text described under [Errors, logging and usage](#errors-logging-and-usage). A run that ends with deferred tool calls, such as a tool that needs approval, fails too (`Not Implemented` by default).
 
 ## Model providers
@@ -375,6 +375,7 @@ Both are forms of one type, `StreamConfig`, whose `Adapter` is an `agui.Config` 
 | OnRunEnd          | `func(Deps, *ai.RunInfo, error)`          | Called once when the run has ended, before `OnClose`, with what the run consumed.                            | `nil`                                  |
 | Adapter           | `agui.Config` or `vercel.Config`          | Settings of the protocol: its version, the request limits and the sanitization of the history of the client. | the zero value                         |
 | MaxIDBytes        | `int`                                     | Limits each ID that the client chooses: `threadId` and `runId` of AG-UI, the chat `id` of Vercel AI.         | `256`                                  |
+| MaxArrayElements  | `int`                                     | Limits the elements that the arrays of the body have in total: messages, their parts, lists in tool results. | `100_000`                              |
 | Timeout           | `time.Duration`                           | Ends a run that takes longer.                                                                                | `0` (no timeout)                       |
 | WriteTimeout      | `time.Duration`                           | Closes the connection of a client that has not taken a write for that long. A negative value turns it off.   | `5 * time.Second`                      |
 | HeartbeatInterval | `time.Duration`                           | Interval of the comment lines that keep a stream open and reveal a client that left.                         | `5 * time.Second`                      |
@@ -460,7 +461,7 @@ app.Post("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[Deps]{Deps: d
 |:-------|:----------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `405`  | The method is not `POST`.                                                                                                                                 |
 | `415`  | The content type is not `application/json`, or the body has a `Content-Encoding` other than `identity`: bodies are not decompressed.                      |
-| `413`  | The body is larger than `MaxRequestBytes`, 10 MiB by default.                                                                                             |
+| `413`  | The body is larger than `MaxRequestBytes`, 10 MiB by default, or its arrays have more than `MaxArrayElements` elements in total, 100,000 by default.      |
 | `400`  | The body does not decode into the request of the protocol, or a `Run` request has no `prompt`, or a blank `prompt` or `conversation_id`.                  |
 | `400`  | An ID that the client chose is longer than `MaxIDBytes`, 256 by default.                                                                                  |
 | `400`  | The adapter rejects the messages or tools of the request, such as a tool without a name or a Vercel AI request without a chat `id`. The message says why. |
