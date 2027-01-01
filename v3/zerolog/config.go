@@ -1,6 +1,7 @@
 package zerolog
 
 import (
+	"io"
 	"os"
 	"time"
 
@@ -368,16 +369,47 @@ func copyRequestLine(fc fiber.Ctx, fields []string) []string {
 // as reading it buffers all of it. fc.Body() would also decode it and can set the status.
 func requestBody(fc fiber.Ctx) []byte {
 	req := fc.Request()
-	if req.IsBodyStream() || req.Header.ContentLength() > fc.App().Config().BodyLimit {
+	if bodyStreamed(req) || req.Header.ContentLength() > fc.App().Config().BodyLimit {
 		return nil
 	}
 
 	return fc.BodyRaw()
 }
 
+// bodyStreamed reports whether the body is a stream, or a form that was read off one:
+// Body would write that form back into memory, files included.
+func bodyStreamed(req *fasthttp.Request) bool {
+	if req.IsBodyStream() {
+		return true
+	}
+
+	// A limit of one byte parses nothing. It returns a form that was parsed on demand,
+	// but neither one that fasthttp parsed along with the request nor one still unparsed.
+	_, err := req.MultipartFormWithLimit(1)
+	return err == nil && !bodyHeld(req)
+}
+
+// bodyHeld reports whether the request has more than a parsed form left of its body:
+// the bytes of a body are written at once, a form in parts.
+func bodyHeld(req *fasthttp.Request) bool {
+	return req.BodyWriteTo(new(oneWrite)) == nil
+}
+
+// oneWrite refuses every write after the first.
+type oneWrite bool
+
+func (w *oneWrite) Write(p []byte) (int, error) {
+	if *w {
+		return 0, io.ErrShortWrite
+	}
+	*w = true
+
+	return len(p), nil
+}
+
 // bytesReceived is the announced Content-Length, as in Fiber's logger, so no stream or timed-out body is read.
 func bytesReceived(fc fiber.Ctx, announced int, timedOut bool) int {
-	if announced > 0 || timedOut || fc.Request().IsBodyStream() {
+	if announced > 0 || timedOut || bodyStreamed(fc.Request()) {
 		return max(announced, 0)
 	}
 

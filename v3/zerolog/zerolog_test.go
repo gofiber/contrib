@@ -989,6 +989,61 @@ func Test_StreamedMultipartForm_NotMarshaled(t *testing.T) {
 	assert.Equal(t, "", logs[FieldBody])
 }
 
+// A form that a handler read is logged like any other body, unless it came off a stream and is all that is left of it.
+func Test_ParsedMultipartForm(t *testing.T) {
+	t.Parallel()
+
+	const form = "--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--b--\r\n"
+
+	for _, tc := range []struct {
+		name              string
+		streamed, chunked bool
+		body              string
+		received          int
+	}{
+		{name: "parsed by fasthttp", body: form, received: len(form)},
+		{name: "chunked", chunked: true, body: form, received: len(form)},
+		{name: "streamed", streamed: true, received: len(form)},
+		{name: "streamed and chunked", streamed: true, chunked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+
+			app := fiber.New()
+			app.Use(New(Config{Logger: &logger, Fields: []string{FieldBytesReceived, FieldBody, FieldResBody}}))
+			app.Post("/", func(c fiber.Ctx) error {
+				value := c.FormValue("field")
+				c.Request().Header.SetContentType(fiber.MIMETextPlain)
+				return c.SendString(value)
+			})
+			// The app that reads the request need not be the one the logger is in.
+			front := fiber.New(fiber.Config{StreamRequestBody: tc.streamed})
+			front.Use(func(c fiber.Ctx) error {
+				app.Handler()(c.RequestCtx())
+				return nil
+			})
+
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form))
+			req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=b")
+			if tc.chunked {
+				req.ContentLength = -1
+				req.TransferEncoding = []string{"chunked"}
+			}
+			_, err := front.Test(req)
+			assert.NoError(t, err)
+
+			var logs map[string]any
+			assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+			assert.EqualValues(t, tc.received, logs[FieldBytesReceived])
+			assert.Equal(t, tc.body, logs[FieldBody])
+			assert.Equal(t, "value", logs[FieldResBody])
+		})
+	}
+}
+
 func Test_StreamedResponse_NotBuffered(t *testing.T) {
 	t.Parallel()
 
