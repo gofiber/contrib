@@ -30,7 +30,7 @@ type Config struct {
 	// It may be used to define a custom PASETO error.
 	//
 	// The default sends a fixed text for the errors of this package, the message
-	// of a *fiber.Error, and the text below for any other error.
+	// but not the code of a *fiber.Error, and the text below for any other error.
 	//
 	// Optional. Default: 401 Invalid or expired PASETO
 	ErrorHandler fiber.ErrorHandler
