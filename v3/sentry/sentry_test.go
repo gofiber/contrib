@@ -520,3 +520,56 @@ func Test_Sentry_CutsPanicText(t *testing.T) {
 		}
 	}
 }
+
+// brokenError panics in its own Error method without a cause, or when it is a nil pointer.
+type brokenError struct{ cause error }
+
+func (e *brokenError) Error() string { return e.cause.Error() }
+
+func Test_Sentry_ErrorWhoseMethodsPanic(t *testing.T) {
+	var event *sentry.Event
+	var hint *sentry.EventHint
+	require.NoError(t, sentry.Init(sentry.ClientOptions{
+		BeforeSend: func(e *sentry.Event, h *sentry.EventHint) *sentry.Event {
+			event, hint = e, h
+			return nil
+		},
+	}))
+
+	broken := (*brokenError)(nil)
+	for value, want := range map[error]string{
+		broken:                         "*sentry.brokenError: <nil>",
+		fmt.Errorf("load: %w", broken): "*fmt.wrapError: load: <nil>",
+		&brokenError{}:                 "*sentry.brokenError: " + fmt.Sprint(&brokenError{}),
+	} {
+		for _, repanic := range []bool{false, true} {
+			var raised any
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				defer func() { raised = recover() }()
+				return c.Next()
+			}, New(Config{Repanic: repanic}))
+			app.Get("/", func(fiber.Ctx) error { panic(value) })
+
+			event = nil
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+			require.NoError(t, err)
+			if repanic {
+				require.IsType(t, errors.New(""), raised, "a recover in front reads it")
+				require.EqualError(t, raised.(error), want)
+			} else {
+				require.Nil(t, raised)
+				require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+			}
+
+			require.NotNil(t, event)
+			require.Len(t, event.Exception, 1)
+			exception := event.Exception[0]
+			require.Equal(t, sentry.LevelFatal, event.Level)
+			require.Equal(t, want, exception.Type+": "+exception.Value)
+			frames := exception.Stacktrace.Frames
+			require.Contains(t, frames[len(frames)-1].Function, t.Name(), "the trace ends in the handler")
+			require.True(t, hint.RecoveredException == any(value), "the hint holds the original value")
+		}
+	}
+}

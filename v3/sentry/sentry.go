@@ -2,6 +2,8 @@ package sentry
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/getsentry/sentry-go"
 	"github.com/gofiber/fiber/v3"
@@ -38,19 +40,16 @@ func New(config ...Config) fiber.Handler {
 
 		// Catch panics
 		defer func() {
-			if err := recover(); err != nil {
+			if recovered := recover(); recovered != nil {
 				hub.Scope().AddEventProcessor(copyPanicText)
-				eventID := hub.RecoverWithContext(
-					context.WithValue(context.Background(), sentry.RequestContextKey, c),
-					err,
-				)
+				eventID, value := capturePanic(context.WithValue(context.Background(), sentry.RequestContextKey, c), hub, recovered)
 
 				if eventID != nil && cfg.WaitForDelivery {
 					hub.Flush(cfg.Timeout)
 				}
 
 				if cfg.Repanic {
-					panic(err)
+					panic(value)
 				}
 
 				// The request failed: let the ErrorHandler answer it instead of sending a 200.
@@ -111,6 +110,37 @@ func (c *bodylessCtx) Context() context.Context {
 		return context.Background()
 	}
 	return user
+}
+
+// capturePanic reports a recovered panic, as hub.RecoverWithContext does, and returns the value to raise again. Reading
+// an error, or one that it wraps, may panic as well, as it does for a nil pointer. The event then has the type of the
+// error and what fmt prints for it, and an error with this text is raised, since a recover in front reads it, too.
+func capturePanic(ctx context.Context, hub *sentry.Hub, value any) (*sentry.EventID, any) {
+	client, hint := hub.Client(), &sentry.EventHint{Context: ctx, RecoveredException: value}
+	err, ok := value.(error)
+	if !ok {
+		return client.RecoverWithContext(ctx, value, hint, hub.Scope()), value
+	}
+
+	event := errorEvent(client, err)
+	if event == nil {
+		exception := sentry.Exception{
+			Type:       fmt.Sprintf("%T", err),
+			Value:      fmt.Sprint(err),
+			Stacktrace: sentry.NewStacktrace(),
+		}
+		value = errors.New(exception.Type + ": " + exception.Value)
+		event = sentry.NewEvent()
+		event.Level = sentry.LevelFatal
+		event.Exception = []sentry.Exception{exception}
+	}
+	return client.CaptureEvent(event, hint, hub.Scope()), value
+}
+
+// errorEvent returns the event sentry-go makes of err, or nil if a method of err panics.
+func errorEvent(client *sentry.Client, err error) *sentry.Event {
+	defer func() { _ = recover() }()
+	return client.EventFromException(err, sentry.LevelFatal)
 }
 
 // copyPanicText cuts the event's text and copies it off a panic value that may alias request buffers.
