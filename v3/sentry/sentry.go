@@ -2,7 +2,6 @@ package sentry
 
 import (
 	"context"
-	"strings"
 
 	"github.com/getsentry/sentry-go"
 	"github.com/gofiber/fiber/v3"
@@ -13,6 +12,10 @@ import (
 
 // maxRequestBodyBytes mirrors sentry-go's httputils.MaxBodyBytes; keep the two in step.
 const maxRequestBodyBytes = 10 * 1024
+
+// maxPanicTextBytes limits each text in the event of a recovered panic, which can quote the whole request: sentry-go
+// bounds its queues by the number of events, not by their size.
+const maxPanicTextBytes = 4096
 
 // New creates a new middleware handler
 func New(config ...Config) fiber.Handler {
@@ -110,13 +113,17 @@ func (c *bodylessCtx) Context() context.Context {
 	return user
 }
 
-// copyPanicText copies the event's text off a panic value that may alias request buffers.
+// copyPanicText cuts the event's text and copies it off a panic value that may alias request buffers.
 func copyPanicText(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
-	event.Message = strings.Clone(event.Message)
+	event.Message = copyText(event.Message)
 	for i := range event.Exception {
-		event.Exception[i].Value = strings.Clone(event.Exception[i].Value)
+		event.Exception[i].Value = copyText(event.Exception[i].Value)
 	}
 	return event
+}
+
+func copyText(text string) string {
+	return utils.CopyString(text[:min(len(text), maxPanicTextBytes)])
 }
 
 // MustGetHubFromContext returns the Sentry hub from context.

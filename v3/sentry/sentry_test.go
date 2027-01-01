@@ -497,3 +497,26 @@ func Test_Sentry_HubOutlivesRequest(t *testing.T) {
 	require.Equal(t, `{"path":"/first"}`, event.Request.Data)
 	require.Nil(t, value)
 }
+
+func Test_Sentry_CutsPanicText(t *testing.T) {
+	events := captureEvents(t)
+	long := strings.Repeat("a", 2*maxPanicTextBytes)
+
+	for _, value := range []any{long, fmt.Errorf("%s: %w", long, errors.New(long))} {
+		app := fiber.New()
+		app.Use(New())
+		app.Get("/", func(fiber.Ctx) error { panic(value) })
+		_, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+		require.NoError(t, err)
+
+		event := <-events
+		texts := []string{event.Message}
+		if _, ok := value.(error); ok {
+			require.Len(t, event.Exception, 2)
+			texts = []string{event.Exception[0].Value, event.Exception[1].Value}
+		}
+		for _, text := range texts {
+			require.Equal(t, long[:maxPanicTextBytes], text)
+		}
+	}
+}
