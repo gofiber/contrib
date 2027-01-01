@@ -585,7 +585,7 @@ A ticket that comes with a session is validated as well. If its client or groups
 
 A session begun by one middleware is valid for all that share its store, whatever else they require of a ticket. Give a stricter one its own store, for example one with `RequireAES`, `CheckTicket` or another `KeytabPrincipal`.
 
-Shared caches do not keep the response to a request with an `Authorization` header unless told to, but the requests of a session have none. Send `Cache-Control: private` or `no-store` with whatever is meant for one client.
+Shared caches do not keep the response to a request with an `Authorization` header unless told to, but the requests of a session have none. The middleware therefore adds `Cache-Control: private` and `Vary: Cookie` to the responses. A cache between the middleware and your handler only sees the `Vary`. If it ignores that, or if your handler replaces all headers as Fiber's `proxy` does, the session's cookie has to be part of its key.
 
 What the manager writes is replayed selectively. **Headers** — `Set-Cookie` included — reach the Fiber response once `New` has stored the session. The **body and status do not**, ever: they belong to the handler the request is being authenticated for. When `New` fails, the headers are dropped too, so a cookie never advertises a session that was not stored.
 

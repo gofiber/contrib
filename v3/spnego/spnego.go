@@ -211,7 +211,7 @@ func (a *acceptor) authenticate(ctx fiber.Ctx, kt *keytab.Keytab, lost *fault) (
 		if !v.forbidden { // a forbidden client may be waiting for the answer
 			v.header = ""
 		}
-		return verdict{identity: session, header: v.header}, nil
+		return verdict{identity: session, header: v.header, resumed: true}, nil
 	}
 	switch {
 	case session != nil && agree(session, v.identity):
@@ -335,6 +335,9 @@ func New(cfg Config) (fiber.Handler, error) {
 			// Before ctx.Next, so the hook is not ordered behind the whole chain.
 			if cfg.OnSuccess != nil {
 				cfg.OnSuccess(ctx, result.identity)
+			}
+			if result.resumed {
+				return keepPrivate(ctx)
 			}
 			return ctx.Next()
 		}
