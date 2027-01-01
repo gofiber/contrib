@@ -61,6 +61,14 @@ func New(config ...Config) fiber.Handler {
 	// from are collected here and compared then.
 	urlKeys := urlParams(cfg.Extractor)
 
+	if len(config) > 0 && config[0].ErrorHandler != nil {
+		// Unlike the default one, a handler of the caller's may go on with the
+		// chain, where another credential can earn the response.
+		errorHandler = func(c fiber.Ctx, err error) error {
+			return keepPrivate(c, urlKeys, func(c fiber.Ctx) error { return cfg.ErrorHandler(c, err) })
+		}
+	}
+
 	reject := func(c fiber.Ctx, err error) error {
 		// Read before the handler runs: whatever is on the response now came
 		// from a middleware that ran earlier, and anything the handler adds is
@@ -80,7 +88,9 @@ func New(config ...Config) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		// Filter request to skip middleware
 		if next != nil && next(c) {
-			return c.Next()
+			// Something else may have authenticated the request, and a token
+			// in its URL is there all the same.
+			return keepPrivate(c, urlKeys, fiber.Ctx.Next)
 		}
 
 		auth, err := extract(c)
@@ -261,49 +271,55 @@ func timedOut(c fiber.Ctx) bool {
 }
 
 // setPrivate merges the directive into whatever policy the response carries.
+// Set leaves a single line, so it has to hold what all of them said.
 func setPrivate(c fiber.Ctx) {
-	existing := string(c.Response().Header.Peek(fiber.HeaderCacheControl))
+	existing := c.Response().Header.PeekAll(fiber.HeaderCacheControl)
 	c.Set(fiber.HeaderCacheControl, privateCacheControl(existing))
 }
 
-// privateCacheControl returns value with any directive that would let a shared
-// cache store the response replaced by one that would not. A policy the handler
-// set is otherwise kept: only "public" is dropped, and "private" is added only
-// when nothing already keeps the response out of shared caches.
-func privateCacheControl(value string) string {
-	if value == "" {
-		return "private"
-	}
-
-	directives, wellFormed := splitCacheControl(value)
-	if !wellFormed {
+// privateCacheControl returns the lines of a Cache-Control header as one value,
+// with any directive that would let a shared cache store the response replaced
+// by one that would not. A policy the handler set is otherwise kept: only
+// "public" is dropped, and "private" is added only when nothing already keeps
+// the response out of shared caches.
+func privateCacheControl(lines [][]byte) string {
+	var directives []string
+	for _, line := range lines {
 		// An unterminated quoted string swallows everything after it, so
 		// appending "private" to one would produce a policy that does not
 		// contain the directive at all. There is nothing to merge into: a
-		// policy no cache can parse is replaced rather than extended.
-		return "private"
+		// line no cache can parse is replaced rather than extended.
+		if parsed, wellFormed := splitCacheControl(string(line)); wellFormed {
+			directives = append(directives, parsed...)
+		}
 	}
 	kept := directives[:0]
-	private := false
+	var private, noStore, mustUnderstand bool
 	for _, directive := range directives {
-		name := directive
-		if i := strings.IndexByte(name, '='); i >= 0 {
-			name = name[:i]
-		}
+		// RFC 9111 Section 5.2.3: a recipient ignores a directive carrying
+		// an argument the directive is not defined to take, and Section
+		// 5.2.2.7's field-scoped "private" leaves the body storable by a
+		// shared cache either way. Only the bare forms settle it.
+		name, _, hasArgument := strings.Cut(directive, "=")
 		switch strings.ToLower(strings.TrimSpace(name)) {
 		case "public":
 			// Contradicts what this response needs; drop it.
 			continue
-		case "no-store", "private":
-			// RFC 9111 Section 5.2.3: a recipient ignores a directive carrying
-			// an argument the directive is not defined to take, and Section
-			// 5.2.2.7's field-scoped "private" leaves the body storable by a
-			// shared cache either way. Only the bare forms settle it.
-			private = private || !strings.Contains(directive, "=")
+		case "private":
+			if private && !hasArgument {
+				// There already, from before the handler ran.
+				continue
+			}
+			private = private || !hasArgument
+		case "no-store":
+			noStore = noStore || !hasArgument
+		case "must-understand":
+			// Section 5.2.2.3: a cache that implements it ignores "no-store".
+			mustUnderstand = true
 		}
 		kept = append(kept, directive)
 	}
-	if !private {
+	if !private && (!noStore || mustUnderstand) {
 		kept = append(kept, "private")
 	}
 

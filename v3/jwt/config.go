@@ -29,6 +29,7 @@ var (
 // Config defines the config for JWT middleware
 type Config struct {
 	// Next defines a function to skip this middleware when returned true.
+	// The response is still marked private if the URL carries a token.
 	//
 	// Optional. Default: nil
 	Next func(fiber.Ctx) bool

@@ -580,6 +580,27 @@ func TestChallengeJoinsAnEarlierMiddlewares(t *testing.T) {
 		resp.Header.Get(fiber.HeaderWWWAuthenticate))
 }
 
+// TestChallengeJoinsEveryEarlierLine is the same with two challenges on lines of
+// their own.
+func TestChallengeJoinsEveryEarlierLine(t *testing.T) {
+	t.Parallel()
+
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Res().Add(fiber.HeaderWWWAuthenticate, `Basic realm="other"`)
+		c.Res().Add(fiber.HeaderWWWAuthenticate, "Negotiate")
+		return c.Next()
+	})
+	app.Use(jwtware.New(jwtware.Config{
+		SigningKey: jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
+		Extractor:  extractors.FromAuthHeader("JWT"),
+	}))
+
+	resp := doGet(t, app, "JWT not-a-jwt")
+	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+	require.Equal(t, `Basic realm="other", Negotiate, JWT realm="Restricted"`, resp.Header.Get(fiber.HeaderWWWAuthenticate))
+}
+
 // TestQueryTokenIsPrivateOverPublicPolicy covers a handler that would otherwise
 // let a shared cache store a response whose URL carries the token.
 func TestQueryTokenIsPrivateOverPublicPolicy(t *testing.T) {
@@ -592,6 +613,7 @@ func TestQueryTokenIsPrivateOverPublicPolicy(t *testing.T) {
 	}{
 		{name: "public is replaced", policy: "public, max-age=60", expected: "max-age=60, private"},
 		{name: "no-store is enough", policy: "no-store", expected: "no-store"},
+		{name: "no-store that must-understand lifts is not", policy: "must-understand, no-store", expected: "must-understand, no-store, private"},
 		{name: "private is enough", policy: "private, max-age=60", expected: "private, max-age=60"},
 		{name: "field-scoped private is not", policy: `private="x-user", max-age=60`, expected: `private="x-user", max-age=60, private`},
 		{name: "unrelated policy is kept", policy: "max-age=60", expected: "max-age=60, private"},
@@ -616,6 +638,31 @@ func TestQueryTokenIsPrivateOverPublicPolicy(t *testing.T) {
 			require.Equal(t, fiber.StatusOK, resp.StatusCode)
 			require.Equal(t, test.expected, resp.Header.Get(fiber.HeaderCacheControl))
 		})
+	}
+}
+
+// TestQueryTokenKeepsEveryPolicyLine covers a policy on more than one line. The
+// one of a net/http handler always is: Fiber adds its lines after the one that
+// is there already.
+func TestQueryTokenKeepsEveryPolicyLine(t *testing.T) {
+	t.Parallel()
+
+	for expected, lines := range map[string][]string{
+		"private, no-store":   {"no-store"},
+		"private, max-age=60": {`ext="unterminated`, "public", "private, max-age=60"},
+	} {
+		app := fiber.New()
+		app.Use(jwtware.New(jwtware.Config{
+			SigningKey: jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
+			Extractor:  extractors.FromQuery("token"),
+		}))
+		app.Get("/ok", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header()[fiber.HeaderCacheControl] = lines
+		})
+
+		resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/ok?token="+hamac[0].Token, nil))
+		require.NoError(t, err)
+		require.Equal(t, []string{expected}, resp.Header.Values(fiber.HeaderCacheControl))
 	}
 }
 
@@ -693,6 +740,40 @@ func TestUnselectedURLCredentialIsPrivate(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "alice", string(body), "the cookie is what authenticated")
 	require.Equal(t, "private", resp.Header.Get(fiber.HeaderCacheControl))
+}
+
+// TestUnverifiedURLCredentialIsPrivate covers a chain that goes on although this
+// middleware accepted no token. Another credential may earn the response, and a
+// cache still files it under the URL.
+func TestUnverifiedURLCredentialIsPrivate(t *testing.T) {
+	t.Parallel()
+
+	for name, cfg := range map[string]jwtware.Config{
+		"resumed by ErrorHandler": {ErrorHandler: func(c fiber.Ctx, _ error) error { return c.Next() }},
+		"skipped by Next":         {Next: func(fiber.Ctx) bool { return true }},
+	} {
+		cfg.SigningKey = jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)}
+		cfg.Extractor = extractors.FromQuery("token")
+
+		app := fiber.New()
+		app.Use(jwtware.New(cfg))
+		app.Get("/ok", func(c fiber.Ctx) error {
+			err := c.SendString(c.GetRespHeader(fiber.HeaderCacheControl))
+			c.Set(fiber.HeaderCacheControl, "public, max-age=60")
+			return err
+		})
+
+		for target, expected := range map[string][]string{
+			"/ok?token=not-a-jwt": {"private", "max-age=60, private"},
+			"/ok":                 {"", "public, max-age=60"},
+		} {
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, target, nil))
+			require.NoError(t, err)
+			seen, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, expected, []string{string(seen), resp.Header.Get(fiber.HeaderCacheControl)}, "%s, %s", name, target)
+		}
+	}
 }
 
 // TestPrivateIsSetBeforeTheHandlerRuns pins the ordering the directive depends

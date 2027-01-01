@@ -202,10 +202,12 @@ For an overview and additional examples, see the Fiber Extractors guide:
 
   What decides this is whether the URL carries a credential, not which extractor
   supplied the one that authenticated: a chain that preferred a cookie still
-  answered a request whose URL a cache would key on. A request whose URL holds
-  nothing is untouched, including one to a chain that could have read the query
-  but found it absent or empty - `?token=` names the parameter without carrying
-  a credential, and the extractors read it as no credential too.
+  answered a request whose URL a cache would key on. The same goes for a request
+  that `Next` skips, or that your `ErrorHandler` passes on with `c.Next()`. A
+  request whose URL holds nothing is untouched, including one to a chain that
+  could have read the query but found it absent or empty - `?token=` names the
+  parameter without carrying a credential, and the extractors read it as no
+  credential too.
 
   The directive is set before the handler runs and checked again after it. A
   request Fiber's `timeout` middleware answered gets only the first: its

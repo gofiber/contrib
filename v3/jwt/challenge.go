@@ -1,6 +1,7 @@
 package jwtware
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -173,7 +174,7 @@ func (ch *challenge) apply(c fiber.Ctx, handlerErr, cause error, inherited chall
 	}
 
 	// Who put a challenge there decides what happens to it.
-	switch existing := string(c.Response().Header.Peek(header)); {
+	switch existing := fieldValue(c, header); {
 	case existing == "":
 		c.Set(header, values[describe(cause)])
 	case existing == inherited.get(header):
@@ -195,14 +196,20 @@ type challengeHeaders struct {
 	proxyAuthenticate string
 }
 
-// inheritedChallenges reads them off the response. Peeking an absent header
-// yields an empty slice, which converts to "" without allocating, so the usual
-// rejection - nothing there to inherit - stays allocation free.
+// inheritedChallenges reads them off the response. An absent header yields ""
+// without allocating, so the usual rejection - nothing there to inherit - stays
+// allocation free.
 func inheritedChallenges(c fiber.Ctx) challengeHeaders {
 	return challengeHeaders{
-		wwwAuthenticate:   string(c.Response().Header.Peek(fiber.HeaderWWWAuthenticate)),
-		proxyAuthenticate: string(c.Response().Header.Peek(fiber.HeaderProxyAuthenticate)),
+		wwwAuthenticate:   fieldValue(c, fiber.HeaderWWWAuthenticate),
+		proxyAuthenticate: fieldValue(c, fiber.HeaderProxyAuthenticate),
 	}
+}
+
+// fieldValue returns the lines of a response header as the one list they amount
+// to (RFC 9110 Section 5.3). Set leaves a single line, so it has to hold them all.
+func fieldValue(c fiber.Ctx, header string) string {
+	return string(bytes.Join(c.Response().Header.PeekAll(header), []byte(", ")))
 }
 
 // get returns the one belonging to the named header.
