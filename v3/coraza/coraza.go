@@ -82,6 +82,7 @@ var ConfigDefault = Config{
 }
 
 // MiddlewareConfig customizes how Engine middleware behaves for a specific mount.
+// A field left nil is taken from the Engine's Config.
 type MiddlewareConfig struct {
 	// Next bypasses WAF inspection when it returns true.
 	Next func(fiber.Ctx) bool
@@ -177,11 +178,7 @@ func New(config ...Config) fiber.Handler {
 		panic(err)
 	}
 
-	return engine.Middleware(MiddlewareConfig{
-		Next:         cfg.Next,
-		BlockHandler: cfg.BlockHandler,
-		ErrorHandler: cfg.ErrorHandler,
-	})
+	return engine.Middleware()
 }
 
 // NewEngine creates and initializes an Engine with the provided configuration.
@@ -256,12 +253,13 @@ func (e *Engine) Metrics() MetricsCollector {
 
 // Middleware creates a Fiber middleware handler backed by the Engine's WAF instance.
 func (e *Engine) Middleware(config ...MiddlewareConfig) fiber.Handler {
-	mwCfg := MiddlewareConfig{}
+	mount := MiddlewareConfig{}
 	if len(config) > 0 {
-		mwCfg = config[0]
+		mount = config[0]
 	}
 
 	return func(c fiber.Ctx) error {
+		mwCfg := e.withConfigCallbacks(mount)
 		if mwCfg.Next != nil && mwCfg.Next(c) {
 			return c.Next()
 		}
@@ -339,6 +337,23 @@ func (e *Engine) Middleware(config ...MiddlewareConfig) fiber.Handler {
 
 		return c.Next()
 	}
+}
+
+// withConfigCallbacks fills the callbacks a mount leaves nil from the active Config, which Init can replace.
+func (e *Engine) withConfigCallbacks(mwCfg MiddlewareConfig) MiddlewareConfig {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if mwCfg.Next == nil {
+		mwCfg.Next = e.activeCfg.Next
+	}
+	if mwCfg.BlockHandler == nil {
+		mwCfg.BlockHandler = e.activeCfg.BlockHandler
+	}
+	if mwCfg.ErrorHandler == nil {
+		mwCfg.ErrorHandler = e.activeCfg.ErrorHandler
+	}
+	return mwCfg
 }
 
 func (e *Engine) inspectRequest(

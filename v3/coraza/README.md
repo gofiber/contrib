@@ -104,6 +104,9 @@ app.Use(engine.Middleware(coraza.MiddlewareConfig{
 }))
 ```
 
+`Next`, `BlockHandler` and `ErrorHandler` that a mount leaves `nil` are taken from the engine's `Config`.
+To inspect every request on a mount although the `Config` has a `Next`, give it one that returns `false`.
+
 For production deployments, avoid returning rule identifiers or detailed match data to clients.
 Prefer a generic error body and log the matched rule metadata server-side when needed.
 

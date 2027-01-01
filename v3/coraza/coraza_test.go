@@ -1274,6 +1274,47 @@ func TestMiddlewareConfigCustomErrorHandler(t *testing.T) {
 	}
 }
 
+func TestEngineMiddlewareTakesCallbacksAMountLeavesNilFromTheConfig(t *testing.T) {
+	blockWith := func(status int) BlockHandler {
+		return func(c fiber.Ctx, _ InterruptionDetails) error { return c.SendStatus(status) }
+	}
+	engine := newEngine(nil)
+	plain := newInstanceApp(engine, MiddlewareConfig{})
+	own := newInstanceApp(engine, MiddlewareConfig{BlockHandler: blockWith(http.StatusTeapot)})
+	path := writeRuleFile(t, t.TempDir(), "test.conf", `SecRuleEngine On
+SecRule ARGS:deny "@streq 1" "id:1001,phase:1,deny,status:403"`)
+
+	// Mounts follow a later Init.
+	for _, status := range []int{http.StatusLocked, http.StatusGone} {
+		if err := engine.Init(Config{
+			DirectivesFile: []string{path},
+			Next:           func(c fiber.Ctx) bool { return c.Query("skip") != "" },
+			BlockHandler:   blockWith(status),
+			ErrorHandler:   func(c fiber.Ctx, _ MiddlewareError) error { return c.SendStatus(status) },
+		}); err != nil {
+			t.Fatalf("expected init to succeed, got %v", err)
+		}
+		for _, tc := range []struct {
+			app    *fiber.App
+			target string
+			want   int
+		}{
+			{plain, "/?deny=1", status},
+			{plain, "/%", status},
+			{plain, "/?deny=1&skip=1", http.StatusOK},
+			{own, "/?deny=1", http.StatusTeapot},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.URL.Opaque = tc.target
+			resp := performRequest(t, tc.app, req)
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Fatalf("%s: expected status %d, got %d", tc.target, tc.want, resp.StatusCode)
+			}
+		}
+	}
+}
+
 func TestEngineReportIncludesLifecycleSnapshot(t *testing.T) {
 	engine, err := newTestEngine(t)
 	if err != nil {
