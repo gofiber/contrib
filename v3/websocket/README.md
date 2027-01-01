@@ -215,9 +215,12 @@ at the upgrade, once per connection, so share a large one through a pointer. Oth
 are kept as stored, so request strings such a value holds must be copied first (or
 taken from Fiber's getters with `Immutable` set), and objects middleware recycles
 after `c.Next()`, such as the session from `session.FromContext`, must not be passed
-through `Locals`: the connection outlives the request. A name the request repeats
-resolves to the occurrence `c.Query`, `c.Cookies` and `c.Get` return, so the handler
-sees the value middleware in front of the upgrade checked.
+through `Locals`: the connection outlives the request.
+
+`Params`, `Query`, `Cookies` and `Headers` answer as `c.Params`, `c.Query`, `c.Cookies`
+and `c.Get` do, so the handler sees the value middleware in front of the upgrade checked.
+`Headers("Cookie")` is the first `Cookie` line as sent, while `Cookies` reads all of them:
+hand a value over through `Locals` rather than check it with one and use the other.
 
 ```go
 app := fiber.New()
