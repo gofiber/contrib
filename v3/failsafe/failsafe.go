@@ -162,7 +162,9 @@ func run(ctx context.Context, executor failsafego.Executor[any], fn func() (any,
 
 // countPanic records a request whose handler panicked as a failure, which a policy does not do:
 // it only frees the permit. Like other outcomes, a panic does not count if the breaker has left
-// the state that admitted the request.
+// the state that admitted the request. If it has come back to that state, a late one does count:
+// failsafe-go tells the two apart, but does not show it. Catching the panic to have failsafe-go
+// count it would cost the handler's part of the stack trace that recover prints.
 func countPanic(cfg *Config, admitted circuitbreaker.State) {
 	if cfg.AdaptiveThrottler != nil {
 		cfg.AdaptiveThrottler.RecordFailure()
