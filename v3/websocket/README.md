@@ -171,10 +171,12 @@ push-only handlers are unaffected, and frames are never reordered. With 5-byte f
 
 To own the connection the upgrade runs through the library's `net/http` `Upgrader` on a
 fasthttp-backed hijack. fasthttp still sends the 101, so middleware running after `c.Next()`
-sees the status and headers and can add its own, and `Sec-WebSocket-Key` is validated as
-RFC 6455 requires. `c.NetConn()` returns the middleware's connection; its `UnsafeConn()`
-is the socket underneath. `Close` sends what is pending, waiting at most 100 ms for a peer
-that is not reading, and interrupts a write stalled on that peer.
+sees the status and headers and can add its own. If it replaces the status, the client is
+refused: the handler does not run, and the connection is closed after the response.
+`Sec-WebSocket-Key` is validated as RFC 6455 requires. `c.NetConn()` returns the middleware's
+connection; its `UnsafeConn()` is the socket underneath. `Close` sends what is pending,
+waiting at most 100 ms for a peer that is not reading, and interrupts a write stalled on
+that peer.
 
 ## Note with cache middleware
 

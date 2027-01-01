@@ -470,6 +470,12 @@ func upgrade(c fiber.Ctx, upgrader *websocket.Upgrader, conn *Conn, cfg *Config,
 		_ = netConn.SetWriteDeadline(time.Now().Add(cfg.HandshakeTimeout))
 	}
 	fctx.Hijack(func(netConn net.Conn) {
+		// fasthttp calls this whatever response it sent. One that is not the 101,
+		// because middleware replaced it, refused the client.
+		if fctx.Response.StatusCode() != fiber.StatusSwitchingProtocols {
+			_ = netConn.Close()
+			return
+		}
 		cc.attach(netConn)
 		runHandler(conn, fconn, cfg.RecoverHandler, handler)
 	})

@@ -1,11 +1,13 @@
 package websocket
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"sync"
@@ -580,6 +582,26 @@ func handshakeRequestHeaders() [][2]string {
 	}
 }
 
+// dialRaw sends the handshake for /ws and what follows it in one write, and
+// returns the response with the reader that holds whatever came after it.
+func dialRaw(t *testing.T, addr string, behind ...byte) (*http.Response, *bufio.Reader) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	req := []byte("GET /ws HTTP/1.1\r\nHost: localhost\r\n")
+	for _, h := range handshakeRequestHeaders() {
+		req = fmt.Appendf(req, "%s: %s\r\n", h[0], h[1])
+	}
+	_, err = conn.Write(slices.Concat(req, []byte("\r\n"), behind))
+	require.NoError(t, err)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	return resp, br
+}
+
 func TestPipelinedEcho(t *testing.T) {
 	app := setupTestApp(Config{HandshakeTimeout: time.Second}, echoHandler)
 	defer app.Shutdown()
@@ -695,6 +717,39 @@ func TestUpgradeResponseIsVisibleAfterNext(t *testing.T) {
 	assert.Contains(t, resp.Header.Get(fiber.HeaderSetCookie), "session=s1")
 	assert.Equal(t, "Fiber", resp.Header.Get(fiber.HeaderServer))
 	assert.NotEmpty(t, resp.Header.Get(fiber.HeaderDate))
+}
+
+func TestHandlerDoesNotRunWhenMiddlewareReplacesThe101(t *testing.T) {
+	for name, tc := range map[string]struct {
+		after  fiber.Handler
+		status int
+	}{
+		"returned error": {func(fiber.Ctx) error { return fiber.ErrUnauthorized }, fiber.StatusUnauthorized},
+		"set status":     {func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusForbidden) }, fiber.StatusForbidden},
+		"response reset": {func(c fiber.Ctx) error { c.Response().Reset(); return nil }, fiber.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				if err := c.Next(); err != nil {
+					return err
+				}
+				return tc.after(c)
+			})
+			app.Get("/ws", New(func(c *Conn) {
+				defer c.Close()
+				_ = c.WriteMessage(TextMessage, []byte("welcome"))
+			}))
+
+			resp, br := dialRaw(t, listenTestApp(t, app))
+			assert.Equal(t, tc.status, resp.StatusCode)
+			_, err := io.Copy(io.Discard, resp.Body)
+			require.NoError(t, err)
+			rest, err := io.ReadAll(br) // to the end of the connection
+			require.NoError(t, err)
+			assert.Empty(t, rest, "the handler wrote to a client that was refused")
+		})
+	}
 }
 
 func TestConnNetConnExposesSocket(t *testing.T) {
