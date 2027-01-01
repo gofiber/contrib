@@ -95,6 +95,9 @@ func New(config ...Config) fiber.Handler {
 		// Shed load if the criteria's ShouldShed method returns true, and
 		// requests that ran out of time while waiting for the metric
 		if err != nil || cfg.Criteria.ShouldShed(metric) {
+			// The answer is about the load at this moment, so a cache must not serve it later
+			c.Set(fiber.HeaderCacheControl, "no-store")
+
 			// Call the custom OnShed function
 			if cfg.OnShed != nil {
 				return cfg.OnShed(c)

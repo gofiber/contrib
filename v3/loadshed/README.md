@@ -121,6 +121,8 @@ The LoadShed middleware in Fiber offers various configuration options to tailor 
 | Criteria | `LoadCriteria`             | Interface for defining load shedding criteria.          | `&CPULoadCriteria{...}` |
 | OnShed   | `func(c fiber.Ctx) error` | Function to be executed if a request should be declined. Its result is the answer: returning `nil` without writing to the response sends an empty 200. Return `c.Next()` to let the request through. | `nil`                   |
 
+A refused request carries `Cache-Control: no-store` unless the handler sets another value.
+
 ## LoadCriteria
 
 LoadCriteria is an interface in the LoadShed middleware that defines the criteria for determining when to shed load in the system. Different implementations of this interface can use various metrics and algorithms to decide when and how to shed incoming requests to maintain system performance.

@@ -264,6 +264,35 @@ func Test_Loadshed_CustomOnShedWithResponse(t *testing.T) {
 	assert.Equal(t, fiber.StatusTooManyRequests, resp.StatusCode)
 }
 
+type alwaysShed struct{}
+
+func (alwaysShed) Metric(context.Context) (float64, error) { return 1, nil }
+func (alwaysShed) ShouldShed(float64) bool                 { return true }
+
+// A refusal is about the load at that moment, so a cache must not serve it later.
+func Test_Loadshed_RefusalIsNotStored(t *testing.T) {
+	busy := func(c fiber.Ctx) error { return c.SendString("busy") }
+	for name, tc := range map[string]struct {
+		onShed fiber.Handler
+		want   string
+	}{
+		"default": {nil, "no-store"},
+		"OnShed":  {busy, "no-store"},
+		"OnShed with a value of its own": {func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderCacheControl, "max-age=1")
+			return busy(c)
+		}, "max-age=1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := fiber.New()
+			app.Use(New(Config{Criteria: alwaysShed{}, OnShed: tc.onShed}))
+			resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/", nil))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, resp.Header.Get(fiber.HeaderCacheControl))
+		})
+	}
+}
+
 func Test_Loadshed_CustomOnShedWithNilReturn(t *testing.T) {
 	app := fiber.New()
 
