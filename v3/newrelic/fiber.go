@@ -111,10 +111,11 @@ func New(cfg Config) fiber.Handler {
 		if request.UserValue(mark) != nil {
 			return c.Next()
 		}
+		skip := cfg.Next != nil && cfg.Next(c) // it may panic, so there is no mark yet
 		// Kept by a request that is skipped below: it is not recorded either when it is rerouted.
 		request.SetUserValue(mark, true)
 
-		if cfg.Next != nil && cfg.Next(c) {
+		if skip {
 			return c.Next()
 		}
 

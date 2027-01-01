@@ -897,7 +897,13 @@ func TestRestartedRouting(t *testing.T) {
 	app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, _ error) error { return restart(c) }})
 	app.Use(recoverer.New())
 	app.Use(New(Config{Application: nrApp, Next: func(fiber.Ctx) bool { return true }})) // decides for itself only
-	app.Use(New(Config{Application: nrApp, Next: func(c fiber.Ctx) bool { return c.Path() == "/skipped" }}))
+	app.Use(New(Config{Application: nrApp, Next: func(c fiber.Ctx) bool {
+		if c.Path() == "/next-panics" {
+			passes++
+			panic("failed")
+		}
+		return c.Path() == "/skipped"
+	}}))
 	app.Use(func(c fiber.Ctx) error {
 		passes++
 		if txn := FromContext(c); txn != nil {
@@ -920,6 +926,7 @@ func TestRestartedRouting(t *testing.T) {
 		// The ErrorHandler restarts these, after the first transaction has ended.
 		{target: "/fails", transactions: 2},
 		{target: "/panics", transactions: 2},
+		{target: "/next-panics", transactions: 1},                // none was started before
 		{target: "/refused", body: "too large", transactions: 1}, // recorded with its refusal
 	} {
 		passes = 0
