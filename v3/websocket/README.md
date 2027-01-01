@@ -176,7 +176,10 @@ refused: the handler does not run, and the connection is closed after the respon
 `Sec-WebSocket-Key` is validated as RFC 6455 requires. `c.NetConn()` returns the middleware's
 connection; its `UnsafeConn()` is the socket underneath. `Close` sends what is pending,
 waiting at most 100 ms for a peer that is not reading, and interrupts a write stalled on
-that peer.
+that peer. Reads fail after it, also for messages that had already arrived.
+
+A read error is final, so leave the read loop on any error but a JSON decode error: a loop
+that goes on ends in a panic, as with the library.
 
 ## Note with cache middleware
 

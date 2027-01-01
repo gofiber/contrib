@@ -795,6 +795,90 @@ func TestHandlerDoesNotRunWhenMiddlewareReplacesThe101(t *testing.T) {
 	}
 }
 
+// Frames can be in memory already when Close is called: behind the handshake,
+// or in the buffer the library reads ahead into.
+func TestReadsFailAfterClose(t *testing.T) {
+	text := clientFrame(TextMessage, []byte("text"))
+	ping, pong := clientFrame(PingMessage, nil), clientFrame(PongMessage, nil)
+	first, last := []byte{0x01, 0x80, 0, 0, 0, 0}, clientFrame(0, []byte("last")) // one message in two frames
+
+	onPong := func(c *Conn) { c.SetPongHandler(func(string) error { return c.Close() }) }
+	reads := map[string]func(c *Conn) ([]byte, error){
+		"ReadMessage": func(c *Conn) ([]byte, error) {
+			_, p, err := c.ReadMessage()
+			return p, err
+		},
+		"NextReader": func(c *Conn) ([]byte, error) {
+			_, r, err := c.NextReader()
+			if err != nil {
+				return nil, err
+			}
+			return io.ReadAll(r)
+		},
+		"JoinMessages": func(c *Conn) ([]byte, error) { return io.ReadAll(JoinMessages(c.Conn, "")) },
+	}
+	for _, tc := range []struct {
+		name   string
+		frames []byte
+		close  func(c *Conn)
+	}{
+		{"behind the handshake", text, func(c *Conn) { _ = c.Close() }},
+		{"read ahead", slices.Concat(text, text), func(c *Conn) {
+			_, _, _ = c.ReadMessage()
+			_ = c.Close()
+		}},
+		{"message behind a handler's Close", slices.Concat(pong, text), onPong},
+		{"ping behind a handler's Close", slices.Concat(pong, ping), onPong},
+		{"between two fragments", slices.Concat(first, pong, last), onPong},
+	} {
+		for name, read := range reads {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				readErr := make(chan error, 1)
+				app := fiber.New()
+				app.Get("/ws", New(func(c *Conn) {
+					pinged := errors.New("the ping handler ran")
+					c.SetPingHandler(func(string) error { return pinged })
+					tc.close(c)
+					p, err := read(c)
+					assert.Empty(t, p)
+					readErr <- err
+				}))
+				dialRaw(t, listenTestApp(t, app), tc.frames...)
+				require.ErrorIs(t, <-readErr, net.ErrClosed)
+			})
+		}
+	}
+}
+
+// A close handler that calls Close leaves the peer's reason to the reader.
+func TestCloseInCloseHandlerKeepsTheCloseError(t *testing.T) {
+	readErr := make(chan error, 1)
+	app := fiber.New()
+	app.Get("/ws", New(func(c *Conn) {
+		c.SetCloseHandler(func(int, string) error { return c.Close() })
+		_, _, err := c.ReadMessage()
+		readErr <- err
+	}))
+	dialRaw(t, listenTestApp(t, app), clientFrame(CloseMessage, FormatCloseMessage(CloseGoingAway, ""))...)
+	err := <-readErr
+	require.True(t, IsCloseError(err, CloseGoingAway), "%v", err)
+}
+
+func TestRepeatedReadAfterReadLimitPanics(t *testing.T) {
+	recovered := make(chan any, 1)
+	app := fiber.New()
+	app.Get("/ws", New(func(c *Conn) {
+		var v any
+		for range 2000 {
+			_ = c.ReadJSON(&v) // a loop that takes any error for malformed JSON
+		}
+	}, Config{RecoverHandler: func(*Conn) { recovered <- recover() }}))
+
+	// A text frame that is to be continued, then a frame with an impossible length.
+	dialRaw(t, listenTestApp(t, app), 0x01, 0x81, 0, 0, 0, 0, '{', 0x80, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0)
+	require.Equal(t, "repeated read on failed websocket connection", <-recovered)
+}
+
 type closerFunc func()
 
 func (f closerFunc) Close() error { f(); return nil }
@@ -870,6 +954,10 @@ func TestConnIsClosedAfterAFailedRead(t *testing.T) {
 			}()
 		}, message, "\x81\x02hi\x88\x02\x03\xe8"},
 		"within ReadMessage": {func(c *Conn, _ <-chan struct{}) { echo(c) }, unfinished, "\x88\x02\x03\xe8"},
+		"within a message of NextReader": {func(c *Conn, _ <-chan struct{}) {
+			_, r, _ := c.NextReader()
+			_, _ = io.ReadAll(r)
+		}, unfinished, "\x88\x02\x03\xe8"},
 		"read deadline": {func(c *Conn, returned <-chan struct{}) {
 			_ = c.SetReadDeadline(time.Now())
 			echo(c)

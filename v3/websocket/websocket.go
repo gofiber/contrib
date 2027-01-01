@@ -285,8 +285,9 @@ type Conn struct {
 	// foldParams is set unless the app is CaseSensitive.
 	foldParams bool
 	// Read goroutine state, like the library's own read limit.
-	readLimit int64
-	readErr   error
+	readLimit   int64
+	readErr     error
+	failedReads int
 }
 
 // A Conn is allocated per upgrade and never reused: the event helper reads
@@ -545,7 +546,7 @@ func IsWebSocketUpgrade(c fiber.Ctx) bool {
 
 // JoinMessages concatenates received messages to create a single io.Reader.
 // The string term is appended to each message. The returned reader does not
-// support concurrent calls to the Read method.
+// support concurrent calls to the Read method. It fails once c is closed.
 func JoinMessages(c *websocket.Conn, term string) io.Reader {
-	return websocket.JoinMessages(c, term)
+	return &openReader{conn: c, r: websocket.JoinMessages(c, term)}
 }

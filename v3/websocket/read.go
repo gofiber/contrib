@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"time"
 
@@ -14,6 +15,10 @@ import (
 
 // readLimitCloseWait bounds the 1009 close frame, as the library bounds its own.
 const readLimitCloseWait = time.Second
+
+// maxFailedReads is after how many reads of a failed connection the library
+// panics, to end a loop that goes on after an error.
+const maxFailedReads = 1000
 
 const (
 	frameBufferInitial  = 512
@@ -41,7 +46,7 @@ func (conn *Conn) SetReadLimit(limit int64) {
 // ReadMessage grows its own. Bound message size with SetReadLimit. On error p
 // is nil.
 func (conn *Conn) ReadMessage() (messageType int, p []byte, err error) {
-	messageType, r, err := conn.NextReader()
+	messageType, r, err := conn.nextReader()
 	if err != nil {
 		return messageType, nil, err
 	}
@@ -57,25 +62,100 @@ func (conn *Conn) ReadMessage() (messageType int, p []byte, err error) {
 		readFailed(conn.Conn, err)
 		return messageType, nil, err
 	}
+	if isClosed(conn.Conn) {
+		return messageType, nil, net.ErrClosed
+	}
 	return messageType, p, nil
 }
 
 // NextReader is the library's NextReader; it also returns the ErrReadLimit
-// ReadMessage hit, keeping read errors permanent across both.
+// ReadMessage hit, keeping read errors permanent across both. After Close it
+// and the readers it returned fail, whatever had been received before.
 func (conn *Conn) NextReader() (messageType int, r io.Reader, err error) {
-	if conn.readErr != nil {
-		return -1, nil, conn.readErr // the library's noFrame
-	}
-	messageType, r, err = conn.Conn.NextReader()
+	messageType, r, err = conn.nextReader()
 	if err != nil {
-		readFailed(conn.Conn, err)
+		return messageType, nil, err
 	}
-	return messageType, r, err
+	return messageType, &openReader{conn: conn.Conn, r: r}, nil
+}
+
+func (conn *Conn) nextReader() (messageType int, r io.Reader, err error) {
+	if conn.readErr == nil && !isClosed(conn.Conn) {
+		messageType, r, err = conn.Conn.NextReader()
+		if err != nil {
+			readFailed(conn.Conn, err)
+			return messageType, nil, err
+		}
+		// A ping or pong handler in there, or another goroutine, may have called Close.
+		if !isClosed(conn.Conn) {
+			return messageType, r, nil
+		}
+	}
+	if conn.readErr == nil {
+		conn.readErr = net.ErrClosed
+	}
+	// The library does not see these reads, so its guard has to be here as well.
+	conn.failedReads++
+	if conn.failedReads >= maxFailedReads {
+		panic("repeated read on failed websocket connection")
+	}
+	return -1, nil, conn.readErr // the library's noFrame
+}
+
+// openReader fails once the connection is closed. The library reads ahead into
+// a buffer of its own, which Close does not empty.
+type openReader struct {
+	conn *websocket.Conn
+	r    io.Reader
+}
+
+func (o *openReader) Read(p []byte) (int, error) {
+	if isClosed(o.conn) {
+		return 0, net.ErrClosed
+	}
+	n, err := o.r.Read(p)
+	if !isClosed(o.conn) {
+		if err != nil && !errors.Is(err, io.EOF) {
+			readFailed(o.conn, err)
+		}
+		return n, err
+	}
+	if err == nil || errors.Is(err, io.EOF) {
+		err = net.ErrClosed
+	}
+	return 0, err
+}
+
+func isClosed(c *websocket.Conn) bool {
+	cc, ok := c.NetConn().(*coalescingConn)
+	return ok && cc.closed.Load()
 }
 
 func readFailed(c *websocket.Conn, err error) {
 	if cc, ok := c.NetConn().(*coalescingConn); ok {
 		cc.closeAfterHandler(err)
+	}
+}
+
+// SetPingHandler is the library's SetPingHandler; h does not run after Close.
+func (conn *Conn) SetPingHandler(h func(appData string) error) {
+	conn.Conn.SetPingHandler(whileOpen(conn.Conn, h))
+}
+
+// SetPongHandler is the library's SetPongHandler; h does not run after Close.
+func (conn *Conn) SetPongHandler(h func(appData string) error) {
+	conn.Conn.SetPongHandler(whileOpen(conn.Conn, h))
+}
+
+func whileOpen(c *websocket.Conn, h func(string) error) func(string) error {
+	if h == nil {
+		return nil // the library's default
+	}
+	return func(appData string) error {
+		if isClosed(c) {
+			return net.ErrClosed
+		}
+		return h(appData)
 	}
 }
 

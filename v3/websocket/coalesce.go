@@ -67,14 +67,14 @@ type coalescingConn struct {
 	// failed gets what closes the connection, see closeAfterHandler.
 	failed chan func()
 
-	batch atomic.Bool
+	batch  atomic.Bool
+	closed atomic.Bool // set under mu
 
 	mu       sync.Mutex
 	pending  []byte
 	timer    *time.Timer
 	maxDelay time.Duration
 	armed    bool
-	closed   bool
 	err      error
 
 	wmu sync.Mutex
@@ -130,6 +130,9 @@ func (c *coalescingConn) attach(src net.Conn) {
 }
 
 func (c *coalescingConn) Read(p []byte) (int, error) {
+	if c.closed.Load() { // the stash would outlive the socket
+		return 0, net.ErrClosed
+	}
 	if len(c.stash) > 0 {
 		// Still consuming a fill already in hand: keep its batch flag and
 		// do not flush, so replies queued between buffer-sized stash reads
@@ -154,7 +157,7 @@ func (c *coalescingConn) Write(p []byte) (int, error) {
 		c.mu.Unlock()
 		return 0, err
 	}
-	if c.closed {
+	if c.closed.Load() {
 		c.mu.Unlock()
 		return 0, net.ErrClosed
 	}
@@ -322,11 +325,10 @@ func (c *coalescingConn) onTimer() {
 // the wait. A second Close is a no-op.
 func (c *coalescingConn) Close() error {
 	c.mu.Lock()
-	if c.closed {
+	if c.closed.Swap(true) {
 		c.mu.Unlock()
 		return nil
 	}
-	c.closed = true
 	raw := c.raw
 	c.mu.Unlock()
 	if raw == nil {
@@ -382,7 +384,7 @@ func (c *coalescingConn) SetDeadline(t time.Time) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return c.raw.SetReadDeadline(t)
 	}
 	return c.raw.SetDeadline(t)
@@ -402,7 +404,7 @@ func (c *coalescingConn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// Close's deadline bounds its flush, and the library resets it before every write.
-	if c.closed {
+	if c.closed.Load() {
 		return nil
 	}
 	return c.raw.SetWriteDeadline(t)
