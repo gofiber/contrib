@@ -155,14 +155,10 @@ func makeCfg(config []Config) (cfg Config) {
 	}
 	if cfg.ErrorHandler == nil {
 		cfg.ErrorHandler = func(c fiber.Ctx, err error) error {
-			if errors.Is(err, extractors.ErrNotFound) {
+			if describe(err) == reasonMissing {
 				return c.Status(fiber.StatusBadRequest).SendString(ErrMissingToken.Error())
 			}
-			// A typed-nil *fiber.Error satisfies errors.As without being
-			// something to dereference; leave it to Fiber, as its own error
-			// handler does.
-			var fiberErr *fiber.Error
-			if errors.As(err, &fiberErr) && fiberErr != nil {
+			if fiberErr := asFiberError(err); fiberErr != nil {
 				return c.Status(fiberErr.Code).SendString(fiberErr.Message)
 			}
 			return c.Status(fiber.StatusUnauthorized).SendString("Invalid or expired JWT")

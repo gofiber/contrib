@@ -227,8 +227,10 @@ func (h challengeHeaders) get(header string) string {
 }
 
 // describe classifies a failure so that the challenge can say what was wrong
-// with the token without repeating the error itself.
-func describe(err error) challengeReason {
+// with the token without repeating the error itself. The methods of err may
+// panic, as in asFiberError.
+func describe(err error) (reason challengeReason) {
+	defer func() { _ = recover() }()
 	switch {
 	case err == nil:
 		return reasonUnknown

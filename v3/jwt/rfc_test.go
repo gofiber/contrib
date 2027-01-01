@@ -1276,6 +1276,25 @@ func TestTypedNilErrorReachesDefaultHandler(t *testing.T) {
 	})
 }
 
+// TestNilPointerReachesDefaultHandler is the same with a type whose methods
+// panic on nil: the token is refused like any other the processor fails on.
+func TestNilPointerReachesDefaultHandler(t *testing.T) {
+	t.Parallel()
+
+	app := fiber.New()
+	app.Use(recoverer.New(), jwtware.New(jwtware.Config{
+		SigningKey: jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
+		TokenProcessorFunc: func(string) (string, error) {
+			var nilPointer *url.Error
+			return "", nilPointer
+		},
+	}))
+
+	resp := doGet(t, app, "Bearer "+hamac[0].Token)
+	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+	require.Equal(t, `Bearer realm="Restricted", error="invalid_token"`, resp.Header.Get(fiber.HeaderWWWAuthenticate))
+}
+
 // TestPathParamTokenIsPrivate covers extractors.FromParam: a route parameter is
 // part of the URL, so a token read from one is in every log and cache key the
 // path reaches.
