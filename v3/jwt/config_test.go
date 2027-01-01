@@ -114,48 +114,53 @@ type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// TestStaleJWKSet has a provider answer with an error page for longer than a set
-// is used without a refresh. keyfunc reports the same page only once. The test
-// is not parallel, as it replaces the transport keyfunc uses.
+// TestStaleJWKSet has a provider answer with something that is no JWK Set for
+// longer than a set is used without a refresh. keyfunc reports the same answer
+// only once, and panics over a null key. The test is not parallel, as it replaces
+// the transport keyfunc uses.
 func TestStaleJWKSet(t *testing.T) {
-	const good, page = `{"keys":[{"kty":"oct","kid":"k","k":"AAAA"}]}`, `<html>`
+	const good = `{"keys":[{"kty":"oct","kid":"k","k":"AAAA"}]}`
 	var body atomic.Value
 	http.DefaultClient.Transport = roundTripper(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body.Load().(string)))}, nil
 	})
 	defer func() { http.DefaultClient.Transport = nil }()
 
-	synctest.Test(t, func(t *testing.T) {
-		body.Store(good)
-		set := new(jwkSet)
-		options := set.keyfuncOptions("", 90*time.Minute) // ends between two of the hourly refreshes
-		keys, err := keyfunc.Get("http://provider.example", options)
-		require.NoError(t, err)
-		defer keys.EndBackground()
-		set.JWKS = keys
-		accepted := func() bool {
-			_, err := set.Keyfunc(&jwt.Token{Header: map[string]any{"alg": HS256, "kid": "k"}})
-			return err == nil
-		}
+	for _, bad := range []string{`<html>`, `{"keys":[null]}`} {
+		synctest.Test(t, func(t *testing.T) {
+			body.Store(good)
+			set := new(jwkSet)
+			options := set.keyfuncOptions("", 90*time.Minute) // ends between two of the hourly refreshes
+			keys, err := keyfunc.Get("http://provider.example", options)
+			require.NoError(t, err)
+			defer keys.EndBackground()
+			set.JWKS = keys
+			accepted := func() bool {
+				_, err := set.Keyfunc(&jwt.Token{Header: map[string]any{"alg": HS256, "kid": "k"}})
+				return err == nil
+			}
 
-		body.Store(page)
-		time.Sleep(89 * time.Minute)
-		require.True(t, accepted())
-		time.Sleep(2 * time.Minute)
-		require.False(t, accepted())
+			body.Store(bad)
+			time.Sleep(89 * time.Minute)
+			require.True(t, accepted())
+			time.Sleep(2 * time.Minute)
+			require.False(t, accepted())
 
-		// That token has asked for a refresh, so it does not take an hour.
-		body.Store(good)
-		time.Sleep(5 * time.Minute)
-		require.True(t, accepted())
+			// That token has asked for a refresh, so it does not take an hour.
+			body.Store(good)
+			time.Sleep(5 * time.Minute)
+			require.True(t, accepted())
 
-		// A moment passes before keyfunc takes over what was fetched.
-		_, err = options.ResponseExtractor(t.Context(), &http.Response{
-			StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"keys":[]}`)),
+			// A moment passes before keyfunc takes over what was fetched.
+			for _, fetched := range []string{`{"keys":[]}`, `{"keys":[{"kty":"oct","kid":"k","k":"BBBB","use":"enc"}]}`} {
+				_, err = options.ResponseExtractor(t.Context(), &http.Response{
+					StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(fetched)),
+				})
+				require.NoError(t, err)
+				require.False(t, accepted(), fetched)
+			}
 		})
-		require.NoError(t, err)
-		require.False(t, accepted())
-	})
+	}
 }
 
 func TestJWKSetSizeIsBounded(t *testing.T) {

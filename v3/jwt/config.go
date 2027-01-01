@@ -347,9 +347,7 @@ func (s *jwkSet) keyfuncOptions(name string, maxAge time.Duration) keyfunc.Optio
 			if err != nil {
 				return nil, err
 			}
-			// keyfunc reports a body it cannot parse only once: it takes the same
-			// one for unchanged the next time.
-			latest, err := keyfunc.NewJSON(body)
+			latest, err := parseJWKSet(body)
 			if err != nil {
 				return nil, fmt.Errorf("parse JWK Set: %w", err)
 			}
@@ -359,6 +357,38 @@ func (s *jwkSet) keyfuncOptions(name string, maxAge time.Duration) keyfunc.Optio
 			return body, nil
 		},
 	}
+}
+
+// parseJWKSet parses a JWK Set as keyfunc does next, which reports a body it
+// cannot parse only once, as it takes the same one for unchanged the next time,
+// and panics over a null key. The result has no key with another "use" than
+// signatures: keyfunc refuses those only in a set that it has fetched itself.
+func parseJWKSet(body json.RawMessage) (set *keyfunc.JWKS, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("a key is not an object")
+		}
+	}()
+	if _, err = keyfunc.NewJSON(body); err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err = json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	parsed.Keys = slices.DeleteFunc(parsed.Keys, func(key json.RawMessage) bool {
+		var jwk struct {
+			Use keyfunc.JWKUse `json:"use"`
+		}
+		_ = json.Unmarshal(key, &jwk) // NewJSON has accepted it
+		return jwk.Use != keyfunc.UseOmitted && jwk.Use != keyfunc.UseSignature
+	})
+	if body, err = json.Marshal(parsed); err != nil {
+		return nil, err
+	}
+	return keyfunc.NewJSON(body)
 }
 
 // Keyfunc is that of keyfunc.JWKS, except that a stale set has no keys. A token
