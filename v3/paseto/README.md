@@ -59,6 +59,8 @@ pasetoware.CreateTokenWithVersion(key []byte, dataInfo string, duration time.Dur
 | Version        | `Version`                      | PASETO protocol version to validate: `Version2` (`2`), `Version3` (`3`), or `Version4` (`4`).                                                                                                                                                  | `Version2`                 |
 | Implicit       | `[]byte`                       | Optional implicit assertion bytes for `Version3` and `Version4` tokens. Panics if set with `Version2`.                                                                                                                                        | `nil`                      |
 
+`New` with a `Config` uses the defaults above for the fields left unset, never the values an application has given `ConfigDefault`.
+
 ### Key Types by Version
 
 - **Local tokens (`PurposeLocal`):** 32-byte symmetric key for `Version2`, `Version3`, and `Version4`.
