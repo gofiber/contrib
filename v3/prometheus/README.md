@@ -158,22 +158,21 @@ when its size is known — either `Content-Length` is set, or the body is buffer
 and can be measured. A stream of unannounced length, such as `c.SendStream`
 without a size or an SSE response, is left out of those histograms rather than
 recorded as zero bytes, which would drag the reported percentiles towards
-nothing. On the request side what actually arrived is measured, so a client
-cannot bill the histogram for a body it never sent. The exception is a pre-parsed
-multipart form: fasthttp keeps the parsed parts — the large ones spilled to temp
-files — so reading the body back would re-marshal every uploaded file into memory
-just to size it, and the announced `Content-Length` is used instead — unless it
-exceeds `BodyLimit`, or fasthttp rejected the request unread for another reason,
-which means the body was never received in full and no honest size exists to
-record.
+nothing. On the request side what actually arrived is measured, before the
+handler chain runs, so a client cannot bill the histogram for a body it never
+sent. The exception is a parsed multipart form: fasthttp keeps the parsed parts —
+the large ones spilled to temp files — so reading the body back would re-marshal
+every uploaded file into memory just to size it, and the announced
+`Content-Length` is used instead. Such a form is left out if it was sent chunked
+or announces more than `BodyLimit`.
 
 Under `fiber.Config{StreamRequestBody: true}` request payloads are left out of
-`http_request_size_bytes` entirely. fasthttp prefetches a bounded prefix and
-hands the rest to the handler, and a handler that returns without reading it —
-an auth rejection, a 404, any route that ignores its body — leaves the remainder
-undrained. The announced `Content-Length` is then a client's claim rather than a
-measurement, and draining the stream to check would defeat the point of
-streaming.
+`http_request_size_bytes`, unless middleware mounted before this one has already
+read the body. fasthttp prefetches a bounded prefix and hands the rest to the
+handler, and a handler that returns without reading it — an auth rejection, a
+404, any route that ignores its body — leaves the remainder undrained. The
+announced `Content-Length` is then a client's claim rather than a measurement,
+and draining the stream to check would defeat the point of streaming.
 
 A response that carries no body on the wire records zero however much the
 handler wrote — a `HEAD`, any status RFC 9110 forbids a body on (`1xx`, `204`,
@@ -444,9 +443,8 @@ returns). That middleware answers through fasthttp's
 `RequestCtx.TimeoutErrorWithCode`, which parks the response and installs it only
 after the whole chain has unwound, so the live response still reads `200` at the
 point metrics are taken; the middleware reads the parked one instead. Its handler
-may still be changing the context and reading the body, so such a request is
-recorded without an exemplar and with its announced `Content-Length`, if any, as
-its request size.
+may still be changing the context, so such a request is recorded without an
+exemplar.
 As Fiber's logger does, the middleware returns the timeout error for such a
 request, so middleware mounted before it, such as `cache`, leaves that response
 alone; an error-handling middleware mounted before it should check

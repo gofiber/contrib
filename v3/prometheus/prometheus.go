@@ -3,7 +3,6 @@
 package prometheus
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"hash/maphash"
@@ -28,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/common/model"
+	"github.com/valyala/fasthttp"
 
 	"go.opentelemetry.io/otel/trace"
 )
@@ -890,16 +890,12 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 		}
 	}
 
-	// Before the chain: a handler that drops the parsed form (RemoveMultipartFormFiles)
-	// leaves it looking like one fasthttp rejected unread.
-	preParsedForm, formArrived := false, true
+	// Before the chain: a handler may close the stream or drop the parsed form, and one
+	// that timed out goes on using the request after the chain has returned.
+	var received float64
+	var receivedKnown bool
 	if m.requestSize != nil {
-		req := ctx.Request()
-		preParsedForm = bytes.HasPrefix(req.Header.ContentType(), multipartFormPrefix)
-		// Only what fasthttp pre-parses: a stream would be drained, a chunked form parsed here.
-		if preParsedForm && !req.IsBodyStream() && req.Header.ContentLength() > 0 {
-			formArrived = formReceived(ctx)
-		}
+		received, receivedKnown = receivedBodySize(ctx)
 	}
 
 	chainErr := ctx.Next()
@@ -975,10 +971,9 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	// installs a background context when none was set, costing an extra user value to
 	// clear on release. Skip it when every histogram family is disabled.
 	if m.observes {
-		// The handler timeout.New gave up on may still be changing its context and reading its body.
-		abandoned := ctx.IsAbandoned()
+		// The handler timeout.New gave up on may still be changing its context.
 		var exemplar prometheus.Labels
-		if !abandoned {
+		if !ctx.IsAbandoned() {
 			exemplar = m.exemplarFor(ctx)
 		}
 
@@ -986,25 +981,8 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 			observe(s.duration, elapsed, exemplar)
 		}
 
-		if m.requestSize != nil && !abandoned {
-			req := ctx.Request()
-
-			// Read per request rather than cached: one handler may be mounted on two
-			// apps with different limits. Only the multipart path reaches it, so an
-			// ordinary request never pays for App.Config()'s by-value copy.
-			bodyLimit := 0
-			if preParsedForm {
-				bodyLimit = ctx.App().Config().BodyLimit
-			}
-
-			size, known := requestBodySize(req.Header.ContentLength(), bodyLimit, preParsedForm, req)
-			if known && formArrived {
-				observe(sizeObserver(&s.requestSize, m.requestSize, s.labels), size, exemplar)
-			}
-		} else if m.requestSize != nil && formArrived {
-			if n := ctx.Request().Header.ContentLength(); n >= 0 {
-				observe(sizeObserver(&s.requestSize, m.requestSize, s.labels), float64(n), exemplar)
-			}
+		if receivedKnown {
+			observe(sizeObserver(&s.requestSize, m.requestSize, s.labels), received, exemplar)
 		}
 
 		if m.responseSize != nil {
@@ -1268,18 +1246,49 @@ type payload interface {
 	Body() []byte
 }
 
+// receivedBodySize is requestBodySize for the request on ctx.
+func receivedBodySize(ctx fiber.Ctx) (float64, bool) {
+	req := ctx.Request()
+
+	bodyLimit, parsedForm := 0, false
+	if !req.IsBodyStream() && !bodyHeld(req) {
+		// Read per request rather than cached: one handler may be mounted on two
+		// apps with different limits. Only a parsed form reaches it, so an
+		// ordinary request never pays for App.Config()'s by-value copy.
+		bodyLimit, parsedForm = ctx.App().Config().BodyLimit, true
+	}
+
+	return requestBodySize(req.Header.ContentLength(), bodyLimit, parsedForm, req)
+}
+
+// bodyHeld reports whether the request has more than a parsed form left of its body, which
+// must not be a stream. fasthttp does not export that, but BodyWriteTo tells: it returns the
+// error of the writer as it is for a body it holds, and wrapped for a form. Asking for the
+// form instead could parse it, and the handler's own limit would no longer apply.
+func bodyHeld(req *fasthttp.Request) bool {
+	return req.BodyWriteTo(noWrite{}) == errNoWrite
+}
+
+// noWrite refuses every write. It has no state, so that asking for each request costs no allocation.
+type noWrite struct{}
+
+// errNoWrite is what noWrite returns.
+var errNoWrite = errors.New("write refused")
+
+func (noWrite) Write([]byte) (int, error) { return 0, errNoWrite }
+
 // requestBodySize reports the payload received and whether it could be determined.
-// The buffer is measured wherever possible; a pre-parsed multipart form falls back
+// The buffer is measured wherever possible; a parsed multipart form falls back
 // to the announced length, and a body stream is left unknown. See the README.
-func requestBodySize(contentLength, bodyLimit int, preParsedForm bool, p payload) (float64, bool) {
+func requestBodySize(contentLength, bodyLimit int, parsedForm bool, p payload) (float64, bool) {
 	if p.IsBodyStream() {
 		return 0, false
 	}
 
-	// The announced length is all a pre-parsed form has: Body() would re-marshal
+	// The announced length is all a parsed form has: Body() would re-marshal
 	// every spilled part just to take its length. Without one - a chunked upload -
 	// the size stays unknown rather than paying that, and so does one past the limit.
-	if preParsedForm {
+	if parsedForm {
 		if contentLength <= 0 || (bodyLimit > 0 && contentLength > bodyLimit) {
 			return 0, false
 		}
@@ -1296,24 +1305,6 @@ func requestBodySize(contentLength, bodyLimit int, preParsedForm bool, p payload
 
 	return float64(buffered), true
 }
-
-// formReceived reports whether the multipart body the request announces arrived.
-func formReceived(ctx fiber.Ctx) bool {
-	req := ctx.Request()
-	// fasthttp's own pre-parse conditions: MultipartForm then returns the cached form
-	// or fails at once on the empty body, so nothing is parsed or re-marshaled here.
-	if !ctx.App().Server().DisablePreParseMultipartForm &&
-		len(req.Header.MultipartFormBoundary()) > 0 && len(req.Header.ContentEncoding()) == 0 {
-		if _, err := req.MultipartForm(); err == nil {
-			return true
-		}
-	}
-
-	return len(req.Body()) > 0
-}
-
-// multipartFormPrefix is the media type fasthttp parses before the chain runs.
-var multipartFormPrefix = []byte(fiber.MIMEMultipartForm)
 
 // responseBodySize reports the payload about to be sent and whether it could be
 // determined. The buffer is ground truth, since fasthttp recomputes Content-Length

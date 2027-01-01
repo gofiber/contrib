@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	fibercache "github.com/gofiber/fiber/v3/middleware/cache"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -3923,6 +3925,56 @@ func TestChunkedFormIsLeftToTheHandler(t *testing.T) {
 	}
 }
 
+// TestFormIsLeftAlone covers forms that sizing must not touch. Parsed here, one still in the
+// body would get past the handler's own limit, and Body() would write one that is parsed back
+// into memory with its files.
+func TestFormIsLeftAlone(t *testing.T) {
+	const fileSize = 1 << 20
+	for name, tc := range map[string]struct {
+		mediaType, boundary string
+		stream              bool // middleware in front reads the form off it
+	}{
+		"left in the body":   {"multipart/form-data", "a*b", false},
+		"parsed by fasthttp": {"Multipart/Form-Data", "b", false},
+		"parsed in front":    {"multipart/form-data", "b", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			app := fiber.New(fiber.Config{StreamRequestBody: tc.stream})
+			app.Use(func(c fiber.Ctx) error {
+				if tc.stream {
+					_ = c.FormValue("token")
+				}
+				runtime.ReadMemStats(&before)
+				defer runtime.ReadMemStats(&after)
+				return c.Next()
+			}, New(Config{}))
+			app.Post("/upload", func(c fiber.Ctx) error {
+				_, err := c.Request().MultipartFormWithLimit(1024)
+				if limited := errors.Is(err, fasthttp.ErrBodyTooLarge); limited == tc.stream {
+					t.Errorf("expected only a form read in front to pass the handler's limit, got %v", err)
+				}
+				return nil
+			})
+
+			form := "--" + tc.boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n" +
+				strings.Repeat("u", fileSize) + "\r\n--" + tc.boundary + "--\r\n"
+			req := httptest.NewRequest(fiber.MethodPost, "/upload", strings.NewReader(form))
+			req.Header.Set(fiber.HeaderContentType, tc.mediaType+"; boundary="+tc.boundary)
+			if _, err := app.Test(req, noTimeoutConfig); err != nil {
+				t.Fatalf("unexpected request error: %v", err)
+			}
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= fileSize {
+				t.Fatalf("expected the form not to be copied, got %d bytes allocated", allocated)
+			}
+			series := `http_request_size_bytes_sum{method="POST",path="/upload",status_code="200"}`
+			if size := gaugeValue(t, getMetrics(t, app, ""), series); size != float64(len(form)) {
+				t.Fatalf("expected a size of %d bytes, got %v", len(form), size)
+			}
+		})
+	}
+}
+
 // TestUnsampledTraceProducesNoExemplar pins that an exemplar points somewhere.
 // Under head-based sampling every request has a valid trace ID, and one exemplar
 // per bucket is overwritten, so unsampled traces would evict the useful links.
@@ -4101,6 +4153,53 @@ func TestStreamedFormOverLimitIsNotRecorded(t *testing.T) {
 	metrics := getMetrics(t, app, "")
 	if strings.Contains(metrics, `http_request_size_bytes_sum{method="POST"`) {
 		t.Fatalf("expected no size for a form over BodyLimit, got %q", metrics)
+	}
+}
+
+// TestUnsentBodyIsNotRecorded covers clients that announce more than they send, where the
+// request no longer tells once the chain has returned: its context was abandoned, or its
+// stream closed, which leaves what fasthttp had read ahead.
+func TestUnsentBodyIsNotRecorded(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	events := sse.New(sse.Config{Handler: func(fiber.Ctx, *sse.Stream) error { return nil }})
+	late := timeout.New(func(fiber.Ctx) error {
+		<-release
+		return nil
+	}, timeout.Config{Timeout: 10 * time.Millisecond})
+	closeStream := func(c fiber.Ctx) error {
+		if c.Method() == fiber.MethodPost && !c.Request().IsBodyStream() {
+			t.Error("expected the stream to be left to the handler")
+		}
+		_ = c.Request().CloseBodyStream()
+		return c.Next()
+	}
+	pass := func(c fiber.Ctx) error { return c.Next() }
+	stream, form := fiber.Config{StreamRequestBody: true}, "multipart/form-data; boundary=b"
+
+	for name, tc := range map[string]struct {
+		config         fiber.Config
+		contentType    string
+		front, handler fiber.Handler
+	}{
+		"event stream":                 {stream, "", pass, events},
+		"timed out":                    {stream, "", pass, late},
+		"rejected over BodyLimit":      {fiber.Config{BodyLimit: 1024}, "", pass, events},
+		"stream closed by the handler": {stream, form, pass, closeStream},
+		"stream closed in front":       {stream, form, closeStream, pass},
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := fiber.New(tc.config)
+			app.Use(tc.front, New(Config{TrackUnmatchedRequests: true}), tc.handler)
+			dialRaw(t, app)("POST / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n" +
+				"Content-Type: " + tc.contentType + "\r\nContent-Length: 1000000\r\n\r\n" + strings.Repeat("x", 8192))
+
+			metrics := getMetrics(t, app, "")
+			if !strings.Contains(metrics, `http_requests_total{method="POST"`) ||
+				strings.Contains(metrics, `http_request_size_bytes_sum{method="POST"`) {
+				t.Fatalf("expected the request to be counted without a size, got %q", metrics)
+			}
+		})
 	}
 }
 
