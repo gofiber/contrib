@@ -51,6 +51,8 @@ casbin.New(config ...casbin.Config) *casbin.Middleware
 
 The default `Unauthorized` handler sends `WWW-Authenticate: Bearer realm="Restricted"` with the 401, unless the response already has a challenge. If your app uses another authentication scheme or a custom `Unauthorized` handler, send your own `WWW-Authenticate` challenge.
 
+Custom `Unauthorized` and `Forbidden` handlers run with the 401 or 403 already set and may replace it. One that lets the request through with `c.Next()` has to reset it.
+
 Cached enforcers (`*casbin.CachedEnforcer`, `*casbin.SyncedCachedEnforcer`) keep answering from their cache after policies or roles change, so a revoked permission can still pass, and cached decisions never expire by default. Call `InvalidateCache()` after such changes. A request enforced before the change can still write its old result back afterward, so also call `SetExpireTime` before serving requests (it only applies to decisions cached later), or stop requests while changing policies. If policies change while requests are served, use `*casbin.SyncedCachedEnforcer` or synchronize enforcement and policy updates yourself. Their default cache has no size limit, and `SetExpireTime` does not remove a decision that is not asked for again. `RoutePermission` caches a decision for every path a client sends, so give it a size-limited cache with `SetCache` or an uncached enforcer. Every enforcer also caches role function results (`g`, `g2`) per argument set without a limit, so with a model that passes the path or another client value to them, such as `g2(r.obj, p.obj)`, build the enforcer yourself, call `EnableGFunctionCache(false)` on it before serving requests and again after `LoadModel` or `SetModel`, and pass it as `Enforcer`.
 
 ### Examples

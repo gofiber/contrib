@@ -32,12 +32,21 @@ func New(config ...Config) *Middleware {
 	return &Middleware{
 		// The enforcer may keep the subject, so it must not view a request buffer.
 		lookup:          func(c fiber.Ctx) string { return utils.CopyString(cfg.Lookup(c)) },
-		unauthorized:    cfg.Unauthorized,
-		forbidden:       cfg.Forbidden,
+		unauthorized:    withStatus(fiber.StatusUnauthorized, cfg.Unauthorized),
+		forbidden:       withStatus(fiber.StatusForbidden, cfg.Forbidden),
 		enforce:         cfg.Enforcer.Enforce,
 		getRolesForUser: cfg.Enforcer.GetRolesForUser,
 
 		allowAmbiguousSlashes: cfg.AllowAmbiguousSlashes,
+	}
+}
+
+// withStatus sets the status before handler runs, as a handler that only writes
+// a body would answer 200 otherwise.
+func withStatus(status int, handler fiber.Handler) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		c.Status(status)
+		return handler(c)
 	}
 }
 

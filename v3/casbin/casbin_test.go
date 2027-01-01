@@ -1005,3 +1005,41 @@ func Test_DefaultUnauthorizedChallenge(t *testing.T) {
 		})
 	}
 }
+
+func Test_CustomHandlersStartFromTheirStatus(t *testing.T) {
+	enf, err := setup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := func(c fiber.Ctx) error { return c.JSON(fiber.Map{"error": "no"}) }
+
+	testCases := []struct {
+		desc   string
+		config Config
+		want   int
+	}{
+		{"unauthorized, body only", Config{Unauthorized: body}, fiber.StatusUnauthorized},
+		{"forbidden, body only", Config{Lookup: subjectBob, Forbidden: body}, fiber.StatusForbidden},
+		{"forbidden, own status", Config{Lookup: subjectBob, Forbidden: func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNotFound) }}, fiber.StatusNotFound},
+	}
+
+	for _, tC := range testCases {
+		t.Run(tC.desc, func(t *testing.T) {
+			tC.config.Enforcer = enf
+			app := fiber.New()
+			app.Get("/blog", New(tC.config).RequiresRoles([]string{"admin"}))
+
+			req, err := http.NewRequest(fiber.MethodGet, "/blog", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tC.want {
+				t.Errorf("StatusCode: got %v - expected %v", resp.StatusCode, tC.want)
+			}
+		})
+	}
+}

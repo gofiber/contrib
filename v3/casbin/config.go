@@ -32,12 +32,14 @@ type Config struct {
 	Lookup func(fiber.Ctx) string
 
 	// Unauthorized defines the response body for unauthorized responses.
-	// A custom handler that answers 401 should send its own WWW-Authenticate challenge.
+	// It runs with the 401 status already set, which it may replace. A custom
+	// handler that answers 401 should send its own WWW-Authenticate challenge.
 	// Optional. Default: 401 with `WWW-Authenticate: Bearer realm="Restricted"`,
 	// unless the response already has a challenge.
 	Unauthorized fiber.Handler
 
 	// Forbidden defines the response body for forbidden responses.
+	// It runs with the 403 status already set, which it may replace.
 	// Optional. Default: func(c fiber.Ctx) error { return c.SendStatus(403) }
 	Forbidden fiber.Handler
 
