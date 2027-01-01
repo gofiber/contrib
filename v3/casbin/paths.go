@@ -15,6 +15,8 @@ import (
 const (
 	// maxPaths is the most spellings of its path a request is enforced with. One that has more is refused.
 	maxPaths = 16
+	// maxReadings is the most readings of a path by one route that are told apart.
+	maxReadings = 4 * maxPaths
 	// maxParams is the most params a route of Fiber can have.
 	maxParams = 30
 )
@@ -75,7 +77,7 @@ func routePaths(c fiber.Ctx, allowAmbiguousSlashes bool) ([]string, bool) {
 	}
 	// Endpoint leaves out the handlers of a Use and what runs after a Next, so every route is looked at.
 	endpoint, slashed, host := c.Endpoint(), path+"/", servedHost(c)
-	registered := endpoint != nil && asRegistered(endpoint, sent[0], folded[0])
+	registered := endpoint != nil && asRegistered(endpoint, sent[0])
 	for _, route := range c.App().Stack()[slices.Index(cfg.RequestMethods, c.Method())] {
 		// Most routes differ from the path before their first param already.
 		lead := route.Path
@@ -160,105 +162,134 @@ func routePattern(route *fiber.Route) ([]string, error) {
 
 // asRegistered reports whether the padded path has the constant parts of the route in the letter case they are
 // registered in.
-func asRegistered(route *fiber.Route, path, folded string) bool {
+func asRegistered(route *fiber.Route, path string) bool {
 	pattern, err := routePattern(route)
-	cuts, rest, found := cutPath(pattern, folded), fiber.RemoveEscapeChar(route.Path), err == nil
-	for i := 0; i < len(cuts) && found; i += 2 {
-		_, rest, found = strings.Cut(rest, path[cuts[i]:cuts[i+1]])
+	rest := fiber.RemoveEscapeChar(route.Path)
+	for i, part := range pattern {
+		kind, text := part[:min(i, 1)], part[min(i, 1):]
+		at := strings.Index(utilsstrings.ToLower(rest), utilsstrings.ToLower(text))
+		if at < 0 {
+			return false
+		}
+		pattern[i] = kind + rest[at:at+len(text)]
+		rest = rest[at+len(text):]
 	}
-	return found && cuts != nil
+	served, _ := servedPaths(pattern, path, path, true)
+	return err == nil && served != nil
 }
 
-// servedPaths returns the padded path as a route with the pattern serves it: the constant parts folded, and every
+// servedPaths returns the padded path as a route with the pattern can serve it: the constant parts folded, and every
 // param as sent and, unless allowAmbiguousSlashes is set, as its clean name. It returns none if the pattern does not
-// match, and reports false if the policy cannot judge the path.
+// match, and reports false if the enforcer cannot judge the path.
 func servedPaths(pattern []string, path, folded string, allowAmbiguousSlashes bool) ([]string, bool) {
-	cuts := cutPath(pattern, folded)
-	if cuts == nil {
-		return nil, true
-	}
-
-	served := []string{folded[:cuts[1]]}
-	for i := 2; i < len(cuts); i += 2 {
-		param, constant := path[cuts[i-1]:cuts[i]], folded[cuts[i]:cuts[i+1]]
-		name, ok := cleanName(param)
-		if allowAmbiguousSlashes {
-			name, ok = param, true
-		}
-		for j, start := range served {
-			served[j] = start + param + constant
-			if name != param {
-				served = append(served, start+name+constant)
+	var paths []string
+	sent := len(path) - len(padding)
+	for end := sent; end <= min(sent+len(pattern), len(path)); end++ {
+		for i, way := range readings(pattern, path[:end], folded[:end], allowAmbiguousSlashes) {
+			if !way.judged {
+				return nil, false
+			}
+			paths = appendNew(paths, cmp.Or(utils.TrimRight(way.served, '/'), "/"))
+			if i == 0 && !allowAmbiguousSlashes {
+				// An empty param leaves two slashes in a row, so the path as a whole has a clean name too.
+				name, _ := cleanName(way.served)
+				paths = appendNew(paths, "/"+name)
 			}
 		}
-		if !ok || len(served) > maxPaths {
-			return nil, false
-		}
 	}
-	for i, path := range served {
-		served[i] = cmp.Or(utils.TrimRight(path, '/'), "/")
-	}
-	if !allowAmbiguousSlashes {
-		// An empty param leaves two slashes in a row, so the path as a whole has a clean name too.
-		name, _ := cleanName(served[0])
-		served = append(served, "/"+name)
-	}
-	return served, true
+	return paths, true
 }
 
-// cutPath returns where each constant part of the pattern starts and ends in the padded path, with a param between
-// two of them. It returns none if the pattern does not match.
-func cutPath(pattern []string, path string) []int {
-	end := len(path) - len(padding)
-	for last := min(end+len(pattern), len(path)); end <= last; end++ {
-		if cuts := findParams(pattern, path[:end]); cuts != nil {
-			return cuts
-		}
-	}
-	return nil
+// reading is a way for a route to read a path up to a place in it: what it serves there so far, and whether the
+// enforcer can judge that.
+type reading struct {
+	served string
+	at     int
+	judged bool
 }
 
-// findParams is cutPath for a path without padding. It finds the params the way the router does it.
-func findParams(pattern []string, path string) []int {
-	if !strings.HasPrefix(path, pattern[0]) {
+// readings returns the ways in which the router may find the pattern in path, which has as much of the padding as it may
+// need. Those that come to the same are one, so that many optional params next to each other do not multiply them.
+func readings(pattern []string, path, folded string, allowAmbiguousSlashes bool) []reading {
+	if !strings.HasPrefix(folded, pattern[0]) || len(pattern) == 1 && folded != pattern[0] {
 		return nil
 	}
-	at := len(pattern[0])
-	cuts := append(make([]int, 0, 2*len(pattern)), 0, at)
-	for i, part := range pattern[1:] {
-		wildcard, text := strings.HasPrefix(part, "+"), part[min(1, len(part)):]
-		rest, behind := path[at:], pattern[i+2:]
-		end := len(rest)
-		switch {
-		case wildcard && text != "":
+	unpadded, ways := len(utils.TrimRight(path, '/')), []reading{{served: pattern[0], at: len(pattern[0]), judged: true}}
+	for i := 1; i < len(pattern); i++ {
+		constant := pattern[i][1:]
+		var longer []reading
+		for _, way := range ways {
+			for _, length := range paramLengths(pattern[i:], folded[way.at:]) {
+				param, next := path[way.at:way.at+length], reading{at: way.at + length + len(constant)}
+				if !strings.HasPrefix(folded[way.at+length:], constant) || i == len(pattern)-1 && next.at != len(path) {
+					continue
+				}
+				name, ok := cleanName(param)
+				if allowAmbiguousSlashes {
+					name, ok = param, true
+				}
+				if next.judged = way.judged && ok && len(longer) < maxReadings; !next.judged {
+					longer = appendNew(longer, next)
+					continue
+				}
+				for _, param := range []string{param, name} {
+					next.served = way.served + param + constant
+					if next.at >= unpadded {
+						next.served = utils.TrimRight(next.served, '/')
+					}
+					longer = appendNew(longer, next)
+				}
+			}
+		}
+		ways = longer
+	}
+	return ways
+}
+
+// paramLengths returns how long the first param of the pattern can be in path, the way the router looks for its end.
+func paramLengths(pattern []string, path string) []int {
+	wildcard := pattern[0][0] == '+'
+	inFront := len(pattern) > 1 && pattern[0][1:] == "" // of another param
+	// A param ends at the next constant part, also if other params are in front of that.
+	var next string
+	for _, part := range pattern {
+		if next = part[1:]; next != "" {
+			break
+		}
+	}
+	find := func(text string) int {
+		if at := strings.Index(path, text); at >= 0 {
+			return at
+		}
+		return len(path)
+	}
+	text := cmp.Or(utils.TrimRight(next, '/'), next) // what the router looks for
+	switch {
+	case wildcard && next != "":
+		length := find(text)
+		if count := strings.Count(path, text); count > 1 {
 			// From the right, as often as the rest of the pattern has the text.
-			for range min(strings.Count(strings.Join(pattern[i+1:], ""), text), strings.Count(rest, text)) {
-				end = strings.LastIndex(rest[:end], text)
+			length = len(path)
+			for range min(count, strings.Count(strings.Join(pattern, ""), text)) {
+				length = strings.LastIndex(path[:length], text)
 			}
-		case wildcard:
-		case text == "" && len(behind) > 0:
-			// In front of another param it has one byte, and none in front of a wildcard.
-			end = min(end, 1)
-			if strings.HasPrefix(behind[0], "+") {
-				end = 0
-			}
-		case text == "" || text[0] == '/':
-			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
-				end = slash
-			}
-		default:
-			end = strings.Index(rest, text)
 		}
-		if end < 0 || !strings.HasPrefix(rest[end:], text) {
-			return nil
-		}
-		cuts = append(cuts, at+end, at+end+len(text))
-		at += end + len(text)
+		// In a prefix it ends where the text ends a segment.
+		return appendNew([]int{length}, max(strings.LastIndex(path, next), 0))
+	case wildcard:
+		return []int{len(path)}
+	case inFront && pattern[1][0] == ':':
+		// One byte, or none if it is optional and the rest does not match otherwise.
+		return appendNew([]int{min(len(path), 1)}, 0)
+	case inFront && next == "":
+		return []int{0}
+	case inFront:
+		return appendNew([]int{find(text)}, 0)
+	case next == "" || next[0] == '/':
+		return []int{find("/")}
+	default:
+		return []int{find(next)}
 	}
-	if at != len(path) {
-		return nil
-	}
-	return cuts
 }
 
 // respell writes the escapes of path one way: raw where a path may hold the byte, escaped elsewhere.
@@ -281,12 +312,12 @@ func cleanName(param string) (string, bool) {
 	return strings.Join(names, "/"), !slices.Contains(names, "..")
 }
 
-// appendNew appends those of more that paths does not hold yet.
-func appendNew(paths []string, more ...string) []string {
-	for _, path := range more {
-		if !slices.Contains(paths, path) {
-			paths = append(paths, path)
+// appendNew appends those of more that list does not hold yet.
+func appendNew[T comparable](list []T, more ...T) []T {
+	for _, value := range more {
+		if !slices.Contains(list, value) {
+			list = append(list, value)
 		}
 	}
-	return paths
+	return list
 }
