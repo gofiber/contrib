@@ -739,6 +739,7 @@ func Test_RoutePermission_EnforcedPaths(t *testing.T) {
 		{desc: "param that holds a slash", route: "/export/:name.:ext", path: "/Export/A/B.Csv", want: []string{"/Export/A/B.Csv", "/export/A/B.Csv", "/export/a/b.csv"}},
 		{desc: "constant part behind a wildcard", route: "/f/*/raw/:id", path: "/f/A/RAW/B/RAW/C", want: []string{"/f/A/RAW/B/RAW/C", "/f/A/RAW/B/raw/C", "/f/a/raw/b/raw/c"}},
 		{desc: "optional param left out", route: "/orgs/:org/tickets/:id?", path: "/orgs/HR/TICKETS", want: []string{"/orgs/HR/TICKETS", "/orgs/HR/tickets", "/orgs/hr/tickets"}},
+		{desc: "as many of them as a route can have", route: "/orgs/:org/tickets" + strings.Repeat("/:id?", 29), path: "/orgs/HR/TICKETS", want: []string{"/orgs/HR/TICKETS", "/orgs/HR/tickets", "/orgs/hr/tickets"}},
 		{desc: "handler on a prefix", use: "/files", path: "/FILES/Plan.txt", want: []string{"/FILES/Plan.txt", "/files/Plan.txt", "/files/plan.txt"}},
 		{desc: "middleware of the route", use: "/apiV1", route: "/apiV1/getUser/:id", path: "/apiV1/getUser/Bob", want: []string{"/apiV1/getUser/Bob", "/apiv1/getuser/Bob", "/apiv1/getuser/bob"}},
 		{desc: "handler on a prefix in front of the route", use: "/apiV1", route: "/apiV1/:org/reports/:id", path: "/apiV1/hr/Reports/q3", want: []string{"/apiV1/hr/Reports/q3", "/apiv1/hr/Reports/q3", "/apiv1/hr/reports/q3"}},
