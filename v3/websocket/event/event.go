@@ -16,6 +16,7 @@ import (
 
 	"github.com/gofiber/contrib/v3/websocket"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
 	"github.com/google/uuid"
 )
 
@@ -266,6 +267,8 @@ type Websocket struct {
 	mu        sync.RWMutex
 	// Conn is the underlying Fiber websocket connection.
 	Conn *websocket.Conn
+	// asked is when the upgrade request came.
+	asked time.Time
 	// settings holds the per-connection immutable tuning snapshot.
 	settings settings
 	// isAlive defines if the connection is alive or not.
@@ -316,17 +319,40 @@ type safePool struct {
 	conn map[string]ws
 	// snap caches the last snapshot until conn changes.
 	snap []ws
+	// closed is the last CloseAll.
+	closed *closedAll
+}
+
+type closedAll struct {
+	at     time.Time
+	code   int
+	reason string
 }
 
 var pool = safePool{
 	conn: make(map[string]ws),
 }
 
-func (p *safePool) set(ws ws) {
+// set adds ws to the pool, unless it asked to upgrade before the last CloseAll,
+// which could not find it yet. It returns that CloseAll then.
+func (p *safePool) set(ws ws) *closedAll {
 	p.Lock()
+	defer p.Unlock()
+	if kws, ok := ws.(*Websocket); ok && p.closed != nil && kws.asked.Before(p.closed.at) {
+		return p.closed
+	}
 	p.conn[ws.GetUUID()] = ws
 	p.snap = nil
+	return nil
+}
+
+// closeAll returns the connections to close. Every other one that has asked to
+// upgrade by now is turned away by set.
+func (p *safePool) closeAll(code int, reason string) []ws {
+	p.Lock()
+	p.closed = &closedAll{at: time.Now(), code: code, reason: utils.CopyString(reason)}
 	p.Unlock()
+	return p.snapshot()
 }
 
 // snapshot returns the live connections. The slice is shared until membership
@@ -423,16 +449,21 @@ func New(callback func(kws *Websocket), config ...websocket.Config) fiber.Handle
 	return NewWithConfig(callback, Config{}, config...)
 }
 
+// askedKey is the Locals key that hands Websocket.asked to the upgraded connection.
+type askedKey struct{}
+
 // NewWithConfig returns a Fiber handler that upgrades the request to WebSocket
 // and wraps it with the event helper, using the supplied per-instance tuning.
 func NewWithConfig(callback func(kws *Websocket), eventCfg Config, wsConfig ...websocket.Config) fiber.Handler {
 	if callback == nil {
 		panic("websocket/event: callback must not be nil")
 	}
-	return websocket.New(func(c *websocket.Conn) {
+	upgrade := websocket.New(func(c *websocket.Conn) {
 		s := resolveSettings(eventCfg) // here, as the package vars can be set after New
+		asked, _ := c.Locals(askedKey{}).(time.Time)
 		kws := &Websocket{
 			Conn:     c,
+			asked:    asked,
 			settings: s,
 			Locals: func(key any) any {
 				return c.Locals(key)
@@ -456,7 +487,11 @@ func NewWithConfig(callback func(kws *Websocket), eventCfg Config, wsConfig ...w
 		kws.UUID = kws.createUUID()
 		// Other connections reach kws through the pool only once it is accepted.
 		kws.pending.Store(true)
-		pool.set(kws)
+		if closed := pool.set(kws); closed != nil {
+			kws.writeClose(closed.code, closed.reason)
+			kws.closeConn()
+			return
+		}
 
 		// The callback's own Emits must drain, or a full queue blocks it for good.
 		ctx, cancelFunc := context.WithCancel(context.Background())
@@ -498,6 +533,11 @@ func NewWithConfig(callback func(kws *Websocket), eventCfg Config, wsConfig ...w
 		kws.run(ctx, cancelFunc, &wg)
 		completed = true
 	}, wsConfig...)
+
+	return func(c fiber.Ctx) error {
+		c.Locals(askedKey{}, c.RequestCtx().Time())
+		return upgrade(c)
+	}
 }
 
 // GetUUID returns the connection UUID.
@@ -1403,9 +1443,12 @@ func Drain() {
 // done for all of them; each connection's goroutines then wind down on their
 // own. If ctx expires first, the remaining connections are force closed.
 //
+// An upgrade that is under way is closed in the same way once it completes,
+// before the New callback runs.
+//
 // Typical usage from a Fiber shutdown hook:
 //
-//	app.Hooks().OnShutdown(func() error {
+//	app.Hooks().OnPreShutdown(func() error {
 //	    ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 //	    defer cancel()
 //	    event.Drain()
@@ -1414,7 +1457,7 @@ func Drain() {
 //
 // Reason is capped at 123 bytes per RFC 6455.
 func CloseAll(ctx context.Context, code int, reason string) error {
-	conns := pool.snapshot()
+	conns := pool.closeAll(code, reason)
 	if len(conns) == 0 {
 		return nil
 	}

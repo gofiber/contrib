@@ -71,6 +71,7 @@ func resetState() {
 	pool.Lock()
 	pool.conn = make(map[string]ws)
 	pool.snap = nil
+	pool.closed = nil
 	pool.Unlock()
 	listeners.list.Store(nil)
 	draining.Store(false)
@@ -483,6 +484,44 @@ func TestCloseAllSendsGoingAway(t *testing.T) {
 	}
 
 	require.Empty(t, pool.snapshot())
+}
+
+// An upgrade joins the pool only once its 101 is out. One that was asked for
+// before CloseAll has to get the close frame all the same.
+func TestCloseAllCoversUpgradesUnderWay(t *testing.T) {
+	for _, beforeHandler := range []bool{true, false} {
+		t.Run(fmt.Sprintf("beforeHandler=%v", beforeHandler), func(t *testing.T) {
+			resetState()
+			ran := make(chan string, 8)
+			for _, event := range []string{EventConnect, EventClose, EventDisconnect, EventError} {
+				On(event, func(p *EventPayload) { ran <- p.Name })
+			}
+			closeAll := func(now bool) {
+				if now {
+					_ = CloseAll(context.Background(), websocket.CloseGoingAway, "bye")
+				}
+			}
+			dial := serve(t, func(c fiber.Ctx) error {
+				early := c.Query("early") != ""
+				closeAll(early && beforeHandler)
+				err := c.Next()
+				closeAll(early && !beforeHandler) // the 101 is still to be sent
+				return err
+			}, New(func(*Websocket) { ran <- "callback" }))
+
+			early := dial("?early=1")
+			require.NoError(t, early.SetReadDeadline(time.Now().Add(2*time.Second)))
+			_, _, err := early.ReadMessage()
+			require.Equal(t, &websocket.CloseError{Code: websocket.CloseGoingAway, Text: "bye"}, err)
+			_, err = early.NetConn().Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF)
+			require.Empty(t, ran)
+
+			dial("") // asks afterwards, and is served
+			require.Equal(t, "callback", <-ran)
+			require.Equal(t, EventConnect, <-ran)
+		})
+	}
 }
 
 func TestCloseSendsFormatCloseMessage(t *testing.T) {
