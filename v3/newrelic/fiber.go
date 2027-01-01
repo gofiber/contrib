@@ -205,13 +205,16 @@ func (e *noticedError) ErrorAttributes() map[string]any { return e.attributes }
 func (e *noticedError) StackTrace() []uintptr { return e.stack }
 
 // newNoticedError looks where the agent does: on err, then on its deepest cause.
-func newNoticedError(err error) *noticedError {
-	if isNilPointer(err) {
-		// Not kept: the agent would call methods on it too. fmt prints "<nil>" if Error panics on it.
-		return &noticedError{msg: fmt.Sprint(err), class: fmt.Sprintf("%T", err)}
-	}
+func newNoticedError(err error) (noticed *noticedError) {
+	defer func() {
+		// The error's own methods may panic, as those of a nil pointer do. It is not kept then, as the
+		// agent would call them too. fmt copes with an Error that panics.
+		if recover() != nil {
+			noticed = &noticedError{msg: fmt.Sprint(err), class: fmt.Sprintf("%T", err)}
+		}
+	}()
 
-	noticed := &noticedError{err: err, msg: utils.CopyString(err.Error())}
+	noticed = &noticedError{err: err, msg: utils.CopyString(err.Error())}
 
 	for _, e := range [...]error{err, errorCause(err)} {
 		if classer, ok := e.(interface{ ErrorClass() string }); ok && noticed.class == "" {
@@ -243,12 +246,6 @@ func copyAttributes(attributes map[string]any) map[string]any {
 	}
 
 	return owned
-}
-
-// isNilPointer reports whether err holds a nil pointer, whose methods may panic.
-func isNilPointer(err error) bool {
-	v := reflect.ValueOf(err)
-	return v.Kind() == reflect.Pointer && v.IsNil()
 }
 
 func errorCause(err error) error {
@@ -359,18 +356,16 @@ func transport(schema string) newrelic.TransportType {
 // ErrorHandler runs, so an app whose ErrorHandler maps errors to other statuses
 // has to map them in Config.ErrorStatusCodeHandler too.
 // Without an error it returns the response's status code.
-func DefaultErrorStatusCodeHandler(c fiber.Ctx, err error) int {
+func DefaultErrorStatusCodeHandler(c fiber.Ctx, err error) (statusCode int) {
 	if err == nil {
 		return c.RequestCtx().Response.StatusCode()
 	}
 
-	if isNilPointer(err) {
-		return fiber.StatusInternalServerError
-	}
-
+	statusCode = fiber.StatusInternalServerError
+	defer func() { _ = recover() }() // the error's own methods may panic, as those of a nil pointer do
 	if fiberErr, ok := errors.AsType[*fiber.Error](err); ok && fiberErr != nil {
-		return fiberErr.Code
+		statusCode = fiberErr.Code
 	}
 
-	return fiber.StatusInternalServerError
+	return statusCode
 }

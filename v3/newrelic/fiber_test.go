@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -745,6 +746,22 @@ func TestNilPointerErrorDoesNotPanic(t *testing.T) {
 			assert.Equal(t, "500", noticed.GetHttpResponseCode())
 		})
 	}
+}
+
+// Looking into an error may meet a nil pointer further down, and the app's ErrorHandler need not look.
+func TestWrappedNilPointerDoesNotPanic(t *testing.T) {
+	nrApp, reported := newAgent(t)
+	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+		return c.SendStatus(http.StatusInternalServerError)
+	}})
+	app.Use(recoverer.New(), New(Config{Application: nrApp}))
+	app.Get("/", func(fiber.Ctx) error {
+		return fmt.Errorf("lookup: %w", (*url.Error)(nil))
+	})
+
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+	assert.NoError(t, err)
+	assert.Equal(t, "500", reported.Class, "the request was not reported")
 }
 
 // A timed-out handler goes on using its request: the status is not read from it, and no callback gets c.
