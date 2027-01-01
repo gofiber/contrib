@@ -1,7 +1,6 @@
 package zap
 
 import (
-	"io"
 	"net/textproto"
 	"os"
 	"reflect"
@@ -350,20 +349,23 @@ func bodyStreamed(req *fasthttp.Request) bool {
 	return err == nil && !bodyHeld(req)
 }
 
-// bodyHeld reports whether the request has more than a parsed form left of its body:
-// the bytes of a body are written at once, a form in parts.
-func bodyHeld(req *fasthttp.Request) bool {
-	return req.BodyWriteTo(new(oneWrite)) == nil
+// bodyHeld reports whether the request holds bytes of its body, which must not be a stream, and not only a form that
+// was parsed from them. BodyWriteTo passes on the bytes it finds, and for a form some that it has just put together.
+func bodyHeld(req *fasthttp.Request) (held bool) {
+	defer func() { _ = recover() }()
+	_ = req.BodyWriteTo(firstWrite(func(p []byte) {
+		held = req.HoldsBytes(p)
+		panic("seen enough") // fasthttp would quote the value of the form's first field in an error
+	}))
+
+	return held
 }
 
-// oneWrite refuses every write after the first.
-type oneWrite bool
+// firstWrite is a writer whose first Write does not return.
+type firstWrite func(p []byte)
 
-func (w *oneWrite) Write(p []byte) (int, error) {
-	if *w {
-		return 0, io.ErrShortWrite
-	}
-	*w = true
+func (f firstWrite) Write(p []byte) (int, error) {
+	f(p)
 
 	return len(p), nil
 }
