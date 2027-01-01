@@ -91,18 +91,25 @@ func (h *HCaptcha) Validate(c fiber.Ctx) error {
 	if h.ValidateFunc != nil {
 		validationErr = h.ValidateFunc(o.Success, c)
 	} else if !o.Success {
-		validationErr = errors.New("unable to check that you are not a robot")
+		return fiber.NewError(fiber.StatusForbidden, "unable to check that you are not a robot")
 	}
 
 	if validationErr != nil {
 		statusCode := c.Response().StatusCode()
-		if statusCode == 0 || statusCode == fiber.StatusOK {
-			c.Status(fiber.StatusForbidden)
+		statusSet := statusCode != fiber.StatusOK
+		if !statusSet {
+			statusCode = fiber.StatusForbidden
 		}
-		if len(c.Response().Body()) == 0 {
-			return c.SendString(validationErr.Error())
+		// A body or a redirect is ValidateFunc's own answer.
+		if c.Written() || statusCode/100 == 3 {
+			c.Status(statusCode)
+			return nil
 		}
-		return nil
+		if _, ok := errors.AsType[*fiber.Error](validationErr); ok && !statusSet {
+			return validationErr
+		}
+		// %.0w adds the status for errors.As and leaves the text as it is.
+		return fmt.Errorf("%.0w%w", fiber.NewError(statusCode), validationErr)
 	}
 
 	return c.Next()

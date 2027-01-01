@@ -294,6 +294,39 @@ func TestHCaptchaErrorResponses(t *testing.T) {
 		require.ErrorIs(t, handled, errNoToken)
 		require.ErrorIs(t, handled, fiber.ErrBadRequest)
 	})
+
+	t.Run("refusals reach the error handler", func(t *testing.T) {
+		server := newSiteVerifyServer(t, false)
+		defer server.Close()
+
+		errInternal := errors.New("database unreachable")
+		for _, tt := range []struct {
+			name         string
+			validateFunc func(bool, fiber.Ctx) error
+			wantStatus   int
+			wantBody     string
+		}{
+			{"no ValidateFunc", nil, 403, `{"error":"unable to check that you are not a robot","internal":false}`},
+			{"error", func(bool, fiber.Ctx) error { return errInternal }, 403, `{"error":"Forbidden","internal":true}`},
+			{"fiber error", func(bool, fiber.Ctx) error { return fiber.NewError(503, "try later") }, 503, `{"error":"try later","internal":false}`},
+			{"fiber error and status", func(_ bool, c fiber.Ctx) error { c.Status(422); return fiber.ErrGone }, 422, `{"error":"Unprocessable Entity","internal":false}`},
+			{"own body", func(_ bool, c fiber.Ctx) error { return errors.Join(c.SendString("own body"), errInternal) }, 403, "own body"},
+			{"redirect", func(_ bool, c fiber.Ctx) error { return errors.Join(c.Redirect().To("/form"), errInternal) }, 303, ""},
+		} {
+			status, body := send(t, newApp(Config{
+				SecretKey:       TestSecretKey,
+				SiteVerifyURL:   server.URL,
+				ResponseKeyFunc: tokenFunc,
+				ValidateFunc:    tt.validateFunc,
+			}, fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				fiberErr := fiber.ErrInternalServerError
+				errors.As(err, &fiberErr)
+				return c.Status(fiberErr.Code).JSON(fiber.Map{"error": fiberErr.Message, "internal": errors.Is(err, errInternal)})
+			}}), "")
+			assert.Equal(t, tt.wantStatus, status, tt.name)
+			assert.Equal(t, tt.wantBody, body, tt.name)
+		}
+	})
 }
 
 func TestHCaptchaValidateFunc(t *testing.T) {

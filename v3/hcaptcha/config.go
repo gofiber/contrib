@@ -26,6 +26,8 @@ type Config struct {
 	// If set, it is called with the API success status and the current context after siteverify.
 	// For secure bot protection, reject requests when success is false.
 	// Return nil to continue to the next handler, or return an error to stop the middleware chain.
+	// The error goes to Fiber's error handler with the status ValidateFunc set, else the code of a
+	// *fiber.Error, else 403. A body or a redirect of ValidateFunc is sent instead.
 	// If ValidateFunc is nil, default behavior is used and unsuccessful verification returns 403.
 	ValidateFunc func(success bool, c fiber.Ctx) error
 }
