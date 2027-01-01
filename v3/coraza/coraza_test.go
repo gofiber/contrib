@@ -750,6 +750,9 @@ SecRule REQUEST_FILENAME "@streq /raw" "id:1011,phase:1,pass,nolog,ctl:requestBo
 		{method: "GET", target: "/.//", want: 403, transactions: 2},
 		{method: "GET", target: "/%41dmin", want: 403, transactions: 2},
 		{method: "GET", target: "/TEAM%2Fx", config: fiber.Config{UnescapePath: true}, want: 403, transactions: 2},
+		{method: "GET", target: "/x/%2e%2e/admin", want: 403, transactions: 1}, // without the dot segments from the start
+		{method: "GET", target: "/x%2F..%2Fadmin", config: fiber.Config{UnescapePath: true}, want: 403, transactions: 1},
+		{method: "GET", target: "/admin%2F", config: fiber.Config{UnescapePath: true}, want: 403, transactions: 2},
 		{method: "GET", target: "/admin/", config: fiber.Config{StrictRouting: true}, want: 403, transactions: 2},
 		{method: "GET", target: "/TEAM/", config: fiber.Config{StrictRouting: true}, want: 403, transactions: 3},
 		{method: "GET", target: "/ADMIN", config: fiber.Config{CaseSensitive: true}, want: 200, transactions: 1},
