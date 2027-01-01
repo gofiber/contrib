@@ -68,18 +68,18 @@ package main
 
 import (
 	"log"
-	"strings"
 
 	sdk "github.com/cerbos/cerbos-sdk-go/cerbos"
 	"github.com/gofiber/contrib/v3/cerbos"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
 )
 
 // authenticate stands in for your authentication middleware. It believes whatever
 // the client sends, so use it only to try this example.
 func authenticate(c fiber.Ctx) error {
-	fiber.Locals(c, "user", strings.Clone(c.Get("X-User")))
-	fiber.Locals(c, "role", strings.Clone(c.Get("X-Role")))
+	fiber.Locals(c, "user", utils.CopyString(c.Get("X-User")))
+	fiber.Locals(c, "role", utils.CopyString(c.Get("X-Role")))
 	return c.Next()
 }
 
@@ -92,7 +92,7 @@ func currentUser(c fiber.Ctx) (*sdk.Principal, error) {
 }
 
 func post(c fiber.Ctx) (*sdk.Resource, error) {
-	return sdk.NewResource("post", strings.Clone(c.Params("id"))), nil
+	return sdk.NewResource("post", utils.CopyString(c.Params("id"))), nil
 }
 
 func main() {
@@ -121,7 +121,7 @@ func main() {
 }
 ```
 
-The example copies strings from the request with `strings.Clone`, because the next request may overwrite them unless `fiber.Config.Immutable` is set. Do the same for every request string that you put into the principal, the resource, the action or the request's context: a client may keep it, for example in a cache or as gRPC metadata.
+The example copies strings from the request with `utils.CopyString` from `github.com/gofiber/utils/v2`, because the next request may overwrite them unless `fiber.Config.Immutable` is set. Do the same for every request string that you put into the principal, the resource, the action or the request's context: a client may keep it, for example in a cache or as gRPC metadata.
 
 ## Running Cerbos
 
