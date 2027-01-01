@@ -1330,7 +1330,7 @@ func receivedBodySize(ctx fiber.Ctx) (float64, bool) {
 	req := ctx.Request()
 
 	bodyLimit, parsedForm := 0, false
-	if !req.IsBodyStream() && !bodyHeld(req) {
+	if !req.IsBodyStream() && formOnly(req) {
 		// Read per request rather than cached: one handler may be mounted on two
 		// apps with different limits. Only a parsed form reaches it, so an
 		// ordinary request never pays for App.Config()'s by-value copy.
@@ -1340,21 +1340,37 @@ func receivedBodySize(ctx fiber.Ctx) (float64, bool) {
 	return requestBodySize(req.Header.ContentLength(), bodyLimit, parsedForm, req)
 }
 
-// bodyHeld reports whether the request has more than a parsed form left of its body, which
-// must not be a stream. fasthttp does not export that, but BodyWriteTo tells: it returns the
-// error of the writer as it is for a body it holds, and wrapped for a form. Asking for the
-// form instead could parse it, and the handler's own limit would no longer apply.
-func bodyHeld(req *fasthttp.Request) bool {
-	return req.BodyWriteTo(noWrite{}) == errNoWrite
+// formOnly reports whether a parsed form is all that is left of the body, which must not be a
+// stream. Body() would write it back into memory, files included.
+func formOnly(req *fasthttp.Request) bool {
+	// A limit of one byte parses nothing and leaves a form that is still in the body to the
+	// handler and its own limit. ErrBodyTooLarge is for that one, and for one that fasthttp
+	// parsed along with the request.
+	_, err := req.MultipartFormWithLimit(1)
+
+	return (err == nil || errors.Is(err, fasthttp.ErrBodyTooLarge)) && !bodyHeld(req)
 }
 
-// noWrite refuses every write. It has no state, so that asking for each request costs no allocation.
-type noWrite struct{}
+// bodyHeld reports whether the request holds bytes of its body, which must not be a stream, and not only a form that
+// was parsed from them. BodyWriteTo passes on the bytes it finds, and for a form some that it has just put together.
+func bodyHeld(req *fasthttp.Request) (held bool) {
+	defer func() { _ = recover() }()
+	_ = req.BodyWriteTo(firstWrite(func(p []byte) {
+		held = req.HoldsBytes(p)
+		panic("seen enough") // fasthttp would quote the value of the form's first field in an error
+	}))
 
-// errNoWrite is what noWrite returns.
-var errNoWrite = errors.New("write refused")
+	return held
+}
 
-func (noWrite) Write([]byte) (int, error) { return 0, errNoWrite }
+// firstWrite is a writer whose first Write does not return.
+type firstWrite func(p []byte)
+
+func (f firstWrite) Write(p []byte) (int, error) {
+	f(p)
+
+	return len(p), nil
+}
 
 // requestBodySize reports the payload received and whether it could be determined.
 // The buffer is measured wherever possible; a parsed multipart form falls back

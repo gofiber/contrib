@@ -4027,7 +4027,7 @@ func TestChunkedFormIsLeftToTheHandler(t *testing.T) {
 // body would get past the handler's own limit, and Body() would write one that is parsed back
 // into memory with its files.
 func TestFormIsLeftAlone(t *testing.T) {
-	const fileSize = 1 << 20
+	const partSize = 1 << 20
 	for name, tc := range map[string]struct {
 		mediaType, boundary string
 		stream              bool // middleware in front reads the form off it
@@ -4056,13 +4056,14 @@ func TestFormIsLeftAlone(t *testing.T) {
 			})
 
 			form := "--" + tc.boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n" +
-				strings.Repeat("u", fileSize) + "\r\n--" + tc.boundary + "--\r\n"
+				strings.Repeat("u", partSize) + "\r\n--" + tc.boundary + "\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\n" +
+				strings.Repeat("u", partSize) + "\r\n--" + tc.boundary + "--\r\n"
 			req := httptest.NewRequest(fiber.MethodPost, "/upload", strings.NewReader(form))
 			req.Header.Set(fiber.HeaderContentType, tc.mediaType+"; boundary="+tc.boundary)
 			if _, err := app.Test(req, noTimeoutConfig); err != nil {
 				t.Fatalf("unexpected request error: %v", err)
 			}
-			if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= fileSize {
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= partSize {
 				t.Fatalf("expected the form not to be copied, got %d bytes allocated", allocated)
 			}
 			series := `http_request_size_bytes_sum{method="POST",path="/upload",status_code="200"}`
