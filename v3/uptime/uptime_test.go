@@ -669,6 +669,50 @@ func TestHandlerWorksUnderPrefixMount(t *testing.T) {
 	requireEqual(t, fiber.StatusOK, resp.StatusCode)
 }
 
+// Middleware that an application registers for the path of the page must not miss
+// it, so no mount point serves the page at a second path.
+func TestHandlerServesOnePathPerMount(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		mount, uiPath     string
+		served, notServed []string
+	}{
+		{"/api", "", []string{"/api/uptime", "/api/uptime/", "/api/uptime/api/status"}, []string{"/api//uptime", "/api//uptime/api/status"}},
+		{"/api/", "", []string{"/api/uptime"}, []string{"/api//uptime"}},
+		{"/api", "/api/uptime", []string{"/api/uptime", "/api/uptime/api/status"}, []string{"/api/api/uptime", "/api//api/uptime"}},
+		{"/Api", "/api/uptime", []string{"/api/uptime"}, []string{"/Api/api/uptime", "/Api//api/uptime"}},
+		{"/uptime", "", []string{"/uptime", "/uptime/api/status"}, []string{"/uptime/uptime"}},
+		{"/up", "", []string{"/up/uptime"}, []string{"/uptime"}},
+		{"/uptime/api/status", "", []string{"/uptime/api/status"}, []string{"/uptime/api/status/uptime"}},
+		{"/ops/:region", "/ops/eu/uptime", []string{"/ops/eu/uptime"}, []string{"/ops/:region/ops/eu/uptime"}},
+		{"/", "/", []string{"/", "/api/status"}, []string{"//api/status"}},
+		{"/api", "/", []string{"/api", "/api/", "/api/api/status"}, []string{"/api/status", "/api//api/status"}},
+	} {
+		handler := newSnapshotUptimeWithConfig(newSnapshotStore(), Config{
+			ServiceID:      "api",
+			SampleInterval: time.Second,
+			UI:             UIConfig{Path: tt.uiPath},
+		}).handler()
+		subApp := fiber.New()
+		subApp.Use(handler)
+		for name, mounted := range map[string]any{"prefix": handler, "sub-app": subApp} {
+			app := fiber.New()
+			app.Use(tt.mount, mounted)
+			for status, paths := range map[int][]string{fiber.StatusOK: tt.served, fiber.StatusNotFound: tt.notServed} {
+				for _, path := range paths {
+					resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "http://example.com"+path, nil))
+					requireNoError(t, err)
+					requireNoError(t, resp.Body.Close())
+					if resp.StatusCode != status {
+						t.Errorf("%s %q with UI.Path %q: GET %s = %d, want %d", name, tt.mount, tt.uiPath, path, resp.StatusCode, status)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestNewPanicsOnInvalidConfig(t *testing.T) {
 	t.Parallel()
 

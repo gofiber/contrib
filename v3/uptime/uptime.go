@@ -17,6 +17,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	fiberredis "github.com/gofiber/storage/redis/v3"
+	"github.com/gofiber/utils/v2"
 )
 
 // IDGenerator generates instance IDs.
@@ -374,11 +375,8 @@ func (u *runtime) handler() fiber.Handler {
 			return c.Next()
 		}
 
-		uiPath := u.config.UI.Path
-		route := matchUptimeRoute(c.Path(), uiPath)
-		if route == "" {
-			route = matchUptimeRoute(middlewareRelativePath(c), uiPath)
-		}
+		page := dashboardPath(c, u.config.UI.Path)
+		route := matchUptimeRoute(c.Path(), page)
 		if route == "" {
 			return c.Next()
 		}
@@ -391,7 +389,7 @@ func (u *runtime) handler() fiber.Handler {
 
 		switch route {
 		case routeDashboard:
-			return u.serveDashboard(c, dashboardAPIPath(c.Path()))
+			return u.serveDashboard(c, page+"/api/status")
 		case routeStatus:
 			return u.serveStatusJSON(c)
 		default:
@@ -405,41 +403,41 @@ const (
 	routeStatus    = "status"
 )
 
-func matchUptimeRoute(path, uiPath string) string {
+func matchUptimeRoute(path, page string) string {
 	switch path {
-	case uiPath, uiPath + "/":
+	case page, page + "/":
 		return routeDashboard
-	case uiPath + "/api/status":
+	case page + "/api/status":
 		return routeStatus
 	default:
 		return ""
 	}
 }
 
-func middlewareRelativePath(c fiber.Ctx) string {
-	path := c.Path()
+// dashboardPath returns the path of the dashboard under the mount point that the
+// request came through. There is only one, so that the middleware an application
+// registers for that path always runs in front of the page.
+func dashboardPath(c fiber.Ctx, uiPath string) string {
+	uiPath = strings.TrimSuffix(uiPath, "/") // only the root has one
 	if !c.IsMiddleware() {
-		return path
+		return uiPath
 	}
-	prefix := strings.TrimSuffix(c.FullPath(), "/*")
-	if prefix == "" || prefix == "/" {
-		return path
+	// The router ignores a slash at the end of a pattern, and that of a mounted
+	// sub-app always has one.
+	mount := strings.TrimSuffix(strings.TrimRight(c.FullPath(), "/"), "/*")
+	switch {
+	case strings.ContainsAny(mount, `:*+\`), // not a literal path
+		containsPath(mount, uiPath),
+		uiPath != "" && utils.EqualFold(mount, uiPath+"/api/status"): // for the JSON alone
+		return uiPath
 	}
-	if path == prefix {
-		return "/"
-	}
-	if strings.HasPrefix(path, prefix+"/") {
-		return path[len(prefix):]
-	}
-	return path
+	return mount + uiPath
 }
 
-func dashboardAPIPath(path string) string {
-	path = strings.TrimRight(path, "/")
-	if path == "" {
-		return "/api/status"
-	}
-	return path + "/api/status"
+// containsPath compares like the router, which ignores case by default.
+func containsPath(mount, path string) bool {
+	mount, path = mount+"/", path+"/"
+	return len(path) >= len(mount) && utils.EqualFold(path[:len(mount)], mount)
 }
 
 func (u *runtime) serveStatusJSON(c fiber.Ctx) error {

@@ -548,8 +548,10 @@ Requests outside `UI.Path`, including unknown uptime subpaths, are passed to the
 next handler.
 
 The handler matches request paths against `UI.Path` (default `/uptime`).
-When mounted under a Fiber group or `Use` prefix, the match is relative to that
-mount point.
+When mounted under a Fiber group, a `Use` prefix, or in a sub-app, the match is
+relative to that mount point. If `UI.Path` already starts with the mount point,
+or the mount point has route parameters, `UI.Path` is the full path. Each mount
+serves the page at this one path only.
 
 The middleware does not read request bodies, capture response bodies, or wrap
 business handlers. Process heartbeats and endpoint probes are run by background
