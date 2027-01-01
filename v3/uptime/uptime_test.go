@@ -1115,6 +1115,26 @@ func TestCloseEndsSnapshotRefresh(t *testing.T) {
 	})
 }
 
+// A store that ignores its context, such as a Redis client without timeouts, must not hold up the shutdown.
+func TestCloseGivesUpOnHangingStore(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(time.Hour) // Lets the refresh end.
+		store := &slowListStore{snapshotStore: newSnapshotStore()}
+		u, err := newWithStore(normalizedTestConfig(t, Config{ServiceID: "worker", SampleInterval: 2 * time.Hour}), store, time.Now())
+		requireNoError(t, err)
+		store.delay = time.Hour
+		ended, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = u.cachedSnapshot(ended) // Leaves the refresh behind.
+		requireError(t, err)
+		started := time.Now()
+		requireError(t, u.close())
+		requireEqual(t, shutdownWait, time.Since(started))
+	})
+}
+
 func TestCachedSnapshotContainsStorePanic(t *testing.T) {
 	t.Parallel()
 
@@ -1950,7 +1970,45 @@ func TestProbeTransportKeepsHTTP2(t *testing.T) {
 	t.Parallel()
 
 	transport := probeTransport(context.Background(), new(http.Transport)).(*http.Transport)
-	requireEqual(t, true, transport.ForceAttemptHTTP2)
+	transport.CloseIdleConnections() // sets up HTTP/2
+	requireEqual(t, true, transport.TLSNextProto["h2"] != nil)
+}
+
+// A probe speaks the protocols of the application's transport, but HTTP/2 on a connection of its own.
+func TestEndpointProbeKeepsProtocols(t *testing.T) {
+	t.Parallel()
+
+	for _, protocol := range []string{"h2", "custom"} {
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor != 2 {
+				w.WriteHeader(http.StatusHTTPVersionNotSupported)
+			}
+		}))
+		server.EnableHTTP2, server.TLS = true, &tls.Config{NextProtos: []string{protocol}}
+		server.StartTLS()
+		t.Cleanup(server.Close)
+
+		config := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		config.NextProtos = []string{"custom"}
+		answer := func(status int) func(string, *tls.Conn) http.RoundTripper {
+			return func(string, *tls.Conn) http.RoundTripper {
+				return probeResultTransport(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+				})
+			}
+		}
+		u := &runtime{httpClient: &http.Client{Transport: &http.Transport{
+			TLSClientConfig: config,
+			TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{
+				"h2":     answer(http.StatusInternalServerError),
+				"custom": answer(http.StatusOK),
+			},
+		}}}
+		probe := newEndpointProbe(EndpointConfig{ID: "health", URL: server.URL, Timeout: 5 * time.Second})
+		if !u.probeEndpoint(context.Background(), probe) {
+			t.Errorf("the probe of a target that speaks %s failed", protocol)
+		}
+	}
 }
 
 func TestProbeResultRecordTarget(t *testing.T) {

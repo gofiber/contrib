@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"net"
@@ -89,6 +90,10 @@ const (
 	// The client converts the target of a redirect, which takes seconds for one of
 	// several megabytes, whatever the timeout. No ordinary endpoint sends this much.
 	probeMaxHeaderBytes = 256 << 10
+
+	// The shutdown waits this long for a store call or a callback that ignores its
+	// canceled context. A Redis client gives up after 5 seconds by default.
+	shutdownWait = 10 * time.Second
 )
 
 // New creates a Fiber handler that records uptime and serves the dashboard/API.
@@ -316,9 +321,14 @@ func probeTransport(ctx context.Context, base http.RoundTripper) http.RoundTripp
 		transport.MaxResponseHeaderBytes = probeMaxHeaderBytes
 	}
 	if shared.TLSNextProto["h2"] != nil {
-		// The dial function would turn HTTP/2 off, and the copied entry may put
-		// connections into a pool that the application uses.
-		transport.ForceAttemptHTTP2, transport.TLSNextProto = true, nil
+		// The copied entry may put connections into a pool that the application uses.
+		// Without it, the dial function or another entry would turn HTTP/2 off.
+		delete(transport.TLSNextProto, "h2")
+		if transport.Protocols == nil {
+			transport.Protocols = new(http.Protocols)
+			transport.Protocols.SetHTTP1(true)
+			transport.Protocols.SetHTTP2(true)
+		}
 	}
 	legacyDial, legacyDialTLS := shared.Dial, shared.DialTLS //nolint:staticcheck // Deprecated, but still in effect.
 	dial := shared.DialContext
@@ -372,9 +382,19 @@ func (u *runtime) close() error {
 			u.snapshotMu.Lock()
 			u.cancel() // Under the lock, so that no refresh starts after it.
 			u.snapshotMu.Unlock()
-			u.refreshes.Wait()
-			if u.done != nil {
-				<-u.done
+			stopped := make(chan struct{})
+			go func() {
+				defer close(stopped)
+				u.refreshes.Wait()
+				if u.done != nil {
+					<-u.done
+				}
+			}()
+			select {
+			case <-stopped:
+			case <-time.After(shutdownWait):
+				err = errors.New("uptime: a store call, probe or callback goes on although its context is canceled")
+				return
 			}
 		}
 		if u.store != nil {

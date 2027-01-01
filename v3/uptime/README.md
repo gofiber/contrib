@@ -592,7 +592,9 @@ recorder and Fiber handlers.
 `Config.App` is required so `New` can register a Fiber shutdown hook that stops
 the uptime runtime. The caller owns the Redis storage lifecycle and should close
 it after the app has shut down, for example from `OnPostShutdown` or a signal
-handler that closes Redis after `app.Shutdown` returns.
+handler that closes Redis after `app.Shutdown` returns. A store call or callback that
+ignores its canceled context, such as one of a Redis client without timeouts, holds up
+the shutdown for 10 seconds at most.
 
 ## Security notes
 
