@@ -18,6 +18,7 @@ import (
 	"github.com/gofiber/contrib/v3/circuitbreaker"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -188,6 +189,24 @@ func TestOpenRejectsWithOnOpen(t *testing.T) {
 	resp := get(t, app, "/ok")
 	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
 	require.Equal(t, 1, openCalls)
+}
+
+func TestRefusalsStayOutOfSharedCaches(t *testing.T) {
+	t.Parallel()
+
+	cb := circuitbreaker.New(circuitbreaker.Config{OnOpen: func(c fiber.Ctx) error {
+		return c.SendString("fallback")
+	}})
+	app := fiber.New()
+	app.Use(cache.New(), circuitbreaker.Middleware(cb))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("OK") })
+
+	cb.ForceOpen()
+	get(t, app, "/")
+	cb.ForceClose()
+	body, err := io.ReadAll(get(t, app, "/").Body)
+	require.NoError(t, err)
+	require.Equal(t, "OK", string(body), "the fallback outlived the open circuit")
 }
 
 func TestRecoversToHalfOpenOnTheClock(t *testing.T) {

@@ -225,6 +225,9 @@ func (cb *CircuitBreaker) serve(c fiber.Ctx, next func() error) error {
 
 	allowed, adm, release := cb.admit(cb.clock())
 	if !allowed {
+		// Otherwise a shared cache could go on serving the refusal after the circuit has closed.
+		c.Set(fiber.HeaderCacheControl, "no-store")
+
 		// New never leaves these nil; the guards spare a hand-built one.
 		if adm.state == StateHalfOpen && cb.config.OnHalfOpen != nil {
 			return cb.config.OnHalfOpen(c)

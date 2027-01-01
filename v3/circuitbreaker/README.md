@@ -126,7 +126,8 @@ reclaims it, or `Timeout` has passed since it was taken.
 ### About the callbacks
 
 `OnOpen` and `OnHalfOpen` write the response for a request the circuit breaker refused
-itself; `OnClose` writes nothing. None of them is a transition observer, and none fires
+itself; `OnClose` writes nothing. A refused request carries `Cache-Control: no-store` unless
+the handler sets another value. None of them is a transition observer, and none fires
 when the circuit merely changes state:
 
 - `OnOpen` fires for each request *refused while* open — not at the moment the circuit opens.
