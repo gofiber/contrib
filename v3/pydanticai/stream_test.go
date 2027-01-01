@@ -3075,6 +3075,27 @@ func Test_APanicWhileValidatingTheArgumentsOfAToolCallEndsTheRunWithAnError(t *t
 	require.Contains(t, logs.String(), "goroutine ", "the stack of the panic")
 }
 
+type unencodableArgs struct{}
+
+func (unencodableArgs) MarshalJSON() ([]byte, error) { panic("bug in MarshalJSON of the arguments") }
+
+// The agent encodes valid arguments again. One call is enough to see who recovers a panic of that:
+// with more calls, a panic that nothing recovers would end the test binary.
+func Test_Run_APanicWhileEncodingTheArgumentsOfAToolCallFailsTheRun(t *testing.T) {
+	// Not parallel: captureLog replaces the global log.
+	captureLog(t)
+
+	agent := ai.NewAgent[struct{}, string](toolCallsModel("checked"))
+	ai.AddSimpleTool(agent, "checked", func(context.Context, unencodableArgs) (string, error) { return "ok", nil })
+	app, ends, recovered := runBehindRecover(agent)
+
+	resp, body := post(t, app, "/ask", runBody)
+	require.Empty(t, recovered, "Run recovered the panic, not the recover middleware")
+	require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+	require.Equal(t, "Internal Server Error", body)
+	require.ErrorContains(t, receive(t, ends, "OnRunEnd").err, "panic in the run: bug in MarshalJSON of the arguments")
+}
+
 func Test_ARunThatAToolCanceledEndsWithoutAnError(t *testing.T) {
 	t.Parallel()
 

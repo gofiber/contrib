@@ -760,12 +760,17 @@ func (c supervisor[Deps]) WrapToolCall(
 
 // WrapToolValidation does the same for the code that decodes and validates the
 // arguments of a tool call, which the agent runs before the call and outside
-// WrapToolCall: the UnmarshalJSON of the arguments, their validators and hooks.
+// WrapToolCall: the UnmarshalJSON of the arguments, their validators and hooks. The
+// agent encodes the arguments again once this has returned, where nothing recovers a
+// panic of their MarshalJSON: they are encoded here before, to fail the run instead.
 func (c supervisor[Deps]) WrapToolValidation(
 	ctx context.Context, _ *ai.RunInfo, _ ai.ToolHookContext, rawArgs json.RawMessage, next ai.ToolValidationFunc,
 ) (validated any, err error) {
 	defer recoverPanic(c.failed(&validated, &err))
-	return next(ctx, rawArgs)
+	if validated, err = next(ctx, rawArgs); err == nil {
+		_, _ = json.Marshal(validated) // the agent reports an error itself
+	}
+	return validated, err
 }
 
 // BeforeModelRequest forgets a panic that the run survived. The agent answers a
