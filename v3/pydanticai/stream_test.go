@@ -1340,6 +1340,14 @@ func (d receiverDeps) SetAGUIRunInput(input agui.ForwardedInput) error {
 	return d.err
 }
 
+// refusesOnce refuses the first input that it is given, as deps do that check a request once.
+type refusesOnce struct{ once *sync.Once }
+
+func (d refusesOnce) SetAGUIRunInput(agui.ForwardedInput) (err error) {
+	d.once.Do(func() { err = fiber.ErrForbidden })
+	return err
+}
+
 func Test_AGUI_DepsThatReceiveTheInput(t *testing.T) {
 	t.Parallel()
 
@@ -1390,6 +1398,19 @@ func Test_AGUI_DepsThatReceiveTheInput(t *testing.T) {
 		require.Nil(t, end.run, "the agent did not start the run")
 		require.False(t, called.Load())
 	})
+
+	t.Run("are not given it again once they refused it", func(t *testing.T) {
+		t.Parallel()
+
+		model, called := unreachableModel()
+		app := newApp("/agui", AGUI(ai.NewAgent[refusesOnce, string](model), AGUIConfig[refusesOnce]{
+			Deps: func(fiber.Ctx) (refusesOnce, error) { return refusesOnce{once: new(sync.Once)}, nil },
+		}))
+
+		_, stream := post(t, app, "/agui", body)
+		require.Equal(t, "Forbidden", aguiFailure(t, stream))
+		require.False(t, called.Load(), "the agent ran for an input that its deps refused")
+	})
 }
 
 func Test_AGUI_APanicWhileTheRequestIsCheckedEndsTheStreamWithAnError(t *testing.T) {
@@ -1410,7 +1431,7 @@ func Test_AGUI_APanicWhileTheRequestIsCheckedEndsTheStreamWithAnError(t *testing
 	require.Equal(t, fiber.StatusOK, resp.StatusCode)
 	require.Equal(t, "Internal Server Error", aguiFailure(t, body))
 	require.ErrorContains(t, receive(t, closed, "OnClose"), "panic in the run: bug in SetAGUIRunInput")
-	require.EqualValues(t, 2, calls.Load(), "the check and the run")
+	require.EqualValues(t, 1, calls.Load(), "the run fails with the panic of the check")
 	require.Equal(t, 1, strings.Count(logs.String(), "panic in the run: bug in SetAGUIRunInput"), "logged once")
 	require.False(t, called.Load())
 }

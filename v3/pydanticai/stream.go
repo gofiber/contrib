@@ -132,8 +132,8 @@ type AGUIConfig[Deps any] = StreamConfig[Deps, agui.Config]
 // events. A request whose messages or tools the adapter rejects, such as a tool
 // without a name, is answered with 400 and the reason of the adapter. Checking that
 // gives deps that implement agui.RunInputReceiver the input a first time, before
-// the run gives it to them. AGUI panics when agent is nil or the adapter config is
-// invalid.
+// the run gives it to them; the run fails if they refuse it either time. AGUI panics
+// when agent is nil or the adapter config is invalid.
 func AGUI[Deps, Output any](agent *ai.Agent[Deps, Output], config ...AGUIConfig[Deps]) fiber.Handler {
 	var cfg AGUIConfig[Deps]
 	if len(config) > 0 {
@@ -322,13 +322,20 @@ func stream[Deps, A, In, E any](
 	p *protocol[E],
 	runStream func(ctx context.Context, input In, deps Deps, options ...ai.RunOption) iter.Seq2[E, error],
 ) error {
-	if err := rejection(c.Context(), p, request, runStream); err != nil {
+	refused, err := rejection(c.Context(), p, request, runStream)
+	if err != nil {
 		return err
+	}
+	if refused != nil {
+		// The run fails with it. Do not ask the deps again: they may accept the input then.
+		runStream = func(context.Context, In, Deps, ...ai.RunOption) iter.Seq2[E, error] {
+			return func(yield func(E, error) bool) { yield(p.failure, refused) }
+		}
 	}
 	if p.header != "" {
 		c.Set(p.header, p.headerValue)
 	}
-	err := serveStream(c, cfg, request.deps, request.options,
+	err = serveStream(c, cfg, request.deps, request.options,
 		func(ctx context.Context, run *supervisedRun[Deps], options []ai.RunOption, send func([]byte) error) error {
 			return relay(ctx, p, func(ctx context.Context, options ...ai.RunOption) iter.Seq2[E, error] {
 				return runStream(ctx, request.input, request.deps, options...)
@@ -345,22 +352,22 @@ func stream[Deps, A, In, E any](
 // rejects, with its reason. The adapter reports that with the first item of its
 // stream, before it runs the agent, and the net/http handlers of pydantic-ai-go
 // answer it with 400 too. Taking that item prepares the input and no more, as the
-// agent starts with the next one. The stream then prepares the input again, and
-// recovers a panic of that where nothing else would: so one is dropped here.
+// agent starts with the next one. Another error of that item, such as that of deps
+// that refuse the input, or a panic is returned as refused: the run fails with it.
 func rejection[Deps, In, E any](
 	ctx context.Context,
 	p *protocol[E],
 	request *admission[Deps, In],
 	runStream func(ctx context.Context, input In, deps Deps, options ...ai.RunOption) iter.Seq2[E, error],
-) (rejected error) {
-	defer func() { _ = recover() }()
+) (refused, rejected error) {
+	defer recoverPanic(func(panicErr error) { refused = panicErr })
 	for _, err := range runStream(ctx, request.input, request.deps, request.options...) {
-		if err != nil && errors.Is(err, p.invalid) {
-			rejected = fiber.NewError(fiber.StatusBadRequest, err.Error())
+		if errors.Is(err, p.invalid) {
+			return nil, fiber.NewError(fiber.StatusBadRequest, err.Error())
 		}
-		break
+		return err, nil
 	}
-	return rejected
+	return nil, nil
 }
 
 // relay sends the events of a run and returns why the stream ended: nil when the
