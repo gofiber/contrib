@@ -332,13 +332,11 @@ sub-app's own `ErrorHandler` for its routes, and a 500 when the error handler
 itself fails.
 
 A request Fiber's `timeout` middleware answered is recorded with the response
-that middleware sent, a 503 by default. The one on `c` stays with the handler,
-which may still be writing it, so such a response carries no trace headers, and
-the handler keeps the context the timeout middleware gave it.
-`CustomResponseAttributes`, `CustomResponseMetricAttributes` and
-`SpanNameFormatter` still get `c` for such a request, while its handler may
-still be running: they must not read `c.Response()` or anything the handler
-changes.
+that middleware sent, a 503 by default. `c` stays with the handler, which may
+still be using it, so such a response carries no trace headers, and the handler
+keeps the context the timeout middleware gave it. `CustomResponseAttributes`,
+`CustomResponseMetricAttributes` and `SpanNameFormatter` are not called for
+such a request, which gets the default span name.
 As Fiber's logger does, the middleware returns the timeout error for such a
 request, so middleware registered before it, such as `cache`, leaves that response
 alone; an error-handling middleware registered before it should check

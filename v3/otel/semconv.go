@@ -343,8 +343,8 @@ func requestBodyRead(c fiber.Ctx) bool {
 }
 
 // responseBodySize returns the response body size and whether it is known.
-func responseBodySize(c fiber.Ctx, response *fasthttp.Response) (int64, bool) {
-	if responseBodySuppressed(c, response) {
+func responseBodySize(method string, response *fasthttp.Response) (int64, bool) {
+	if responseBodySuppressed(method, response) {
 		return 0, true
 	}
 
@@ -379,8 +379,8 @@ func bodyStreamSize(stream io.Reader) (int64, bool) {
 }
 
 // responseBodySuppressed mirrors fasthttp's mustSkipBody, and Fiber, which drops a 205's body: only headers are sent.
-func responseBodySuppressed(c fiber.Ctx, response *fasthttp.Response) bool {
-	if c.Method() == fiber.MethodHead || response.SkipBody {
+func responseBodySuppressed(method string, response *fasthttp.Response) bool {
+	if method == fiber.MethodHead || response.SkipBody {
 		return true
 	}
 

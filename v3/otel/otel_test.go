@@ -570,6 +570,129 @@ func TestTimedOutRequestReturnsTheTimeoutError(t *testing.T) {
 	require.NoError(t, <-errs)
 }
 
+// A timed-out handler goes on using its request: nothing of it is read or written, and no callback gets it.
+func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
+	t.Parallel()
+
+	unavailable := semconv.HTTPResponseStatusCode(http.StatusServiceUnavailable)
+	for name, tc := range map[string]struct {
+		// byHand puts the handler in an app run on c.RequestCtx(): timeout.New then abandons that app's Ctx.
+		byHand, underLongerTimeout, panics bool
+		recorded                           attribute.KeyValue
+	}{
+		"same app":                               {recorded: unavailable},
+		"same app, then a panic":                 {panics: true, recorded: panicErrorType},
+		"app run by hand":                        {byHand: true, recorded: unavailable},
+		"app run by hand under a longer timeout": {byHand: true, underLongerTimeout: true, recorded: unavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			answered := make(chan struct{})
+			seen := make(chan string, 1)
+			expired := make(chan bool, 1)
+			errs := make(chan error, 1)
+			var calls atomic.Int32
+			attributes := func(fiber.Ctx) []attribute.KeyValue {
+				calls.Add(1)
+				return nil
+			}
+			sr := tracetest.NewSpanRecorder()
+			reader := metric.NewManualReader()
+
+			mw := New(
+				WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))),
+				WithMeterProvider(metric.NewMeterProvider(metric.WithReader(reader))),
+				WithTraceResponseHeader("X-Trace-Id"),
+				WithCustomResponseAttributes(attributes),
+				WithCustomResponseMetricAttributes(attributes),
+				WithSpanNameFormatter(func(fiber.Ctx) string {
+					calls.Add(1)
+					return "custom"
+				}),
+			)
+			if tc.underLongerTimeout {
+				mw = timeout.New(mw, timeout.Config{Timeout: time.Minute})
+			}
+			handler := timeout.New(func(c fiber.Ctx) error {
+				c.Request().Header.SetProtocol("HTTP/1.0")
+				<-answered
+				seen <- c.Response().Header.String()
+				expired <- c.Context().Err() != nil
+				return nil
+			}, timeout.Config{Timeout: 10 * time.Millisecond})
+			if tc.byHand {
+				inner := fiber.New()
+				inner.Get("/", handler)
+				handler = func(c fiber.Ctx) error {
+					inner.Handler()(c.RequestCtx())
+					return nil
+				}
+			}
+
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				errs <- err
+				return err
+			}, recoverer.New(), mw)
+			if tc.panics {
+				app.Use(func(c fiber.Ctx) error { panic(c.Next()) })
+			}
+			app.Get("/", handler)
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+			close(answered)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+			assert.Error(t, <-errs, "middleware before us is not kept off the handler's response")
+			assert.NotContains(t, <-seen, "X-Trace-Id")
+			assert.True(t, <-expired, "the handler lost its deadline")
+			assert.Zero(t, calls.Load(), "callbacks that got c")
+
+			spans := sr.Ended()
+			require.Len(t, spans, 1)
+			assert.Equal(t, "GET /", spans[0].Name())
+			assert.Contains(t, spans[0].Attributes(), tc.recorded)
+
+			var metrics metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(context.Background(), &metrics))
+			require.Len(t, metrics.ScopeMetrics, 1)
+			durations := metricPoints(t, metrics.ScopeMetrics[0])[MetricNameHTTPServerRequestDuration]
+			require.Len(t, durations, 1)
+			version, _ := durations[0].Value(semconv.NetworkProtocolVersionKey)
+			assert.Equal(t, "1.1", version.AsString())
+		})
+	}
+}
+
+// go test -race: fasthttp may be sending the timeout response while headers are captured from it.
+// Not parallel: other tests would put the two in order by accident.
+func TestCapturedHeadersOfTimeoutResponse(t *testing.T) {
+	sr := tracetest.NewSpanRecorder()
+	app := fiber.New(fiber.Config{ServerHeader: "Fiber"})
+	app.Use(timeout.New(New(
+		WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))),
+		WithoutMetrics(true),
+		WithCapturedResponseHeaders("Server"),
+	), timeout.Config{
+		Timeout:   10 * time.Millisecond,
+		OnTimeout: func(c fiber.Ctx) error { return c.SendStatus(http.StatusServiceUnavailable) },
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		for c.RequestCtx().LastTimeoutErrorResponse() == nil { // what it does next is not ordered with the sending
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	})
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	require.Eventually(t, func() bool { return len(sr.Ended()) == 1 }, 5*time.Second, time.Millisecond)
+	assert.Contains(t, sr.Ended()[0].Attributes(), attribute.StringSlice("http.response.header.server", []string{"Fiber"}))
+}
+
 func TestGetSpanNotInstrumented(t *testing.T) {
 	var gotSpan oteltrace.Span
 

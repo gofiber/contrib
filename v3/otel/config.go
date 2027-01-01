@@ -94,7 +94,8 @@ func WithLoggerProvider(provider otellog.LoggerProvider) Option {
 }
 
 // WithSpanNameFormatter takes a function that names recording spans once the route is known.
-// The default is "{method} {route}", or "{method}" without a route.
+// The default is "{method} {route}", or "{method}" without a route. It also names a request
+// that timed out, whose handler may still be using ctx.
 func WithSpanNameFormatter(f func(ctx fiber.Ctx) string) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.SpanNameFormatter = f
@@ -131,6 +132,7 @@ func WithCustomMetricAttributes(f func(ctx fiber.Ctx) []attribute.KeyValue) Opti
 // exported after the request ends, so copy strings read from fiber.Ctx methods
 // such as Params, Get, and GetRespHeader with utils.CopyString unless
 // fiber.Config.Immutable is enabled.
+// It is not called for a request that timed out, whose handler may still be using ctx.
 // If a response attribute callback panics, telemetry records an error with
 // error.type=response_callback_panic and omits the final HTTP status and response
 // size, which depend on outer recovery. The original panic propagates normally.
@@ -146,7 +148,7 @@ func WithCustomResponseAttributes(f func(ctx fiber.Ctx) []attribute.KeyValue) Op
 // Copy strings read from fiber.Ctx as described for WithCustomResponseAttributes,
 // and keep metric attributes low-cardinality because each distinct attribute
 // set creates a new metric series.
-// Callback panics are recorded as described for WithCustomResponseAttributes.
+// Timeouts and callback panics are handled as described for WithCustomResponseAttributes.
 func WithCustomResponseMetricAttributes(f func(ctx fiber.Ctx) []attribute.KeyValue) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.CustomResponseMetricAttributes = f

@@ -12,7 +12,6 @@ import (
 
 // startLog reads what the record needs while c is ours: once timeout.New gives up, the handler owns it.
 func (m *middleware) startLog(c fiber.Ctx, r *request) {
-	r.method = c.Method()
 	r.scheme = c.Scheme()
 	r.path = validString(string(c.Request().URI().Path()))
 	r.serverPort = m.serverPort(c)
