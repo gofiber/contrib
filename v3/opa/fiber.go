@@ -48,8 +48,7 @@ func New(cfg Config) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		input, err := cfg.InputCreationMethod(c)
 		if err != nil {
-			c.Response().SetStatusCode(fiber.StatusInternalServerError)
-			c.Response().SetBodyString(fmt.Sprintf("Error creating input: %s", err))
+			answer(c, fiber.StatusInternalServerError, fmt.Sprintf("Error creating input: %s", err))
 			return err
 		}
 		// A nil map leaves the input null unless query or headers have to go into it.
@@ -88,8 +87,7 @@ func New(cfg Config) fiber.Handler {
 		if err != nil {
 			// OPA errors can quote values the policy computed, so they go to the log, not the client.
 			log.Errorf("opa: error evaluating rego policy: %v", err)
-			c.Response().SetStatusCode(fiber.StatusInternalServerError)
-			c.Response().SetBodyString(evalErrorMessage)
+			answer(c, fiber.StatusInternalServerError, evalErrorMessage)
 			return fiber.NewError(fiber.StatusInternalServerError, evalErrorMessage)
 		}
 
@@ -123,9 +121,16 @@ func (c *Config) deny(ctx fiber.Ctx, allow func() (string, bool)) error {
 			}
 		}
 	}
-	ctx.Response().SetStatusCode(c.DeniedStatusCode)
-	ctx.Response().SetBodyString(c.DeniedResponseMessage)
+	answer(ctx, c.DeniedStatusCode, c.DeniedResponseMessage)
 	return nil
+}
+
+// answer writes a response in place of the handler. It is about this request and not about the URL, so a cache must
+// not store it, whatever an earlier middleware has set.
+func answer(c fiber.Ctx, status int, body string) {
+	c.Set(fiber.HeaderCacheControl, "no-store")
+	c.Response().SetStatusCode(status)
+	c.Response().SetBodyString(body)
 }
 
 // allowedMethods lists the methods the policy allows for the request. It reports false

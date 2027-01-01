@@ -778,6 +778,41 @@ func TestOpaDenialCarriesChallenge(t *testing.T) {
 	}
 }
 
+func TestOpaAnswersAreNotStored(t *testing.T) {
+	module := `
+package example.authz
+
+default allow := false
+
+allow if input.path == "/open"
+
+allow := "one value" if input.path == "/conflict"
+
+allow := "another" if input.path == "/conflict"
+`
+	app := fiber.New()
+	app.Use(func(ctx fiber.Ctx) error {
+		ctx.Set(fiber.HeaderCacheControl, "public, max-age=60")
+		return ctx.Next()
+	})
+	app.Use(New(Config{
+		RegoQuery:  "data.example.authz.allow",
+		RegoPolicy: bytes.NewBufferString(module),
+		InputCreationMethod: func(c fiber.Ctx) (map[string]any, error) {
+			if c.Path() == "/gone" {
+				return nil, fiber.ErrGone
+			}
+			return defaultInput(c)
+		},
+	}))
+
+	for path, want := range map[string]string{"/open": "public, max-age=60", "/denied": "no-store", "/conflict": "no-store", "/gone": "no-store"} {
+		resp, err := app.Test(httptest.NewRequest("GET", path, nil), fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+		assert.NoError(t, err)
+		assert.Equal(t, want, resp.Header.Get(fiber.HeaderCacheControl), path)
+	}
+}
+
 func TestOpaDenialOf405ListsAllowedMethods(t *testing.T) {
 	module := `
 package example.authz

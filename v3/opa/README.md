@@ -79,6 +79,8 @@ With `DeniedStatusCode` 405, a denial carries `Allow`, unless the response alrea
 
 With `DeniedStatusCode` 426, set the `Upgrade` header a 426 requires in a handler before this middleware, which keeps it; the middleware cannot know the protocol.
 
+A denial and an error of the middleware carry `Cache-Control: no-store`, so that a shared cache does not serve them to clients the policy allows.
+
 When the policy cannot be evaluated, the client gets a 500 with `Error evaluating rego policy` and the `ErrorHandler` gets a `*fiber.Error` with the same text. OPA's error can quote values the policy computed, so it is only logged.
 
 ```go
