@@ -167,7 +167,7 @@ The `Next`, `Origins` and `AllowEmptyOrigin` fields of the `websocket.Config` pa
 - **Burst bigger than `PollQueueMaxFrames`.** With the default `DropFramesOnOverflow = false`, emitting more than `PollQueueMaxFrames` (1024) frames before any GET drains them tears the session down with `ErrSendQueueClosed`. Either pace bursts, raise `PollQueueMaxFrames`, or set `DropFramesOnOverflow = true` to drop the offending frames + fire `EventError(ErrSendQueueOverflow)` instead.
 - **Body limit collision.** If your Fiber app sets `BodyLimit` lower than `PollingMaxBufferSize`, fasthttp rejects the POST before our handler runs. Keep `BodyLimit` >= `PollingMaxBufferSize`.
 - **One `POST` at a time.** A `POST` that arrives while the previous one of the session is still being handled is answered with `400` and Engine.IO error code 3, like a second `GET`. `socket.io-client` waits for each answer; a client of your own must too.
-- **Compressed bodies.** A `POST` body may have one `gzip` or `deflate` coding. Any other one, or several, is answered with `400` and Engine.IO error code 3.
+- **Compressed bodies.** A `POST` body may have one `gzip` or `deflate` coding. Any other one, or several, is answered with `400` and Engine.IO error code 3. A body that cannot be decoded, or is larger than `BodyLimit` once it is, ends the session as well.
 
 ### Tunable globals
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -726,11 +727,9 @@ func encodePollingFrames(frames [][]byte) []byte {
 // Concurrent POSTs on the same sid are rejected like concurrent GETs, see
 // drainPolling.
 func ingestPolling(c fiber.Ctx, kws *Websocket) error {
-	// Before the body is materialised, not after. Body() is not a free read
-	// of what fasthttp already holds: a Content-Encoding body is
-	// decompressed into a fresh buffer sized by the app's BodyLimit rather
-	// than PollingMaxBufferSize, and fiber.Config.Immutable copies even an
-	// identity body.
+	// Before the body is read, not after: decoding one takes a buffer of up to
+	// the app's BodyLimit rather than PollingMaxBufferSize, and
+	// fiber.Config.Immutable copies even a plain one.
 	if !kws.postGate.CompareAndSwap(false, true) {
 		return writePollingError(c, 3)
 	}
@@ -746,8 +745,9 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 		return writePollingError(c, 3)
 	}
 
-	src := c.Body()
-	if PollingMaxBufferSize > 0 && len(src) > PollingMaxBufferSize {
+	// Not c.Body, which returns the text of an error in the body's place.
+	src, err := c.Bind().BodyBytes()
+	if errors.Is(err, fiber.ErrRequestEntityTooLarge) || (PollingMaxBufferSize > 0 && len(src) > PollingMaxBufferSize) {
 		// Tear the session down: matching the WebSocket SetReadLimit
 		// behaviour, an oversized inbound payload is a protocol-level
 		// error, not just a single-request rejection. Without this an
@@ -755,6 +755,11 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 		// sessions alive in the pool until heartbeat reaps them.
 		kws.fireEvent(EventError, nil, ErrPollingBodyTooLarge)
 		kws.disconnected(ErrPollingBodyTooLarge)
+		return writePollingError(c, 3)
+	}
+	if err != nil {
+		// The packets it carried are lost, as after a failed read of a WebSocket.
+		kws.disconnected(fmt.Errorf("socketio: read polling POST: %w", err))
 		return writePollingError(c, 3)
 	}
 

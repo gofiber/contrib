@@ -1964,6 +1964,40 @@ func TestPollingMaxBufferSizeCountsDecodedBody(t *testing.T) {
 	}
 }
 
+// c.Body returns the text of an error in the place of a body it cannot read or
+// decode. That text must not be taken for packets, and the session ends.
+func TestPollingUnreadableBodyTearsDown(t *testing.T) {
+	const limit = 32 << 10
+	huge := strings.Repeat("6", limit+1)
+	gzipped := func(s string) string { return string(fasthttp.AppendGzipBytes(nil, []byte(s))) }
+	for _, tt := range []struct {
+		name, body, coding string
+		want               error
+	}{
+		{"gzip over BodyLimit", gzipped(huge), "gzip", ErrPollingBodyTooLarge},
+		{"stream over BodyLimit", huge, "", ErrPollingBodyTooLarge},
+		{"truncated gzip", gzipped(`42["n"]`)[:15], "gzip", io.ErrUnexpectedEOF},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resetSIOGlobals(t)
+			prevEnable := EnablePolling
+			EnablePolling = true
+			t.Cleanup(func() { EnablePolling = prevEnable })
+			disconnectErr := make(chan error, 1)
+			On(EventDisconnect, func(p *EventPayload) { disconnectErr <- p.Error })
+			app := fiber.New(fiber.Config{BodyLimit: limit, StreamRequestBody: true})
+			app.All("/", New(func(*Websocket) {}))
+
+			_, sid := pollAs(t, app, http.MethodGet, "", "", "")
+			pollAs(t, app, http.MethodPost, sid, "40", "")
+			status, body := pollAs(t, app, http.MethodPost, sid, tt.body, "", fiber.HeaderContentEncoding, tt.coding)
+			require.Equal(t, http.StatusBadRequest, status)
+			require.Contains(t, body, `"code":3`)
+			require.ErrorIs(t, await(t, disconnectErr), tt.want)
+		})
+	}
+}
+
 // A POST body may have one gzip or deflate coding. Others are refused before
 // they are decoded, and the session goes on.
 func TestPollingContentEncoding(t *testing.T) {

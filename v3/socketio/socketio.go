@@ -177,7 +177,8 @@ var (
 	// packets. Remaining packets in the frame are dropped.
 	ErrBatchPacketsExceeded = errors.New("socketio: batched frame exceeds MaxBatchPackets")
 	// ErrPollingBodyTooLarge is delivered to EventDisconnect when an
-	// inbound polling POST exceeds PollingMaxBufferSize. The session
+	// inbound polling POST exceeds PollingMaxBufferSize, or the BodyLimit
+	// of the app once it is decoded or read from a stream. The session
 	// is torn down to mirror the WebSocket SetReadLimit behaviour;
 	// repeated oversized POSTs would otherwise keep sessions alive
 	// until heartbeat reaped them.
