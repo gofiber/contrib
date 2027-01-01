@@ -272,6 +272,27 @@ func Test_Run_CustomPromptOwnsTheRequest(t *testing.T) {
 	}
 }
 
+// The application can keep the messages of a run, while c.Query is valid for one request only.
+func Test_Run_CustomPromptIsCopied(t *testing.T) {
+	t.Parallel()
+
+	var kept []string
+	handler := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), RunConfig[struct{}, string]{
+		Prompt:   func(c fiber.Ctx) (string, error) { return c.Query("q"), nil },
+		OnRunEnd: func(_ struct{}, run *ai.RunInfo, _ error) { kept = append(kept, run.Prompt().Content) },
+	})).Handler()
+
+	// The second request is read into the RequestCtx of the first, as the server does with its pool.
+	ctx := new(fasthttp.RequestCtx)
+	for _, prompt := range []string{"first", "other"} {
+		ctx.Request.Reset()
+		ctx.Request.Header.SetMethod(fiber.MethodPost)
+		ctx.Request.SetRequestURI("/ask?q=" + prompt)
+		handler(ctx)
+	}
+	require.Equal(t, []string{"first", "other"}, kept)
+}
+
 func Test_Run_CustomRespond(t *testing.T) {
 	t.Parallel()
 

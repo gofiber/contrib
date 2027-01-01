@@ -148,6 +148,9 @@ func Run[Deps, Output any](agent *ai.Agent[Deps, Output], config ...RunConfig[De
 			if prompt, err = cfg.Prompt(c); err != nil {
 				return err
 			}
+			// The run keeps it in its messages, which the application can store, while what c
+			// returns can point into the pooled request.
+			prompt = utils.CopyString(prompt)
 		} else {
 			request, err := admit[Deps, runRequest](c, limits, "run", cfg.Deps, cfg.RunOptions)
 			if err != nil {

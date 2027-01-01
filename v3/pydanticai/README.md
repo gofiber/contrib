@@ -119,7 +119,7 @@ app.Post("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[Deps]{
 }))
 ```
 
-The `ctx` of a tool carries the values of `c.Context()`, such as the span of the [otel](https://github.com/gofiber/contrib/tree/main/v3/otel) middleware, and ends with the run. Pass it to database and HTTP calls, so that they stop with the run, for example when the client of `AGUI` or `Vercel` disconnects. What `Deps` read from `c` stays valid for the whole run. Do not use `c` itself after the run.
+The `ctx` of a tool carries the values of `c.Context()`, such as the span of the [otel](https://github.com/gofiber/contrib/tree/main/v3/otel) middleware, and ends with the run. Pass it to database and HTTP calls, so that they stop with the run, for example when the client of `AGUI` or `Vercel` disconnects. What `Deps` and `RunOptions` read from `c` stays valid for the whole run. Copy a string that is kept for longer with `utils.CopyString` of `github.com/gofiber/utils/v2`, such as a conversation ID, or a token that is sent unchanged in a header: an HTTP/2 connection remembers the values of headers. Do not use `c` itself after the run.
 
 ### Run options
 
