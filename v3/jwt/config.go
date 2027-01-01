@@ -2,6 +2,8 @@ package jwtware
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -210,6 +212,7 @@ func makeCfg(config []Config) (cfg Config) {
 			cfg.KeyFunc = signingKeyFunc(cfg.SigningKey)
 		}
 	}
+	cfg.KeyFunc = usableKeys(cfg.KeyFunc)
 
 	// An extension that changes how the JWS is parsed cannot be handled by the
 	// application, whatever it declares: the parser has already decoded the
@@ -352,4 +355,44 @@ func signingKeyFunc(key SigningKey) jwt.Keyfunc {
 		}
 		return key.Key, nil
 	}
+}
+
+// maxRSAKeySize is the limit crypto/tls sets, in bits. crypto/rsa leaves one to
+// its caller: it verifies in time that grows with the square of the size, and
+// whoever serves a JWK Set chooses the size.
+const maxRSAKeySize = 8192
+
+// usableKeys wraps a key function, whatever it gets its keys from, so that no
+// token is verified with an unusable one.
+func usableKeys(next jwt.Keyfunc) jwt.Keyfunc {
+	return func(token *jwt.Token) (any, error) {
+		key, err := next(token)
+		if err != nil {
+			return nil, err
+		}
+		if set, ok := key.(jwt.VerificationKeySet); ok && slices.ContainsFunc(set.Keys, unusable) {
+			// The others stay. Cloned because requests may share the set.
+			set.Keys = slices.DeleteFunc(slices.Clone(set.Keys), unusable)
+			return set, nil
+		}
+		if unusable(key) {
+			return nil, fmt.Errorf("%w: it is empty, or an RSA key of more than %d bits", jwt.ErrInvalidKey, maxRSAKeySize)
+		}
+		return key, nil
+	}
+}
+
+// unusable reports whether a key is too large, or empty, which is what a lookup
+// without a match returns: anyone can sign with an empty secret, and verifying
+// with a public key that is not there panics.
+func unusable(key jwt.VerificationKey) bool {
+	switch key := key.(type) {
+	case []byte:
+		return len(key) == 0
+	case *rsa.PublicKey:
+		return key == nil || key.N == nil || key.N.BitLen() > maxRSAKeySize
+	case *ecdsa.PublicKey:
+		return key == nil || key.Curve == nil || key.X == nil || key.Y == nil //nolint:staticcheck // Verify panics without them
+	}
+	return false
 }

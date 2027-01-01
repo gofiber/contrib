@@ -2,8 +2,13 @@ package jwtware_test
 
 import (
 	"context"
+	stdecdsa "crypto/ecdsa"
+	"crypto/elliptic"
+	stdrsa "crypto/rsa"
+	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +17,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
@@ -189,6 +195,67 @@ func TestCriticalHeaderWrapsCustomKeyfunc(t *testing.T) {
 	header := map[string]any{"crit": []string{"exp_ext"}, "exp_ext": "value"}
 	resp := doGet(t, app, "Bearer "+signWith(t, jwt.MapClaims{"name": "John Doe"}, header))
 	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+}
+
+// TestUnusableKeyIsRefused covers keys that no token may be verified with: the
+// empty ones that a lookup returns without an error when it finds nothing, and
+// an RSA key so large that each token naming it keeps a CPU busy.
+func TestUnusableKeyIsRefused(t *testing.T) {
+	t.Parallel()
+
+	const refused, verified = "could not be verified", "signature is invalid"
+
+	encode := base64.RawURLEncoding.EncodeToString
+	unsigned := func(alg string) string {
+		return encode([]byte(`{"alg":"`+alg+`","kid":"k"}`)) + "." + encode([]byte(`{}`))
+	}
+	junk := "." + encode([]byte(strings.Repeat("x", 64)))
+	signedWithNothing, err := jwt.SigningMethodHS256.Sign(unsigned("HS256"), []byte{})
+	require.NoError(t, err)
+	rsaKey := func(bits int) *stdrsa.PublicKey {
+		return &stdrsa.PublicKey{N: new(big.Int).SetBit(big.NewInt(1), bits-1, 1), E: 65537}
+	}
+	jwkSet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"keys":[{"kty":"RSA","kid":"k","e":"AQAB","n":"`+encode(rsaKey(8193).N.Bytes())+`"}]}`)
+	}))
+	defer jwkSet.Close()
+
+	description := func(cfg jwtware.Config, token string) string {
+		app := fiber.New()
+		app.Use(recoverer.New(), jwtware.New(cfg))
+		app.Get("/ok", func(c fiber.Ctx) error { return c.SendString("OK") })
+		return doGet(t, app, "Bearer "+token).Header.Get(fiber.HeaderWWWAuthenticate)
+	}
+
+	for name, test := range map[string]struct {
+		key      any
+		token    string
+		expected string
+	}{
+		"no secret":         {[]byte(nil), unsigned("HS256") + "." + encode(signedWithNothing), refused},
+		"no RSA key":        {(*stdrsa.PublicKey)(nil), unsigned("RS256") + junk, refused},
+		"no ECDSA key":      {(*stdecdsa.PublicKey)(nil), unsigned("ES256") + junk, refused},
+		"zero ECDSA key":    {&stdecdsa.PublicKey{}, unsigned("ES256") + junk, refused},
+		"ECDSA curve only":  {&stdecdsa.PublicKey{Curve: elliptic.P256()}, unsigned("ES256") + junk, refused},
+		"RSA key too large": {rsaKey(8193), unsigned("RS256") + junk, refused},
+		"largest RSA key":   {rsaKey(8192), unsigned("RS256") + junk, verified},
+	} {
+		for _, key := range []any{test.key, jwt.VerificationKeySet{Keys: []jwt.VerificationKey{test.key}}} {
+			cfg := jwtware.Config{KeyFunc: func(*jwt.Token) (any, error) { return key, nil }}
+			require.Contains(t, description(cfg, test.token), test.expected, "%s, %T", name, key)
+		}
+	}
+	for _, cfg := range []jwtware.Config{
+		{SigningKeys: map[string]jwtware.SigningKey{"k": {Key: rsaKey(8193)}}},
+		{JWKSetURLs: []string{jwkSet.URL}},
+	} {
+		require.Contains(t, description(cfg, unsigned("RS256")+junk), refused)
+	}
+
+	// The other keys of a set stay in use.
+	keys := jwt.VerificationKeySet{Keys: []jwt.VerificationKey{[]byte(nil), []byte(defaultSigningKey)}}
+	app := protectedApp(jwtware.Config{KeyFunc: func(*jwt.Token) (any, error) { return keys, nil }})
+	require.Equal(t, fiber.StatusOK, doGet(t, app, "Bearer "+hamac[0].Token).StatusCode)
 }
 
 // TestChallengeOnRejection covers RFC 9110 Section 15.5.2 and RFC 6750

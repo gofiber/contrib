@@ -114,6 +114,9 @@ For an overview and additional examples, see the Fiber Extractors guide:
   whatever it likes out of the header, and a `SigningKey.Key` set to
   `jwt.UnsafeAllowNoneSignatureType` accepts `alg: none` by design; neither is
   something the middleware overrides.
+- **Unusable keys are refused**, whichever way they are configured: an empty key,
+  such as a `KeyFunc` returns when its lookup finds nothing, and an RSA key of
+  more than 8192 bits.
 - **Critical header parameters** (`crit`) are checked as
   [RFC 7515 Section 4.1.11](https://www.rfc-editor.org/rfc/rfc7515#section-4.1.11)
   requires: a token that marks a header parameter critical is rejected unless the
