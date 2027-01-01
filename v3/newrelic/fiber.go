@@ -60,6 +60,10 @@ var ConfigDefault = Config{
 	RequestHeaderFilter:    DefaultRequestHeaderFilter,
 }
 
+// recordingKey is the key of the user value that marks a request while the middleware with this config
+// records it.
+type recordingKey struct{ cfg *Config }
+
 func New(cfg Config) fiber.Handler {
 	var app *newrelic.Application
 	var err error
@@ -98,7 +102,17 @@ func New(cfg Config) fiber.Handler {
 	recordPanics := agentConfig.ErrorCollector.RecordPanics
 	hasErrorCallback := agentConfig.ErrorCollector.ErrorGroupCallback != nil
 
+	mark := recordingKey{&cfg}
+
 	return func(c fiber.Ctx) error {
+		// Routing was restarted. The pass under way records the request, or skips it.
+		request := c.RequestCtx()
+		if request.UserValue(mark) != nil {
+			return c.Next()
+		}
+		// Kept by a request that is skipped below: it is not recorded either when it is rerouted.
+		request.SetUserValue(mark, true)
+
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
 		}
@@ -133,7 +147,13 @@ func New(cfg Config) fiber.Handler {
 		fiber.StoreInContext(c, transactionKey, txn)
 		c.SetContext(newrelic.NewContext(c.Context(), txn))
 
-		defer timedOutStatus(c) // the chain may panic after a timeout
+		defer func() { // the chain may panic
+			// Not after a timeout, as the handler may still be using the user values, and not for a refusal:
+			// Fiber runs the error handler for it next, which may restart routing.
+			if timedOutStatus(c) == 0 && refusal == 0 {
+				request.SetUserValue(mark, nil)
+			}
+		}()
 		handlerErr := c.Next()
 		timedOut := timedOutStatus(c)
 
@@ -146,7 +166,7 @@ func New(cfg Config) fiber.Handler {
 		case handlerErr != nil:
 			statusCode = cfg.ErrorStatusCodeHandler(c, handlerErr)
 		default:
-			statusCode = c.RequestCtx().Response.StatusCode()
+			statusCode = request.Response.StatusCode()
 		}
 
 		if handlerErr != nil {

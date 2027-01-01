@@ -832,6 +832,7 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var contextErr error
+			var marked bool
 			answered, done := make(chan struct{}), make(chan struct{})
 			handler := timeout.New(func(c fiber.Ctx) error {
 				defer close(done)
@@ -839,6 +840,11 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 				c.Status(http.StatusTeapot)
 				<-answered
 				contextErr = c.Context().Err()
+				c.RequestCtx().VisitUserValuesAll(func(key, value any) {
+					if _, ok := key.(recordingKey); ok {
+						marked = value != nil
+					}
+				})
 				return nil
 			}, timeout.Config{
 				Timeout:   10 * time.Millisecond,
@@ -873,7 +879,53 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 			assert.Equal(t, tt.reported, reported.Class)
 			assert.False(t, called, "ErrorStatusCodeHandler got c")
 			assert.ErrorIs(t, contextErr, context.DeadlineExceeded, "the handler lost its deadline")
+			assert.True(t, marked, "the handler's user values were written to")
 		})
+	}
+}
+
+// A request is recorded once when a handler restarts routing, and not at all if Next skipped it.
+func TestRestartedRouting(t *testing.T) {
+	restart := func(c fiber.Ctx) error {
+		c.Path("/new")
+		return c.RestartRouting()
+	}
+	nrApp, _ := newAgent(t)
+	passes := 0
+	transactions := make(map[*newrelic.Transaction]bool)
+	app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, _ error) error { return restart(c) }})
+	app.Use(recoverer.New())
+	app.Use(New(Config{Application: nrApp, Next: func(fiber.Ctx) bool { return true }})) // decides for itself only
+	app.Use(New(Config{Application: nrApp, Next: func(c fiber.Ctx) bool { return c.Path() == "/skipped" }}))
+	app.Use(func(c fiber.Ctx) error {
+		passes++
+		if txn := FromContext(c); txn != nil {
+			transactions[txn] = true
+		}
+		return c.Next()
+	})
+	app.Post("/restarts", restart)
+	app.Post("/skipped", restart)
+	app.Post("/fails", func(fiber.Ctx) error { return fiber.ErrForbidden })
+	app.Post("/panics", func(fiber.Ctx) error { panic("failed") })
+	app.Post("/new", func(c fiber.Ctx) error { return c.SendStatus(http.StatusOK) })
+
+	for _, tt := range []struct {
+		target, body string
+		transactions int
+	}{
+		{target: "/restarts", transactions: 1},
+		{target: "/skipped", transactions: 0},
+		// The ErrorHandler restarts these, after the first transaction has ended.
+		{target: "/fails", transactions: 2},
+		{target: "/panics", transactions: 2},
+		{target: "/refused", body: "too large", transactions: 1}, // recorded with its refusal
+	} {
+		passes = 0
+		clear(transactions)
+		_, _ = app.Test(httptest.NewRequest(http.MethodPost, tt.target, strings.NewReader(tt.body)))
+		assert.Equal(t, 2, passes, tt.target)
+		assert.Len(t, transactions, tt.transactions, tt.target)
 	}
 }
 
