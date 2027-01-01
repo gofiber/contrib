@@ -3,6 +3,7 @@
 package event
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"maps"
@@ -76,6 +77,8 @@ var (
 	// panics on a connection still being accepted fires both, unless it had
 	// already closed the connection.
 	ErrorCallbackPanic = errors.New("connection callback panicked")
+
+	errInvalidUTF8 = errors.New("websocket/event: text message is not valid UTF-8")
 )
 
 var (
@@ -652,7 +655,7 @@ func (kws *Websocket) GetStringAttribute(key string) string {
 // fires EventError on the originating connection (kws); unlike the package-level
 // EmitToList, errors are not silently ignored.
 func (kws *Websocket) EmitToList(uuids []string, message []byte, mType ...int) {
-	t, message := msgType(mType), cloneBytes(message)
+	t, message := outgoing(message, mType)
 	for _, wsUUID := range uuids {
 		// emitTarget already fires EventError on failure, so it is not fired again
 		// here to avoid a duplicate event per failed UUID.
@@ -666,7 +669,7 @@ func (kws *Websocket) EmitToList(uuids []string, message []byte, mType ...int) {
 // silently ignored and, unlike the (*Websocket).EmitToList method form, no
 // EventError is fired.
 func EmitToList(uuids []string, message []byte, mType ...int) {
-	t, message := msgType(mType), cloneBytes(message)
+	t, message := outgoing(message, mType)
 	for _, wsUUID := range uuids {
 		if conn, err := emitTarget(wsUUID); err == nil {
 			conn.write(t, message)
@@ -728,7 +731,7 @@ func emitTarget(uuid string) (ws, error) {
 // waits for a slow peer is skipped.
 func (kws *Websocket) Broadcast(message []byte, except bool, mType ...int) {
 	// One copy for every queue: the senders only read it.
-	t, message := msgType(mType), cloneBytes(message)
+	t, message := outgoing(message, mType)
 	pool.each(func(conn ws) {
 		// Identity rather than UUID: no lock, and right under a concurrent SetUUID.
 		if except && conn == ws(kws) {
@@ -748,7 +751,7 @@ func (kws *Websocket) Broadcast(message []byte, except bool, mType ...int) {
 
 // Broadcast emits to all active connections.
 func Broadcast(message []byte, mType ...int) {
-	t, message := msgType(mType), cloneBytes(message)
+	t, message := outgoing(message, mType)
 	pool.each(func(kws ws) {
 		if !kws.isPending() {
 			kws.write(t, message)
@@ -782,16 +785,22 @@ func Fire(event string, data []byte) {
 }
 
 // Emit writes a message to the current connection. The message is copied, so
-// the caller may reuse it once Emit returns.
+// the caller may reuse it once Emit returns. Invalid UTF-8 in a text message is
+// replaced with U+FFFD.
 func (kws *Websocket) Emit(message []byte, mType ...int) {
-	kws.write(msgType(mType), cloneBytes(message))
+	kws.write(outgoing(message, mType))
 }
 
-func msgType(mType []int) int {
-	if len(mType) > 0 {
-		return mType[0]
+// outgoing returns the type of a message and the copy of it to queue. A peer
+// drops the connection over text that is not valid UTF-8, so that is repaired.
+func outgoing(message []byte, mType []int) (int, []byte) {
+	if len(mType) > 0 && mType[0] != TextMessage {
+		return mType[0], cloneBytes(message)
 	}
-	return TextMessage
+	if !utf8.Valid(message) {
+		return TextMessage, bytes.ToValidUTF8(message, []byte("\uFFFD"))
+	}
+	return TextMessage, cloneBytes(message)
 }
 
 // closeFrameMaxReason caps the reason payload in a close frame so the
@@ -1134,6 +1143,13 @@ func (kws *Websocket) read(ctx context.Context) {
 		if now := time.Now(); now.After(nextRefresh) {
 			_ = conn.SetReadDeadline(now.Add(kws.settings.readIdleTimeout))
 			nextRefresh = now.Add(refreshEvery)
+		}
+
+		// RFC 6455 section 8.1. The library leaves the check to its caller.
+		if mType == TextMessage && !utf8.Valid(msg) {
+			kws.writeClose(websocket.CloseInvalidFramePayloadData, "invalid UTF-8")
+			kws.disconnected(errInvalidUTF8)
+			return
 		}
 
 		switch mType {

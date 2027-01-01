@@ -145,6 +145,10 @@ skipped. The message is copied first, so the caller may reuse the slice, such as
 recipients. The queue is drained from before the `New` callback runs, so a callback
 may emit more than `SendQueueSize` messages, for instance to replay history.
 
+Text has to be valid UTF-8 (RFC 6455 section 8.1): a client that sends other text is
+disconnected with close code `1007`, and in text you send invalid bytes are replaced with
+U+FFFD, so use `BinaryMessage` for anything else.
+
 Until the `New` callback and the `EventConnect` listeners have returned, a new
 connection is not yet a member: `EmitTo`, `EmitToList`, `Broadcast` and `Fire`
 from elsewhere skip it, so a client the callback refuses never receives traffic

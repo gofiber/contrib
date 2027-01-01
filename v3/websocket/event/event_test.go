@@ -2614,6 +2614,57 @@ func TestEmitQueuesACopyOfTheMessage(t *testing.T) {
 	resetState()
 }
 
+// A browser drops its connection over text that is not valid UTF-8.
+func TestTextGoesOutAsValidUTF8(t *testing.T) {
+	for name, emit := range map[string]func(kws *Websocket, msg []byte, mType ...int){
+		"Emit": (*Websocket).Emit,
+		"EmitToList": func(kws *Websocket, msg []byte, mType ...int) {
+			EmitToList([]string{kws.UUID}, msg, mType...)
+		},
+		"EmitToList method": func(kws *Websocket, msg []byte, mType ...int) {
+			kws.EmitToList([]string{kws.UUID}, msg, mType...)
+		},
+		"Broadcast":        func(_ *Websocket, msg []byte, mType ...int) { Broadcast(msg, mType...) },
+		"Broadcast method": func(kws *Websocket, msg []byte, mType ...int) { kws.Broadcast(msg, false, mType...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			kws := createWS()
+			pool.set(kws)
+			emit(kws, []byte("caf\xff"))
+			require.Equal(t, message{mType: TextMessage, data: []byte("caf\uFFFD")}, <-kws.queue)
+			emit(kws, []byte("caf\xff"), BinaryMessage)
+			require.Equal(t, message{mType: BinaryMessage, data: []byte("caf\xff")}, <-kws.queue)
+		})
+	}
+	resetState()
+}
+
+func TestTextThatIsNotUTF8EndsTheConnection(t *testing.T) {
+	resetState()
+	fired := make(chan *EventPayload, 4)
+	On(EventMessage, func(p *EventPayload) { p.Kws.Emit(p.Data) })
+	for _, event := range []string{EventMessage, EventDisconnect, EventError} {
+		On(event, func(p *EventPayload) { fired <- p })
+	}
+	conn := serve(t, New(func(*Websocket) {}))("")
+
+	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, []byte("caf\xff")))
+	_, msg, err := conn.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, "caf\uFFFD", string(msg))
+	require.Equal(t, EventMessage, (<-fired).Name)
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("caf\xff")))
+	_, _, err = conn.ReadMessage()
+	require.Equal(t, &websocket.CloseError{Code: websocket.CloseInvalidFramePayloadData, Text: "invalid UTF-8"}, err)
+	for _, event := range []string{EventDisconnect, EventError} {
+		p := <-fired
+		require.Equal(t, event, p.Name)
+		require.ErrorContains(t, p.Error, "not valid UTF-8")
+	}
+}
+
 func BenchmarkFireEventNoListeners(b *testing.B) {
 	resetState()
 	kws := createWS()
