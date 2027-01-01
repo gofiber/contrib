@@ -1,15 +1,18 @@
 package jwtware_test
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -630,6 +633,44 @@ func TestMultiKeysWithJWKSetURLs(t *testing.T) {
 			assert.Equal(t, test.status, resp.StatusCode, "%s, JWKSetURLs: %v", test.name, urls)
 		}
 	}
+}
+
+// TestJWKSetFailureHidesTheURL covers credentials in a JWK Set URL. The errors of
+// net/http repeat it, and so does a server that redirects to a broken address.
+// It is not parallel, as it redirects the standard logger.
+func TestJWKSetFailureHidesTheURL(t *testing.T) {
+	var logged bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logged)
+
+	var failing atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failing.Load() && r.URL.RawQuery != "" {
+			w.Header().Set(fiber.HeaderLocation, "http://%zz"+r.RequestURI)
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		_, _ = io.WriteString(w, `{"keys":[]}`)
+	}))
+	defer server.Close()
+	withSecret := strings.Replace(server.URL, "://", "://user:secret@", 1) + "/jwks?token=secret"
+
+	app := protectedApp(jwtware.Config{JWKSetURLs: []string{server.URL, withSecret}})
+	failing.Store(true)
+	doGet(t, app, "Bearer "+signWith(t, jwt.MapClaims{}, map[string]any{"kid": "unknown"}))
+
+	messages := []string{logged.String()}
+	for _, url := range []string{withSecret, "user:secret@example.com", "http://user:secret/@example.com"} {
+		func() {
+			defer func() { messages = append(messages, fmt.Sprint(recover())) }()
+			jwtware.New(jwtware.Config{JWKSetURLs: []string{server.URL, url}})
+		}()
+	}
+	for _, message := range messages {
+		assert.Contains(t, message, "JWKSetURLs[1]")
+		assert.NotContains(t, message, "secret")
+	}
+	assert.Contains(t, messages[0], "failed to parse Location header")
 }
 
 func customKeyfunc() jwt.Keyfunc {

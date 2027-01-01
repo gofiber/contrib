@@ -2,6 +2,7 @@ package jwtware
 
 import (
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -93,6 +94,15 @@ func TestPanicOnInvalidJWKSetURLs(t *testing.T) {
 		JWKSetURLs: []string{"invalid-url"}, // This would cause panic in keyfunc
 	})
 	require.Panics(t, func() { makeCfg(config) })
+}
+
+// TestFetchFailureIsOneShortLine covers text a server chooses, such as the names
+// in its certificate.
+func TestFetchFailureIsOneShortLine(t *testing.T) {
+	t.Parallel()
+
+	name := "a\n\x1b[2K" + strings.Repeat("b", 1000)
+	require.Equal(t, `"a\n\x1b[2K`+strings.Repeat("b", 506)+`"`, fetchFailure(errors.New(name)))
 }
 
 func TestJWKSetSizeIsBounded(t *testing.T) {

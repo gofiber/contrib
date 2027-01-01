@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"time"
 
@@ -171,10 +172,10 @@ func makeCfg(config []Config) (cfg Config) {
 		}
 	}
 	if len(cfg.JWKSetURLs) > 0 {
-		for _, u := range cfg.JWKSetURLs {
+		for i, u := range cfg.JWKSetURLs {
 			parsed, err := url.Parse(u)
 			if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-				panic("Fiber: JWT middleware configuration: Invalid JWK Set URL (must be absolute http/https): " + u)
+				panic("Fiber: JWT middleware configuration: Invalid JWK Set URL (must be absolute http/https): " + jwkSetName(i))
 			}
 			if parsed.Scheme != "https" && parsed.Scheme != "http" {
 				panic("Fiber: JWT middleware configuration: Unsupported JWK Set URL scheme: " + parsed.Scheme)
@@ -278,38 +279,36 @@ func validAlgorithms(config []Config) []string {
 // Configured keys are asked first, not passed as Options.GivenKeys: keyfunc
 // merges those into fetched sets without their algorithm, dropping JWTAlg.
 func multiKeyfunc(givenKeys map[string]keyfunc.GivenKey, jwkSetURLs []string) (jwt.Keyfunc, error) {
-	opts := keyfuncOptions()
-	multiple := make(map[string]keyfunc.Options, len(jwkSetURLs))
-	for _, url := range jwkSetURLs {
-		multiple[url] = opts
-	}
-	multiOpts := keyfunc.MultipleOptions{
-		KeySelector: keyfunc.KeySelectorFirst,
-	}
-	multi, err := keyfunc.GetMultiple(multiple, multiOpts)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get multiple JWK Set URLs: %w", err)
-	}
-	if len(givenKeys) == 0 {
-		return multi.Keyfunc, nil
+	sets := make([]*keyfunc.JWKS, len(jwkSetURLs))
+	for i, url := range jwkSetURLs {
+		set, err := keyfunc.Get(url, keyfuncOptions(jwkSetName(i)))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %s", jwkSetName(i), fetchFailure(err))
+		}
+		sets[i] = set
 	}
 	given := keyfunc.NewGiven(givenKeys)
 	return func(token *jwt.Token) (any, error) {
 		key, err := given.Keyfunc(token)
-		if errors.Is(err, keyfunc.ErrKIDNotFound) {
-			return multi.Keyfunc(token)
+		if !errors.Is(err, keyfunc.ErrKIDNotFound) {
+			return key, err
 		}
-		return key, err
+		for _, set := range sets {
+			if key, setErr := set.Keyfunc(token); setErr == nil {
+				return key, nil
+			}
+		}
+		return nil, err
 	}, nil
 }
 
 // keyfuncOptions is the refresh policy every JWK Set in a configuration is
 // fetched under: hourly in the background, rate limited, and re-fetched on a
 // key ID the cache has not seen.
-func keyfuncOptions() keyfunc.Options {
+func keyfuncOptions(name string) keyfunc.Options {
 	return keyfunc.Options{
 		RefreshErrorHandler: func(err error) {
-			log.Printf("Failed to perform background refresh of JWK Set: %s.", err)
+			log.Printf("Failed to perform background refresh of JWK Set: %s: %s.", name, fetchFailure(err))
 		},
 		RefreshInterval:   time.Hour,
 		RefreshRateLimit:  time.Minute * 5,
@@ -317,6 +316,21 @@ func keyfuncOptions() keyfunc.Options {
 		RefreshUnknownKID: true,
 		ResponseExtractor: extractJWKSet,
 	}
+}
+
+// jwkSetName is what messages call a JWK Set. Its URL may hold credentials.
+func jwkSetName(i int) string {
+	return fmt.Sprintf("JWKSetURLs[%d]", i)
+}
+
+// quotedText matches the parts of an error that net/http puts in quotes: the
+// URL, and whatever a server sent, which may repeat the URL.
+var quotedText = regexp.MustCompile(`"(\\.|[^"\\])*"`)
+
+// fetchFailure describes a failed fetch without those parts, in a single line of
+// limited length, as a refused certificate has names of its owner's choice.
+func fetchFailure(err error) string {
+	return fmt.Sprintf("%.512q", quotedText.ReplaceAllString(err.Error(), "..."))
 }
 
 // maxJWKSetSize bounds a JWK Set after decompression; real ones are a few KB.
