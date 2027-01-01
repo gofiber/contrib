@@ -1,11 +1,7 @@
 package sentry
 
 import (
-	"bytes"
 	"context"
-	"io"
-	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/getsentry/sentry-go"
@@ -25,7 +21,7 @@ func New(config ...Config) fiber.Handler {
 
 	// Return new handler
 	return func(c fiber.Ctx) (retErr error) {
-		r, body, err := convertRequest(c)
+		r, err := adaptor.ConvertRequest(withoutBody(c), true)
 		if err != nil {
 			return err
 		}
@@ -34,7 +30,7 @@ func New(config ...Config) fiber.Handler {
 		hub := sentry.CurrentHub().Clone()
 		scope := hub.Scope()
 		scope.SetRequest(r)
-		scope.SetRequestBody(body)
+		scope.SetRequestBody(requestBody(c))
 		fiber.StoreInContext(c, hubKey, hub)
 
 		// Catch panics
@@ -64,24 +60,11 @@ func New(config ...Config) fiber.Handler {
 	}
 }
 
-// convertRequest returns a copy of the request, and of its body, that is safe to keep after the handler has returned.
-func convertRequest(c fiber.Ctx) (*http.Request, []byte, error) {
-	// ConvertRequest sets the request line to the routed path, and its result aliases that line. Put the
-	// received target back once it is copied, or a proxy behind this middleware forwards a changed one.
-	req := c.Request()
-	var buf [256]byte
-	target := append(buf[:0], req.Header.RequestURI()...)
-	uri := fasthttp.AcquireURI()
-	req.URI().CopyTo(uri)
-	defer func() {
-		req.Header.SetRequestURIBytes(target)
-		req.SetURI(uri)
-		fasthttp.ReleaseURI(uri)
-	}()
-
-	r, err := adaptor.ConvertRequest(c, true)
-	if err != nil {
-		return nil, nil, err
+// requestBody returns a copy of the body as received, or nil for a stream, which is the handler's to read, and for a
+// multipart form, which would be written out again, files included, once it is parsed.
+func requestBody(c fiber.Ctx) []byte {
+	if c.Request().IsBodyStream() || c.IsMultipart() {
+		return nil
 	}
 
 	// Raw like sentry-go's net/http integration: c.Body() decodes on every path and can rewrite the status.
@@ -90,12 +73,41 @@ func convertRequest(c fiber.Ctx) (*http.Request, []byte, error) {
 		// One byte past the limit keeps sentry-go's "too large, omitted" result.
 		body = body[:maxRequestBodyBytes+1]
 	}
+	return utils.CopyBytes(body)
+}
 
-	// The converted request aliases fasthttp's reusable buffers and must
-	// not be referenced once the handler has returned. Sentry serializes
-	// events on background goroutines, so store a deep copy in the scope.
-	body = utils.CopyBytes(body)
-	return cloneRequest(r, body), body, nil
+// bodylessCtx is a fiber.Ctx with a copy of its request that has no body.
+type bodylessCtx struct {
+	fiber.Ctx
+	fctx fasthttp.RequestCtx
+}
+
+// withoutBody wraps c for adaptor.ConvertRequest, which reads the whole body and changes the request line. What it
+// returns may alias the copy, so that is never reused: sentry-go reads the request after the handler has returned.
+func withoutBody(c fiber.Ctx) fiber.Ctx {
+	bc, fctx := &bodylessCtx{Ctx: c}, c.RequestCtx()
+	bc.fctx.Init2(fctx.Conn(), nil, true)
+	bc.fctx.SetRemoteAddr(fctx.RemoteAddr())
+	fctx.Request.Header.CopyTo(&bc.fctx.Request.Header)
+	bc.fctx.Request.SetURI(fctx.URI())
+	fctx.VisitUserValuesAll(bc.fctx.SetUserValue)
+	return bc
+}
+
+func (c *bodylessCtx) Request() *fasthttp.Request       { return &c.fctx.Request }
+func (c *bodylessCtx) RequestCtx() *fasthttp.RequestCtx { return &c.fctx }
+
+// Context leaves out a user context built on the Ctx itself, which would answer with the values of the next request it
+// serves. The adaptor does so too, but it looks for its mark on the copy.
+func (c *bodylessCtx) Context() context.Context {
+	type mark struct{}
+	user, fctx := c.Ctx.Context(), c.Ctx.RequestCtx()
+	fctx.SetUserValue(mark{}, true)
+	defer fctx.RemoveUserValue(mark{})
+	if user.Value(mark{}) != nil {
+		return context.Background()
+	}
+	return user
 }
 
 // copyPanicText copies the event's text off a panic value that may alias request buffers.
@@ -105,72 +117,6 @@ func copyPanicText(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
 		event.Exception[i].Value = strings.Clone(event.Exception[i].Value)
 	}
 	return event
-}
-
-// cloneRequest returns a deep copy of r whose strings no longer alias
-// fasthttp's reusable buffers, so it can safely outlive the request handler.
-// body must already be a copy that does not alias fasthttp memory.
-func cloneRequest(r *http.Request, body []byte) *http.Request {
-	rc := new(http.Request)
-	*rc = *r
-
-	rc.Method = strings.Clone(r.Method)
-	rc.Proto = strings.Clone(r.Proto)
-	rc.Host = strings.Clone(r.Host)
-	rc.RequestURI = strings.Clone(r.RequestURI)
-	rc.RemoteAddr = strings.Clone(r.RemoteAddr)
-	rc.URL = cloneURL(r.URL)
-	rc.Body = io.NopCloser(bytes.NewReader(body))
-
-	if r.Header != nil {
-		h := make(http.Header, len(r.Header))
-		for k, vv := range r.Header {
-			cvv := make([]string, len(vv))
-			for i, v := range vv {
-				cvv[i] = strings.Clone(v)
-			}
-			h[strings.Clone(k)] = cvv
-		}
-		rc.Header = h
-	}
-
-	if r.TransferEncoding != nil {
-		te := make([]string, len(r.TransferEncoding))
-		for i, v := range r.TransferEncoding {
-			te[i] = strings.Clone(v)
-		}
-		rc.TransferEncoding = te
-	}
-
-	return rc
-}
-
-// cloneURL returns a deep copy of u; the parsed URL fields are sub-strings of
-// the request URI buffer and alias fasthttp memory as well.
-func cloneURL(u *url.URL) *url.URL {
-	if u == nil {
-		return nil
-	}
-	uc := new(url.URL)
-	*uc = *u
-
-	uc.Scheme = strings.Clone(u.Scheme)
-	uc.Opaque = strings.Clone(u.Opaque)
-	uc.Host = strings.Clone(u.Host)
-	uc.Path = strings.Clone(u.Path)
-	uc.RawPath = strings.Clone(u.RawPath)
-	uc.RawQuery = strings.Clone(u.RawQuery)
-	uc.Fragment = strings.Clone(u.Fragment)
-	uc.RawFragment = strings.Clone(u.RawFragment)
-	if u.User != nil {
-		if pw, ok := u.User.Password(); ok {
-			uc.User = url.UserPassword(strings.Clone(u.User.Username()), strings.Clone(pw))
-		} else {
-			uc.User = url.User(strings.Clone(u.User.Username()))
-		}
-	}
-
-	return uc
 }
 
 // MustGetHubFromContext returns the Sentry hub from context.

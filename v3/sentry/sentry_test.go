@@ -3,10 +3,13 @@ package sentry
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -400,4 +403,97 @@ func Test_Sentry_KeepsRequestTarget(t *testing.T) {
 		app.Handler()(ctx)
 		require.Equal(t, tc.want, string(ctx.Response.Body()))
 	}
+}
+
+// captureEvents sets up the SDK to hand over every event it would send.
+func captureEvents(t *testing.T) <-chan *sentry.Event {
+	t.Helper()
+
+	events := make(chan *sentry.Event, 1)
+	require.NoError(t, sentry.Init(sentry.ClientOptions{
+		SendDefaultPII: true,
+		BeforeSend: func(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
+			events <- event
+			return event
+		},
+	}))
+	return events
+}
+
+func Test_Sentry_LeavesBodyStreamToHandler(t *testing.T) {
+	events := captureEvents(t)
+
+	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: 1})
+	app.Use(New())
+	app.Post("/", func(c fiber.Ctx) error {
+		MustGetHubFromContext(c).CaptureMessage("stream")
+		return c.SendStream(c.Req().BodyStream())
+	})
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"k":"v"}`)))
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, `{"k":"v"}`, string(body))
+	require.Empty(t, (<-events).Request.Data)
+}
+
+func Test_Sentry_DoesNotRebuildMultipartForm(t *testing.T) {
+	require.NoError(t, sentry.Init(sentry.ClientOptions{}))
+
+	var before, after runtime.MemStats
+	app := fiber.New()
+	app.Post("/", func(c fiber.Ctx) error {
+		runtime.ReadMemStats(&before)
+		return c.Next()
+	}, New(), func(fiber.Ctx) error {
+		runtime.ReadMemStats(&after)
+		return nil
+	})
+
+	// The server parses this form before the first handler runs and holds no other copy of the body.
+	const size = 1 << 20
+	form := "--b\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\n" + strings.Repeat("v", size) + "\r\n--b--\r\n"
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form))
+	req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=b")
+	resp, err := app.Test(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(size))
+}
+
+func Test_Sentry_HubOutlivesRequest(t *testing.T) {
+	events := captureEvents(t)
+	type key struct{}
+	var value any
+	sentry.CurrentHub().Client().SetExternalContextTraceResolver(func(ctx context.Context) (sentry.TraceID, sentry.SpanID, bool) {
+		value = ctx.Value(key{})
+		return sentry.TraceID{}, sentry.SpanID{}, false
+	})
+
+	var hub *sentry.Hub
+	app := fiber.New()
+	app.Get("/first", func(c fiber.Ctx) error {
+		c.SetContext(context.WithoutCancel(c.RequestCtx())) // answers with the values of whatever request is served
+		return c.Next()
+	}, New(), func(c fiber.Ctx) error {
+		hub = MustGetHubFromContext(c)
+		return nil
+	})
+	app.Get("/other", func(c fiber.Ctx) error {
+		c.Locals(key{}, "other")
+		hub.CaptureMessage("late")
+		return nil
+	})
+
+	ctx := &fasthttp.RequestCtx{}
+	for _, path := range []string{"/first", "/other"} {
+		ctx.Request.SetRequestURI("http://example.com" + path)
+		ctx.Request.SetBodyString(`{"path":"` + path + `"}`)
+		app.Handler()(ctx)
+	}
+	event := <-events
+	require.Equal(t, "http://example.com/first", event.Request.URL)
+	require.Equal(t, `{"path":"/first"}`, event.Request.Data)
+	require.Nil(t, value)
 }
