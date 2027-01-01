@@ -152,6 +152,9 @@ method forms on `kws` itself. A write that fails meanwhile ends the connection a
 once, but its `EventDisconnect` and `EventError` fire only after they have
 returned.
 
+Refuse a client with `kws.Close()` or, to choose the close code, by writing the
+close frame with `kws.Conn.WriteControl` and then closing `kws.Conn`.
+
 ## Configuration
 
 Per-instance tuning via `event.Config` passed to `NewWithConfig`. A zero value

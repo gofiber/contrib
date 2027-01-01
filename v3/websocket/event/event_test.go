@@ -1646,6 +1646,44 @@ func TestCloseStopsAFireOnADeadConnection(t *testing.T) {
 	}
 }
 
+// An application refuses a client with a close code of its own by closing
+// kws.Conn rather than calling Close.
+func TestClosingConnEndsTheConnection(t *testing.T) {
+	for closedBy, want := range map[string][]string{
+		"callback":   nil,
+		EventConnect: {"refuse"},
+		EventMessage: {EventConnect, "refuse"},
+	} {
+		t.Run(closedBy, func(t *testing.T) {
+			resetState()
+			var ran []string // by one goroutine after the other
+			refuse := func(kws *Websocket) {
+				_ = kws.Conn.WriteControl(CloseMessage, fws.FormatCloseMessage(fws.ClosePolicyViolation, "no"), time.Now().Add(time.Second))
+				_ = kws.Conn.Close()
+			}
+			On(closedBy, func(p *EventPayload) {
+				ran = append(ran, "refuse")
+				refuse(p.Kws)
+			})
+			On(EventConnect, func(p *EventPayload) { ran = append(ran, p.Name) })
+			On(EventMessage, func(p *EventPayload) { ran = append(ran, p.Name) })
+			reported := make(chan error, 1)
+			On(EventDisconnect, func(p *EventPayload) { reported <- p.Error })
+
+			conn := serve(t, New(func(kws *Websocket) {
+				if closedBy == "callback" {
+					refuse(kws)
+				}
+			}))("")
+			_ = conn.WriteMessage(websocket.TextMessage, []byte("hello"))
+			_, _, err := conn.ReadMessage()
+			require.True(t, websocket.IsCloseError(err, websocket.ClosePolicyViolation), "expected the 1008 close, got %v", err)
+			require.ErrorIs(t, <-reported, net.ErrClosed)
+			require.Equal(t, want, ran)
+		})
+	}
+}
+
 func TestConnectSkipsConnectionDeadAtDispatch(t *testing.T) {
 	resetState()
 

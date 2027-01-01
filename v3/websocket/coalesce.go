@@ -369,6 +369,10 @@ func closeDropped(done chan struct{}) {
 	}
 }
 
+// Closed reports whether Close was called. The event package asks it through
+// Conn.NetConn.
+func (c *coalescingConn) Closed() bool { return c.closed.Load() }
+
 // UnsafeConn returns the socket underneath, as fasthttp's hijacked conn does.
 func (c *coalescingConn) UnsafeConn() net.Conn { return c.raw }
 

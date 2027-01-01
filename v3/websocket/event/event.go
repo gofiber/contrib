@@ -487,6 +487,7 @@ func NewWithConfig(callback func(kws *Websocket), eventCfg Config, wsConfig ...w
 		}()
 
 		callback(kws)
+		kws.endIfClosed()
 		// fire drops EventConnect on a closed connection; a refused one also stays
 		// pending, so a Fire still iterating an older pool snapshot skips it.
 		kws.fireEvent(EventConnect, nil, nil)
@@ -1143,6 +1144,20 @@ func (kws *Websocket) tell() {
 	}
 }
 
+// endIfClosed ends the connection if the callback or listener that just ran has
+// closed kws.Conn itself, as it does to send a close code of its own.
+func (kws *Websocket) endIfClosed() {
+	kws.mu.RLock()
+	conn, alive := kws.Conn, kws.isAlive
+	kws.mu.RUnlock()
+	if !alive || conn == nil {
+		return
+	}
+	if c, ok := conn.NetConn().(interface{ Closed() bool }); ok && c.Closed() {
+		kws.disconnected(net.ErrClosed)
+	}
+}
+
 // hold makes the report of the end wait for release. It fails once the
 // connection is dead.
 func (kws *Websocket) hold() bool {
@@ -1337,6 +1352,7 @@ func (kws *Websocket) invokeCallback(event string, cb EventCallback, p *EventPay
 		}
 	}()
 	cb(p)
+	kws.endIfClosed()
 }
 
 // EventCallback is the listener signature invoked when an event fires.
