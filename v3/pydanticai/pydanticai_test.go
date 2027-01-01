@@ -1,6 +1,7 @@
 package pydanticai
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1263,26 +1264,52 @@ func Test_supervisor_HidesConnectionErrors(t *testing.T) {
 	}
 
 	const hidden = "[details in the server log]"
-	for message, want := range map[string]string{
-		`call: Post "http://mcp.internal/?key=secret": dial tcp 10.0.0.7:80: refused`: "call: " + hidden,
-		`{"error":"Get \"https://mcp.internal/a secret\": EOF"}`:                      `{"error":"` + hidden,
-		`read body: read tcp 10.0.0.1:5000->10.0.0.7:80: connection reset by peer`:    "read body: " + hidden,
-		`proxyconnect tcp: lookup proxy.internal on 10.0.0.2:53: no such host`:        hidden,
-		`writeto unix @->/run/mcp.sock: broken pipe`:                                  hidden,
-		`failed to reconnect (session ID: s-1): Get "http://mcp.internal": EOF`:       "failed to reconnect " + hidden,
-		`mismatching session IDs "s-1" and "s-2"`:                                     "mismatching " + hidden,
+	for _, test := range []struct{ message, client, log string }{
+		{
+			`call: Post "http://secret:***@mcp.internal:80/secret?a=\"b\": \\&key=secret": dial tcp 10.0.0.7:80: refused`,
+			"call: " + hidden,
+			`call: Post "http://mcp.internal:80": dial tcp 10.0.0.7:80: refused`,
+		},
+		{
+			`{"error":"\"https://mcp.internal\" failed: Get \"https://secret@mcp.internal/?a=\\\"b\\\"&key=secret\": EOF"}`,
+			`{"error":"\"https://mcp.internal\" failed: ` + hidden,
+			`{"error":"\"https://mcp.internal\" failed: Get \"https://mcp.internal"}`,
+		},
+		{`Get "https://mcp.internal/?a=\"b\"&key=secr`, hidden, `Get `},
+		{
+			`fetch https://secret@[::1]:80: see https://mcp.internal/secret or Get "https://secret@[::1]:80/?key=secret": EOF`,
+			`fetch https://[::1]:80: see https://mcp.internal or ` + hidden,
+			`fetch https://[::1]:80: see https://mcp.internal or Get "https://[::1]:80": EOF`,
+		},
+		{
+			`Get "https://mcp.internal": failed to parse Location header "https://a:se/cret@b": parse "https://a:se/cret@b": invalid port ":se" after host`,
+			hidden,
+			`Get "https://mcp.internal": failed to parse Location header `,
+		},
+		{
+			`sending "tools/call": rejected by transport: got metadata resource "https://a.internal", want "https://mcp.internal/?key=secret"`,
+			`sending "tools/call": ` + hidden,
+			`sending "tools/call": rejected by transport: got metadata resource "https://a.internal", want "https://mcp.internal"`,
+		},
+		{message: `read body: read tcp 10.0.0.1:5000->10.0.0.7:80: connection reset by peer`, client: "read body: " + hidden},
+		{message: `proxyconnect tcp: lookup proxy.internal on 10.0.0.2:53: no such host`, client: hidden},
+		{message: `writeto unix @->/run/mcp.sock: broken pipe`, client: hidden},
+		{message: `failed to reconnect (session ID: s-1): Get "http://mcp.internal": EOF`, client: "failed to reconnect " + hidden},
+		{message: `mismatching session IDs "s-1" and "s-2"`, client: "mismatching " + hidden},
 	} {
-		require.Equal(t, ai.Retryf("%s", want), called(ai.Retryf("%s", message)))
-		require.Equal(t, ai.ToolFailedf("%s", want), validated(fmt.Errorf("wrapped: %w", ai.ToolFailedf("%s", message))))
-		logged := strings.NewReplacer("/?key=secret", "/...", "/a secret", "/...").Replace(message)
-		require.Equal(t, 2, strings.Count(logs.String(), fmt.Sprintf("tool %q failed: %q", "search", logged)))
+		require.Equal(t, ai.Retryf("%s", test.client), called(ai.Retryf("%s", test.message)))
+		require.Equal(t, ai.ToolFailedf("%s", test.client), validated(fmt.Errorf("wrapped: %w", ai.ToolFailedf("%s", test.message))))
+		line := fmt.Sprintf("tool %q failed: %q\n", "search", cmp.Or(test.log, test.message))
+		require.Equal(t, 2, strings.Count(logs.String(), line), "%s in %s", line, logs.String())
 	}
 
 	logged := logs.String()
 	for _, err := range []error{
 		nil,
 		errors.New(`Post "http://mcp.internal/?key=secret": EOF`), // fails the run, where ErrorMessage hides it
-		ai.Retryf("No such city. See https://example.com/cities or the \"https://example.com\" page."),
+		ai.Retryf(`No such city. See https://example.com/cities or the "https://example.com" page.`),
+		ai.Retryf(`{"hint":"See \"https://example.com/cities\" for the names."}`),
+		ai.Retryf(`calling "tools/call": rejected by transport: sending "tools/call": Service Unavailable`),
 		ai.Retryf("Cannot read unix timestamp: 12. Use tcp, udp or unix. The session ID is missing."),
 	} {
 		require.Equal(t, err, called(err), "what a tool says itself stays")

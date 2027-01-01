@@ -372,9 +372,11 @@ func Test_MCP_ACallWithoutAnAnswerKeepsItsDetailsInTheLog(t *testing.T) {
 			ai.ToolCallPart{ToolName: "ask", Args: json.RawMessage(`{"question":"Hello"}`), ToolCallID: "call-1"},
 		}}, nil
 	}))
+	// net/http prints the user of a URL, and a query as it is: with quotes, they are escaped.
 	server := mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](answeringModel("ok")))))
 	agent.AddToolset(aimcp.NewHTTPToolset[struct{}](aimcp.HTTPToolsetConfig{
-		URL: server + "?api_key=secret", Client: &http.Client{Transport: brokenCalls{}},
+		URL:    strings.Replace(server, "://", "://secret:secret@", 1) + `?a="b\c"&api_key=secret`,
+		Client: &http.Client{Transport: brokenCalls{}},
 	}))
 
 	handlers := map[string]struct {

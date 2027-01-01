@@ -762,14 +762,29 @@ func (c supervisor[Deps]) WrapToolCall(
 }
 
 // connectionError finds the text of a *url.Error or a *net.OpError, or what the MCP SDK
-// says about a session. Such a text names a URL with its query, hosts and addresses, or
-// the session, and the cause that follows can do so again.
-var connectionError = regexp.MustCompile(`\w+ \\*"[^"\s]*://[^"]*": ` +
+// says about a URL or a session. Such a text names a URL with its query, hosts and
+// addresses, or the session, and the cause that follows can do so again. Quotes in a URL
+// are escaped, and a text that was cut off can end in one.
+var connectionError = regexp.MustCompile(`(?s)\w+ \\*"[^"\s\\]*://(?:[^"\\]|\\.)*\\*(?:":|$)` +
 	`|\w*(?:dial|read|write|connect)\w* (?:tcp|udp|unix)[46]?(?:: | \S*[:/@]\S*: )` +
-	`|\(session ID: |session IDs "`)
+	`|rejected by transport: .*://|\(session ID: |session IDs "`)
 
-// urlPath finds what follows the host of a quoted URL: a key can be in the path, too.
-var urlPath = regexp.MustCompile(`("[^"\s/]*://[^/?#"\\]*)[/?#][^"\\]*`)
+const (
+	urlScheme = `[a-zA-Z][\w+.-]*://`
+	// urlHost is the user of a URL, if it has one, and the host as a group.
+	urlHost = `(?:[^"\\/?#\s]*@)?((?:\[[^"\\/?#@\s]*\]|[^"\\/?#@:\s\[]*)(?::\d+)?)`
+)
+
+// urlDetails finds the URLs in a text. Its groups are what hostsOnly keeps of them, as
+// the user, the path and the query can all be a key. A URL in quotes ends at the next
+// quote that is not escaped, which is behind the whole error if that was quoted again.
+// Where the host or the end cannot be told, nothing of the rest is kept.
+var urlDetails = regexp.MustCompile(`(?s)("` + urlScheme + `)` + urlHost + `(?:[/?#](?:[^"\\]|\\.)*(")|(\\*"))` +
+	`|(` + urlScheme + `)` + urlHost + `(?:[/?#]\S*)?(:?(?:\s|$))` +
+	`|"?` + urlScheme + `.*`)
+
+// hostsOnly returns text with no more of each URL than its scheme and host.
+func hostsOnly(text string) string { return urlDetails.ReplaceAllString(text, "$1$2$3$4$5$6$7") }
 
 // hideConnection returns err for the model and the client, who both read the message of
 // an error that asks for a retry or reports a failed call. pydantic-ai-go puts the error
@@ -790,8 +805,8 @@ func hideConnection(tool string, err error) error {
 	if begin == nil {
 		return err
 	}
-	log.Errorf("pydanticai: tool %q failed: %.4096q", tool, urlPath.ReplaceAllString(message, "$1/..."))
-	message = message[:begin[0]] + "[details in the server log]"
+	log.Errorf("pydanticai: tool %q failed: %.4096q", tool, hostsOnly(message))
+	message = hostsOnly(message[:begin[0]]) + "[details in the server log]"
 	if isFailed {
 		return &ai.ToolFailedError{Message: message}
 	}
