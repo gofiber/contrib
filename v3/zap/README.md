@@ -46,8 +46,9 @@ zap.New(config ...zap.Config) fiber.Handler
 
 The `body` and `resBody` fields never read a body stream, and
 `bytesReceived` and `bytesSent` never read one to measure it. A request body
-that is a stream or whose `Content-Length` exceeds `BodyLimit` (possible with
-`fiber.Config{StreamRequestBody: true}`) is logged with an empty `body`, and
+that is a stream, or was one until a multipart form was read from it, or whose
+`Content-Length` exceeds `BodyLimit` (possible with
+`fiber.Config{StreamRequestBody: true}`), is logged with an empty `body`, and
 `bytesReceived` is the announced `Content-Length` (`0` when chunked). A
 streamed response (`SendStream`, `SendStreamWriter`, `SendFile`) is logged
 with an empty `resBody` unless `GetResBody` provides one, and its announced
@@ -73,7 +74,7 @@ log, whatever path it is rerouted to.
 A request the server refused to read, such as one over `BodyLimit`, is logged
 with the status of the refusal and the error the `Use` chain returned. Fiber
 answers it after the logger has run, so `resBody` is empty and `bytesSent` is `0`.
-A multipart form that fasthttp parsed within `BodyLimit` is marshaled back for
+A multipart form that fasthttp pre-parsed within `BodyLimit` is marshaled back for
 `body`, as in Fiber's logger; use `SkipBody` to leave it out. `body` does not
 decode a `Content-Encoding`: such a body is logged as received.
 

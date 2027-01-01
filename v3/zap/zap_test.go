@@ -157,6 +157,49 @@ func Test_StreamedMultipartForm_NotMarshaled(t *testing.T) {
 	}, logs.All()[0].ContextMap())
 }
 
+// A form read off a stream is all that is left of the body, and Body would write it back with its files.
+func Test_ParsedMultipartForm(t *testing.T) {
+	const form = "--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--b--\r\n"
+
+	for _, tc := range []struct {
+		name              string
+		streamed, chunked bool
+		body              string
+		received          int
+	}{
+		{name: "off a stream", streamed: true, received: len(form)},
+		{name: "off a chunked stream", streamed: true, chunked: true},
+		{name: "out of a buffered body", chunked: true, body: form, received: len(form)},
+		{name: "by fasthttp", body: form, received: len(form)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, logs := setupLogsCapture()
+
+			app := fiber.New(fiber.Config{StreamRequestBody: tc.streamed})
+			app.Use(New(Config{Logger: logger, Fields: []string{"bytesReceived", "body", "resBody"}}))
+			app.Post("/", func(c fiber.Ctx) error {
+				value := c.FormValue("field")
+				c.Request().Header.SetContentType(fiber.MIMETextPlain) // the form stays, whatever the header says
+				return c.SendString(value)
+			})
+
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form))
+			req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=b")
+			if tc.chunked {
+				req.ContentLength = -1
+				req.TransferEncoding = []string{"chunked"}
+			}
+			_, err := app.Test(req)
+			assert.NoError(t, err)
+			assert.Equal(t, map[string]any{
+				"bytesReceived": int64(tc.received),
+				"body":          tc.body,
+				"resBody":       "value",
+			}, logs.All()[0].ContextMap())
+		})
+	}
+}
+
 // go test -run Test_StreamedResponse_NotBuffered
 func Test_StreamedResponse_NotBuffered(t *testing.T) {
 	for _, tc := range []struct {
