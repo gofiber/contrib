@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -74,6 +75,13 @@ type EmptyGetter struct{}
 
 func (*EmptyGetter) PercentWithContext(_ context.Context, _ time.Duration, _ bool) ([]float64, error) {
 	return []float64{}, nil
+}
+
+// GetterFunc is a CPUPercentGetter for a single test.
+type GetterFunc func(interval time.Duration) float64
+
+func (f GetterFunc) PercentWithContext(_ context.Context, interval time.Duration, _ bool) ([]float64, error) {
+	return []float64{f(interval)}, nil
 }
 
 // CriteriaFunc is a custom LoadCriteria that sheds above 50.
@@ -597,6 +605,76 @@ func Test_CPULoadCriteria_DifferentFailures(t *testing.T) {
 		require.NotPanics(t, func() { criteria.sample(context.Background(), time.Second) })
 		assert.Equal(t, float64(0), math.Float64frombits(criteria.cached.Load()))
 	}
+}
+
+func Test_CPULoadCriteria_FollowsLoad(t *testing.T) {
+	// The metric is the average over the last Interval and at most one call of
+	// the getter old. It does not stay at that of an Interval that is over.
+	for _, tc := range []struct{ interval, call time.Duration }{
+		{interval: 10 * time.Second, call: time.Second},
+		{interval: time.Second, call: 100 * time.Millisecond},
+		{interval: 10 * time.Second, call: 3 * time.Second}, // takes longer than it should
+	} {
+		t.Run(tc.interval.String()+" in calls of "+tc.call.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				// usage is that of a CPU that is busy for two intervals.
+				usage := func(from, to time.Duration) float64 {
+					busy := min(to, 4*tc.interval) - max(from, 2*tc.interval)
+					return 100 * float64(max(busy, 0)) / float64(to-from)
+				}
+				criteria := &CPULoadCriteria{Interval: tc.interval, Getter: GetterFunc(func(interval time.Duration) float64 {
+					from := time.Since(start)
+					time.Sleep(max(interval, tc.call))
+					return usage(from, time.Since(start))
+				})}
+
+				lag := 100 * float64(tc.call) / float64(tc.interval)
+				for now := time.Duration(0); now < 6*tc.interval; now = time.Since(start) {
+					metric, err := criteria.Metric(context.Background())
+					require.NoError(t, err)
+					assert.InDelta(t, usage(now-tc.interval, now), metric, lag+1, "after %s", now)
+					time.Sleep(tc.interval / 7)
+				}
+				criteria.Stop()
+				time.Sleep(tc.call) // the last call of the getter has to return
+			})
+		})
+	}
+}
+
+func Test_CPULoadCriteria_FailedSamples(t *testing.T) {
+	// A failed sample lets requests through until the next good one, and is
+	// not averaged in. After an Interval without a good one, sampling starts anew.
+	synctest.Test(t, func(t *testing.T) {
+		const interval, step = 10 * time.Second, time.Second
+		asked, percent := make(chan time.Duration), make(chan float64)
+		criteria := &CPULoadCriteria{Interval: interval, Getter: GetterFunc(func(interval time.Duration) float64 {
+			asked <- interval
+			return <-percent
+		})}
+		criteria.once.Do(criteria.startSampler)
+		defer criteria.Stop()
+
+		for i, call := range []struct {
+			asked, takes    time.Duration
+			percent, metric float64
+		}{
+			{asked: interval, percent: 80, metric: 80},
+			{asked: step, percent: math.NaN(), metric: 0},
+			{asked: step, percent: 80, metric: 80},
+			{asked: step, takes: interval, percent: math.Inf(1), metric: 0},
+			{asked: interval, percent: 20, metric: 20},
+		} {
+			assert.Equal(t, call.asked, <-asked, "call %d", i)
+			time.Sleep(call.takes)
+			percent <- call.percent
+			synctest.Wait()
+			metric, err := criteria.Metric(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, call.metric, metric, "call %d", i)
+		}
+	})
 }
 
 func Test_CPULoadCriteria_MetricCancelledContext(t *testing.T) {
