@@ -286,16 +286,17 @@ func TestRestartedRouting(t *testing.T) {
 }
 
 // A timed-out handler goes on using its request, also when the error handler restarted routing to it. Middleware in front
-// gets the error of the timeout, also if the error handler kept it.
+// gets the error of the timeout, also if the error handler kept it or returned another one.
 func TestRestartedChainTimesOut(t *testing.T) {
-	for _, keepsErr := range []bool{false, true} {
+	for _, returns := range []func(error) error{
+		func(err error) error { return err },
+		func(error) error { return nil },
+		func(error) error { return fiber.ErrNotFound },
+	} {
 		m := mustInstrumentingMiddleware(t)
 		app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
 			c.Path("/slow")
-			if err := c.RestartRouting(); !keepsErr {
-				return err
-			}
-			return nil
+			return returns(c.RestartRouting())
 		}})
 		app.Use(func(c fiber.Ctx) error {
 			err := c.Next()

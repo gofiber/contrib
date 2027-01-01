@@ -2,6 +2,7 @@
 package monitor
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"sync"
@@ -131,8 +132,13 @@ func (m *middleware) instrument(c fiber.Ctx) error {
 	// For a refusal Fiber runs the error handler, and the headers a run here set would go out with that answer.
 	if err != nil && refusal == 0 && request.LastTimeoutErrorResponse() == nil {
 		err = c.App().ErrorHandler(c, err)
-		// If the error handler restarted a chain that timed out, the response is still in use there.
-		if err != nil && request.LastTimeoutErrorResponse() == nil {
+		if timedOut := request.LastTimeoutErrorResponse(); timedOut != nil {
+			// The chain it restarted has timed out, so the response is in use there. Middleware before us gets
+			// that error, not another one the error handler may return.
+			if fiberErr, ok := errors.AsType[*fiber.Error](err); !ok || fiberErr == nil || fiberErr.Code != timedOut.StatusCode() {
+				err = nil
+			}
+		} else if err != nil {
 			_ = c.SendStatus(fiber.StatusInternalServerError) //nolint:errcheck // mirrors Fiber's fallback
 		}
 	}
@@ -147,7 +153,7 @@ func (m *middleware) instrument(c fiber.Ctx) error {
 		status = timedOut.StatusCode()
 		// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
 		result = err
-		if err == nil && c.IsAbandoned() { // the error handler kept that of the chain it restarted
+		if err == nil && c.IsAbandoned() { // the error handler did not return that of the chain it restarted
 			result = fiber.NewError(status)
 		}
 	case refusal != 0:
