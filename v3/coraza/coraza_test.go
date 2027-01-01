@@ -463,8 +463,9 @@ SecRule ARGS:role "@streq admin" "id:1001,phase:2,deny,status:403"`)
 		{fiber.MIMEApplicationForm, "role=admin", defaultBlockMessage, http.StatusForbidden},
 		// The rules read JSON, so no handler may read a form.
 		{fiber.MIMEApplicationForm + "+json", `"&role=admin&"`, "role=", http.StatusOK},
+		{fiber.MIMEApplicationForm + "+json", `"` + strings.Repeat("&", maxDecodedFormArgs) + `"`, "role=", http.StatusOK},
 		{"Application/X-WWW-Form-Urlencoded ; charset=utf-8", "role=user", "role=user", http.StatusOK},
-		{fiber.MIMEApplicationForm, "role=user" + strings.Repeat("&a", maxDecodedFormArgs-1), "role=user", http.StatusOK},
+		{fiber.MIMEApplicationForm, "role=user" + strings.Repeat("&a", maxDecodedFormArgs-1) + "&", "role=user", http.StatusOK},
 		{fiber.MIMEApplicationForm, "role=user" + strings.Repeat("&a", maxDecodedFormArgs), "Failed to decode request body", http.StatusRequestEntityTooLarge},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(fasthttp.AppendGzipBytes(nil, []byte(tc.body))))
@@ -719,7 +720,11 @@ SecRule SERVER_NAME "@streq admin.example.com" "id:1004,phase:1,deny,status:403"
 SecRule ARGS|XML:/* "@contains <b>" "id:1005,phase:2,deny,status:403"
 SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:1006,phase:2,deny,status:400"
 SecRule REQUEST_HEADERS:Content-Type "@rx ^$" "id:1007,phase:1,deny,status:400"
-SecRule REQUEST_FILENAME "@beginsWith /team/" "id:1008,phase:1,deny,status:403"`)
+SecRule REQUEST_FILENAME "@beginsWith /team/" "id:1008,phase:1,deny,status:403"
+SecRule REQUEST_METHOD "@streq HEAD" "id:1009,phase:1,deny,status:403,chain"
+SecRule REQUEST_FILENAME "@streq /status" ""
+SecRule REQUEST_FILENAME "!@rx ^[/A-Za-z0-9é .;\x5c]*$" "id:1010,phase:1,deny,status:400"
+SecRule REQUEST_FILENAME "@streq /raw" "id:1011,phase:1,pass,nolog,ctl:requestBodyAccess=Off"`)
 	if err != nil {
 		t.Fatalf("failed to create engine: %v", err)
 	}
@@ -731,7 +736,7 @@ SecRule REQUEST_FILENAME "@beginsWith /team/" "id:1008,phase:1,deny,status:403"`
 		form      = fiber.MIMEApplicationForm
 		jsonBody  = `{"text":"\u003cb>"}`
 		xmlBody   = `<c><text>&lt;b></text></c>`
-		multipart = "--A\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\nhi\r\n--A--\r\n"
+		multipart = "--A\r\nContent-Disposition: form-data; name=\"up\"; filename=\"a.txt\"\r\n\r\nhi\r\n--A--\r\n"
 	)
 	for _, tc := range []struct {
 		method, target, host, forwarded, contentType, encoding, body string
@@ -742,12 +747,19 @@ SecRule REQUEST_FILENAME "@beginsWith /team/" "id:1008,phase:1,deny,status:403"`
 		{method: "GET", target: "/ADMIN", want: 403, transactions: 2},
 		{method: "GET", target: "/Admin//", want: 403, transactions: 2},
 		{method: "GET", target: "//", want: 403, transactions: 2},
+		{method: "GET", target: "/.//", want: 403, transactions: 2},
+		{method: "GET", target: "/%41dmin", want: 403, transactions: 2},
+		{method: "GET", target: "/TEAM%2Fx", config: fiber.Config{UnescapePath: true}, want: 403, transactions: 2},
 		{method: "GET", target: "/admin/", config: fiber.Config{StrictRouting: true}, want: 403, transactions: 2},
 		{method: "GET", target: "/TEAM/", config: fiber.Config{StrictRouting: true}, want: 403, transactions: 3},
 		{method: "GET", target: "/ADMIN", config: fiber.Config{CaseSensitive: true}, want: 200, transactions: 1},
 		{method: "HEAD", target: "/purge", want: 403, transactions: 2},
 		{method: "HEAD", target: "/p%3Bq", want: 403, transactions: 2},
+		{method: "HEAD", target: "/purge", config: fiber.Config{DisableHeadAutoRegister: true}, want: 200, transactions: 1},
+		{method: "HEAD", target: "/status/", want: 403, transactions: 2},
+		{method: "HEAD", target: "/X/", want: 200, transactions: 3},
 		{method: "GET", target: "/orgs/a%2Fb/export", want: 403, transactions: 2},
+		{method: "GET", target: "/a%2Fb", want: 200, transactions: 2},
 		{method: "GET", target: "/posts/1/..%5C..%5Chooks?text=%3Cb%3E", want: 403, transactions: 2},
 		{method: "GET", target: "/caf%C3%A9%20x", want: 200, transactions: 1},
 		{method: "GET", target: "/X", want: 200, transactions: 2},
@@ -765,6 +777,7 @@ SecRule REQUEST_FILENAME "@beginsWith /team/" "id:1008,phase:1,deny,status:403"`
 		{method: "POST", target: "/x", contentType: "application/problem+xml", body: xmlBody, want: 403, transactions: 2},
 		{method: "POST", target: "/x", contentType: "application/json+xml", body: `"` + xmlBody + `"`, want: 403, transactions: 2},
 		{method: "POST", target: "/x", contentType: "multipart/form-data; boundary=A", body: multipart, want: 200, transactions: 1},
+		{method: "POST", target: "/raw", contentType: "multipart/form-data; boundary=A", body: multipart, want: 200, transactions: 1},
 		{method: "POST", target: "/x", contentType: "multipart/form-data; xBOUNDARY=B; boundary=A", body: multipart, want: 400, transactions: 2},
 	} {
 		tc.config.TrustProxy, tc.config.TrustProxyConfig.Proxies = true, []string{"0.0.0.0"}
@@ -794,7 +807,8 @@ SecRule REQUEST_FILENAME "@beginsWith /team/" "id:1008,phase:1,deny,status:403"`
 
 func TestEngineMiddlewareInspectsQuotedCookiesAsHandlersReadThem(t *testing.T) {
 	engine, err := newTestEngineWithRules(t, `SecRuleEngine On
-SecRule REQUEST_COOKIES:plan "@rx ^\s*trial" "id:1001,phase:1,deny,status:403"`)
+SecRule REQUEST_COOKIES:plan "@rx ^\s*trial" "id:1001,phase:1,deny,status:403"
+SecRule &REQUEST_COOKIES "@gt 2" "id:1002,phase:1,deny,status:400"`)
 	if err != nil {
 		t.Fatalf("failed to create engine: %v", err)
 	}
@@ -803,11 +817,11 @@ SecRule REQUEST_COOKIES:plan "@rx ^\s*trial" "id:1001,phase:1,deny,status:403"`)
 	app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.Cookies("plan")) })
 
 	for cookie, want := range map[string]int{
-		`plan=trial`:                http.StatusForbidden,
-		`a=1; plan="trial"`:         http.StatusForbidden,
-		`plan="trial "; b="2"`:      http.StatusForbidden,
-		`plan=basic; plan=" trial"`: http.StatusForbidden,
-		`plan="basic "`:             http.StatusOK,
+		`plan=trial`:                   http.StatusForbidden,
+		`a=1; plan="trial"`:            http.StatusForbidden,
+		`plan="trial "; b="2"`:         http.StatusForbidden,
+		`plan=basic; plan=" trial"`:    http.StatusForbidden,
+		`plan=" basic"; prefs={"a":1}`: http.StatusOK,
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		req.Header.Set(fiber.HeaderCookie, cookie)
@@ -945,7 +959,8 @@ SecRule ARGS_POST "@contains ../" "id:1001,phase:2,deny,status:403"
 SecRule ARGS_NAMES "@rx [\r\n]" "id:1002,phase:2,deny,status:403"
 SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"
 SecRule FILES "@streq .env" "id:1004,phase:2,deny,status:403"
-SecRule MULTIPART_FILENAME "@streq .netrc" "id:1005,phase:2,deny,status:403"`
+SecRule MULTIPART_FILENAME "@streq .netrc" "id:1005,phase:2,deny,status:403"
+SecRule &FILES "@gt 1" "id:1006,phase:2,deny,status:403"`
 
 	engine, err := newTestEngineWithRules(t, uploadRules)
 	if err != nil {
@@ -1034,9 +1049,9 @@ SecRule MULTIPART_FILENAME "@streq .netrc" "id:1005,phase:2,deny,status:403"`
 		{"pre-parsed filename handlers read shortened", "multipart/form-data; boundary=A", shortenedFilename, true, http.StatusBadRequest},
 		{"denied filename behind a directory", "multipart/form-data; boundary=A", file(`filename="dir/.env"`), false, http.StatusForbidden},
 		{"denied MULTIPART_FILENAME behind a directory", "multipart/form-data; boundary=A", file(`filename="a.txt"; filename*=utf-8''dir%2F.netrc`), true, http.StatusForbidden},
-		{"filename* without filename", "multipart/form-data; boundary=A", file("filename*=utf-8''shell.php"), false, http.StatusBadRequest},
-		{"filename* without filename next to a file of that name", "multipart/form-data; boundary=A", strings.Replace(file(`filename="cat.png"`), "--A--", "--A\r\nContent-Disposition: form-data; name=\"folder\"; filename*=utf-8''cat.png\r\n\r\nx\r\n--A--", 1), true, http.StatusBadRequest},
-		{"filename* only handlers unescape", "multipart/form-data; boundary=A", file(`filename="cat.png"; filename*="utf-8''a\=b"`), false, http.StatusBadRequest},
+		{"filename* without filename", "multipart/form-data; boundary=A", file("filename*=utf-8''shell.php"), false, http.StatusForbidden},
+		{"filename* next to a file of that name", "multipart/form-data; boundary=A", strings.Replace(file(`filename="cat.png"`), "--A--", "--A\r\nContent-Disposition: form-data; name=\"folder\"; filename*=utf-8''cat.png\r\n\r\nx\r\n--A--", 1), false, http.StatusForbidden},
+		{"control: filename* without filename", "multipart/form-data; boundary=A", file("filename*=utf-8''cat.png"), true, http.StatusOK},
 		{"space in a file part header name", "multipart/form-data; boundary=A", file("filename=\"shell.php\"\r\nX Note: a"), false, http.StatusBadRequest},
 		{"space in a part header name of multipart/mixed", "multipart/mixed; boundary=A", file("filename=\"shell.php\"\r\nX Note: a"), false, http.StatusBadRequest},
 		{"control: multipart/mixed", "multipart/mixed; boundary=A", file(`filename="cat.png"`), false, http.StatusOK},
@@ -1139,12 +1154,23 @@ SecRule MULTIPART_FILENAME "@streq .netrc" "id:1005,phase:2,deny,status:403"`
 }
 
 func TestEngineMiddlewareRefusesUploadsCorazaFailsToRead(t *testing.T) {
-	for mode, want := range map[string]int{"On": http.StatusInternalServerError, "DetectionOnly": http.StatusOK} {
+	const form = "multipart/form-data; boundary=A"
+	for _, tc := range []struct {
+		name, rules, contentType string
+		want                     int
+	}{
+		{"failure", "SecRuleEngine On", form, http.StatusInternalServerError},
+		{"control: DetectionOnly", "SecRuleEngine DetectionOnly", form, http.StatusOK},
+		{"control: body access turned off", "SecRuleEngine On\nSecAction \"id:1,phase:1,pass,nolog,ctl:requestBodyAccess=Off\"", form, http.StatusOK},
+		{"control: no multipart body", "SecRuleEngine On\nSecAction \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=MULTIPART\"", fiber.MIMETextPlain, http.StatusOK},
+		{"control: no multipart processor", "SecRuleEngine On\nSecAction \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"", form, http.StatusOK},
+		{"control: body cut in a part header", "SecRuleEngine On\nSecRequestBodyLimit 20\nSecRequestBodyLimitAction ProcessPartial", form, http.StatusOK},
+	} {
 		uploads := filepath.Join(t.TempDir(), "uploads")
 		if err := os.Mkdir(uploads, 0o700); err != nil {
 			t.Fatalf("failed to create the upload directory: %v", err)
 		}
-		engine, err := newTestEngineWithRules(t, "SecRuleEngine "+mode+"\nSecRequestBodyAccess On\nSecUploadDir "+uploads)
+		engine, err := newTestEngineWithRules(t, "SecRequestBodyAccess On\nSecUploadDir "+uploads+"\n"+tc.rules)
 		if err != nil {
 			t.Fatalf("failed to create engine: %v", err)
 		}
@@ -1153,11 +1179,11 @@ func TestEngineMiddlewareRefusesUploadsCorazaFailsToRead(t *testing.T) {
 		}
 
 		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(benchBodyMultipart))
-		req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=A")
+		req.Header.Set(fiber.HeaderContentType, tc.contentType)
 		resp := performRequest(t, newInstanceApp(engine, MiddlewareConfig{}), req)
 		_ = resp.Body.Close()
-		if resp.StatusCode != want {
-			t.Fatalf("%s: expected status %d, got %d", mode, want, resp.StatusCode)
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s: expected status %d, got %d", tc.name, tc.want, resp.StatusCode)
 		}
 	}
 }

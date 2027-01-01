@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,9 +39,13 @@ const defaultBlockMessage = "Request blocked by Web Application Firewall"
 // maxDecodedFormArgs is net/url's default limit. A reader of the form allocates many times an argument's two bytes.
 const maxDecodedFormArgs = 10000
 
-// plainSeparators writes an escaped slash or backslash as an ordinary character: the router leaves it in its
-// segment, where Coraza would decode it into a separator.
-var plainSeparators = strings.NewReplacer("%2F", "_", "%2f", "_", "%5C", "_", "%5c", "_")
+// plainSeparators writes an escaped slash or backslash as a letter, which patterns for a path segment accept: the
+// router leaves it in its segment, where Coraza would decode it into a separator.
+var plainSeparators = strings.NewReplacer("%2F", "x", "%2f", "x", "%5C", "x", "%5c", "x")
+
+// quotedCookie matches a cookie value in quotes, which Coraza keeps and handlers do not get. Blanks at its start are
+// left out, as Coraza would list the value with and without them.
+var quotedCookie = regexp.MustCompile(`=[ \t]*"[ \t]*([^"\\;]*)"[ \t]*(;|$)`)
 
 var (
 	errRequestBodyDecode = errors.New("failed to decode request body")
@@ -677,17 +683,18 @@ func defaultErrorHandler(_ fiber.Ctx, mwErr MiddlewareError) error {
 }
 
 // requestsAsServed returns req, which tx has inspected, the way Fiber reads it for its handlers, unless it was
-// sent that way. What was sent has to pass as well: mounted net/http handlers and upstreams go by it.
+// sent that way. What was sent has to pass as well: mounted net/http handlers and upstreams go by it. It is one
+// request, under StrictRouting one more with the trailing slash, and for HEAD each comes as GET, too: at most four.
 func requestsAsServed(tx types.Transaction, req *http.Request, c fiber.Ctx) []*http.Request {
 	st, ok := tx.(plugintypes.TransactionState)
 	if !ok {
 		return nil
 	}
-	cfg := c.App().Config()
+	cfg, vars := c.App().Config(), st.Variables()
 
-	method := req.Method
-	if method == http.MethodHead { // answered by GET handlers
-		method = http.MethodGet
+	methods := []string{req.Method}
+	if req.Method == http.MethodHead && !cfg.DisableHeadAutoRegister { // GET handlers answer it
+		methods = append(methods, http.MethodGet)
 	}
 
 	// Escaped, the path is ASCII, so this folds no more than the router does.
@@ -706,40 +713,85 @@ func requestsAsServed(tx types.Transaction, req *http.Request, c fiber.Ctx) []*h
 
 	// Domain routes trim every trailing dot, and go by X-Forwarded-Host behind a trusted proxy.
 	host := req.Host
-	if name := strings.TrimRight(c.Hostname(), "."); !strings.EqualFold(name, st.Variables().ServerName().Get()) {
+	if name := strings.TrimRight(c.Hostname(), "."); !strings.EqualFold(name, vars.ServerName().Get()) {
 		host = utils.CopyString(name)
 	}
 
 	// c.MultipartForm() folds parameter names in the header. c.Bind().Body picks its decoder by the suffix of a
 	// type, where Coraza and its recommended rules go by the start.
-	sent := req.Header.Get(fiber.HeaderContentType)
+	sentType := req.Header.Get(fiber.HeaderContentType)
 	contentType := string(c.Request().Header.ContentType())
 	if strings.Contains(contentType, "+") && req.ContentLength > 0 {
 		switch decoder := c.Bind().DecoderMediaType(); decoder {
 		case fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML, fiber.MIMETextXML:
-			if !strings.HasSuffix(decoder, "/"+strings.ToLower(st.Variables().RequestBodyProcessor().Get())) {
+			if !strings.HasSuffix(decoder, "/"+strings.ToLower(vars.RequestBodyProcessor().Get())) {
 				contentType = decoder
 			}
 		}
 	}
 
+	sentCookie := req.Header.Get(fiber.HeaderCookie)
+	cookie := quotedCookie.ReplaceAllString(sentCookie, "=$1$2")
+	form := formAsRead(c, vars)
+
+	same := host == req.Host && contentType == sentType && cookie == sentCookie && form == nil
 	var requests []*http.Request
-	for _, path := range paths {
-		if method == req.Method && path == req.URL.Path && host == req.Host && contentType == sent {
-			continue
+	for _, method := range methods {
+		for _, path := range paths {
+			if same && method == req.Method && path == req.URL.Path {
+				continue
+			}
+			served := req.Clone(req.Context())
+			served.Method, served.Host, served.MultipartForm = method, host, form
+			if path != req.URL.Path {
+				served.URL.Path, served.URL.RawPath = path, ""
+			}
+			if contentType != sentType {
+				served.Header.Set(fiber.HeaderContentType, contentType)
+			}
+			if cookie != sentCookie {
+				served.Header.Set(fiber.HeaderCookie, cookie)
+			}
+			served.Body = io.NopCloser(bytes.NewReader(c.Request().Body()))
+			requests = append(requests, served)
 		}
-		served := req.Clone(req.Context())
-		served.Method, served.Host = method, host
-		if path != req.URL.Path {
-			served.URL.Path, served.URL.RawPath = path, ""
-		}
-		if contentType != sent {
-			served.Header.Set(fiber.HeaderContentType, contentType)
-		}
-		served.Body = io.NopCloser(bytes.NewReader(c.Request().Body()))
-		requests = append(requests, served)
 	}
 	return requests
+}
+
+// formAsRead returns the form of the request with each file under the name handlers get, or nil if that is how
+// Coraza has read the files, or if it has read no form.
+func formAsRead(c fiber.Ctx, vars plugintypes.TransactionVariables) *multipart.Form {
+	if len(vars.MultipartName().FindAll()) == 0 {
+		return nil
+	}
+	form, err := c.MultipartForm()
+	if err != nil { // another multipart type
+		return nil
+	}
+
+	files, same := 0, true
+	for name, parts := range form.File {
+		files += len(parts)
+		read := vars.Files().Get(name)
+		for _, part := range parts {
+			same = same && slices.Contains(read, part.Filename)
+		}
+	}
+	if same && len(vars.FilesNames().FindAll()) >= files {
+		return nil
+	}
+
+	named := &multipart.Form{Value: form.Value, File: make(map[string][]*multipart.FileHeader, len(form.File))}
+	for name, parts := range form.File {
+		for _, part := range parts {
+			file := *part
+			file.Header = maps.Clone(part.Header)
+			file.Header.Set(fiber.HeaderContentDisposition, multipart.FileContentDisposition(name, file.Filename))
+			named.File[name] = append(named.File[name], &file)
+		}
+	}
+	return named
 }
 
 func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*types.Interruption, error) {
@@ -757,15 +809,6 @@ func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*type
 	for k, values := range req.Header {
 		for _, v := range values {
 			tx.AddRequestHeader(k, v)
-		}
-	}
-	// Coraza keeps the quotes around a cookie value, which handlers do not get: show the rules both.
-	if exposed {
-		cookies := st.Variables().RequestCookies()
-		for _, cookie := range cookies.FindAll() {
-			if v := cookie.Value(); len(v) > 1 && v[0] == '"' && v[len(v)-1] == '"' {
-				cookies.Add(cookie.Key(), v[1:len(v)-1])
-			}
 		}
 	}
 
@@ -796,7 +839,7 @@ func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*type
 			if !exposed {
 				return nil, fmt.Errorf("%w: transaction does not expose its variables", errMultipartForm)
 			}
-			form, err := multipartFormBody(c, st.Variables(), contentType, body)
+			form, err := multipartFormBody(c, contentType, body, req.MultipartForm)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", errMultipartForm, err)
 			}
@@ -832,38 +875,16 @@ func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*type
 	if it != nil || err != nil || !exposed {
 		return it, err
 	}
-	return nil, checkPartsRead(c, tx, st)
+	return nil, checkPartsRead(tx, st, req.Header.Get(fiber.HeaderContentType))
 }
 
-// checkPartsRead returns an error if Coraza stopped reading a multipart body early, or read one of the files
-// handlers get as a field or under another name: rules on FILES were not shown it.
-func checkPartsRead(c fiber.Ctx, tx types.Transaction, st plugintypes.TransactionState) error {
+// checkPartsRead returns an error if Coraza stopped early in a multipart body: the rules were not shown its rest.
+func checkPartsRead(tx types.Transaction, st plugintypes.TransactionState, contentType string) error {
 	vars := st.Variables()
-	// ProcessPartial can cut a body inside a part, and its rest goes uninspected anyway.
-	if !strings.EqualFold(vars.RequestBodyProcessor().Get(), "MULTIPART") || vars.InboundDataError().Get() == "1" {
-		return nil
-	}
-
-	files, missed := 0, false
-	if form, err := c.MultipartForm(); err == nil { // parsed already, unless the type is another one
-		for name, parts := range form.File {
-			files += len(parts)
-			seen := vars.Files().Get(name)
-			for _, fh := range parts {
-				missed = missed || !slices.Contains(seen, fh.Filename)
-			}
-		}
-	}
-	var err error
-	switch failed := vars.RequestBodyProcessorError().Get() == "1"; {
-	case failed && files > 0:
-		// multipartFormBody checked the parts, so this is a file Coraza could not store.
-		err = errors.New(vars.RequestBodyProcessorErrorMsg().Get())
-	case failed:
-		err = fmt.Errorf("%w: %s", errMultipartForm, vars.RequestBodyProcessorErrorMsg().Get())
-	case missed || len(vars.FilesNames().FindAll()) < files:
-		err = fmt.Errorf("%w: form has a file Coraza reads differently", errMultipartForm)
-	default:
+	// ProcessPartial can cut a body inside a part, and a rule can pick this processor for any type.
+	if vars.RequestBodyProcessorError().Get() != "1" || vars.InboundDataError().Get() == "1" ||
+		!strings.EqualFold(vars.RequestBodyProcessor().Get(), "MULTIPART") ||
+		!strings.HasPrefix(strings.TrimSpace(strings.ToLower(contentType)), "multipart/") {
 		return nil
 	}
 
@@ -872,7 +893,12 @@ func checkPartsRead(c fiber.Ctx, tx types.Transaction, st plugintypes.Transactio
 	if !tx.IsInterrupted() {
 		return nil
 	}
-	return err
+	err := errors.New(vars.RequestBodyProcessorErrorMsg().Get())
+	if corazaReadsMultipart(contentType) {
+		// multipartFormBody checked the parts, so this is a file Coraza could not store.
+		return err
+	}
+	return fmt.Errorf("%w: %w", errMultipartForm, err)
 }
 
 // decodeRequestBody undoes the Content-Encoding in place so Coraza and all readers see the same
@@ -921,8 +947,9 @@ func decodeRequestBody(fiberReq *fasthttp.Request, req *http.Request, bodyLimit 
 	if err != nil {
 		return err
 	}
-	if strings.HasPrefix(strings.ToLower(req.Header.Get(fiber.HeaderContentType)), fiber.MIMEApplicationForm) &&
-		bytes.Count(body, []byte("&")) >= maxDecodedFormArgs {
+	mediaType, _, _ := strings.Cut(req.Header.Get(fiber.HeaderContentType), ";")
+	if strings.EqualFold(strings.TrimSpace(mediaType), fiber.MIMEApplicationForm) &&
+		bytes.Count(bytes.TrimRight(body, "&"), []byte("&")) >= maxDecodedFormArgs {
 		return fmt.Errorf("form has more than %d arguments: %w", maxDecodedFormArgs, fasthttp.ErrBodyTooLarge)
 	}
 
@@ -961,14 +988,17 @@ func hasControl(s string) bool {
 }
 
 // multipartFormBody writes the form the handlers read under the boundary Coraza
-// reads, so Coraza inspects exactly the parts the handlers see. It adds to vars
-// each filename that handlers read without its directories.
-func multipartFormBody(c fiber.Ctx, vars plugintypes.TransactionVariables, contentType string, body io.Reader) (*bytes.Buffer, error) {
+// reads, so Coraza inspects exactly the parts the handlers see. named, if set, is
+// that form from formAsRead.
+func multipartFormBody(c fiber.Ctx, contentType string, body io.Reader, named *multipart.Form) (*bytes.Buffer, error) {
 	// First, so ReadForm's part and header limits bound the walk below, and so the check,
 	// Coraza and the handlers use the same boundary.
 	form, err := c.MultipartForm()
 	if err != nil {
 		return nil, err
+	}
+	if named != nil {
+		form = named
 	}
 
 	_, params, err := mime.ParseMediaType(contentType)
@@ -1008,16 +1038,9 @@ func multipartFormBody(c fiber.Ctx, vars plugintypes.TransactionVariables, conte
 			if err != nil {
 				return nil, err
 			}
-			// Handlers read a filename without trailing separators and without directories; Coraza's FILES
-			// keeps both.
-			sent := params["filename"]
-			if !strings.HasSuffix(sent, fh.Filename) {
+			// Handlers read a filename without trailing separators; Coraza's FILES keeps them.
+			if !strings.HasSuffix(params["filename"], fh.Filename) {
 				return nil, errors.New("form has a filename handlers read shortened")
-			}
-			if sent != fh.Filename {
-				vars.Files().Add(name, fh.Filename)
-				vars.FilesSizes().Add(name, strconv.FormatInt(fh.Size, 10)) // paired with FILES in the audit log
-				vars.MultipartFilename().Add(name, fh.Filename)
 			}
 		}
 	}
