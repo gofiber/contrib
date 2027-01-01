@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MicahParks/keyfunc/v2"
@@ -90,8 +92,16 @@ type Config struct {
 	// - Rate limit refreshes to once every 5 minutes.
 	// - Timeout refreshes after 10 seconds.
 	// - Refuse a JWK Set larger than 1 MiB once decompressed.
+	// - Stop using a set that cannot be refreshed, see JWKSetMaxAge.
 	// At least one of the following is required: KeyFunc, JWKSetURLs, SigningKeys, or SigningKey.
 	JWKSetURLs []string
+
+	// JWKSetMaxAge is how long a JWK Set stays in use after its last successful
+	// refresh while refreshing it fails. From then on its keys are refused until
+	// a refresh succeeds. A negative value removes the limit.
+	//
+	// Optional. Default: 24 * time.Hour
+	JWKSetMaxAge time.Duration
 
 	// ParserOptions provides additional options for JWT parsing.
 	//
@@ -182,6 +192,9 @@ func makeCfg(config []Config) (cfg Config) {
 			}
 		}
 	}
+	if cfg.JWKSetMaxAge == 0 {
+		cfg.JWKSetMaxAge = 24 * time.Hour
+	}
 	if cfg.Claims == nil {
 		cfg.Claims = jwt.MapClaims{}
 	}
@@ -202,7 +215,7 @@ func makeCfg(config []Config) (cfg Config) {
 			}
 			if len(cfg.JWKSetURLs) > 0 {
 				var err error
-				cfg.KeyFunc, err = multiKeyfunc(givenKeys, cfg.JWKSetURLs)
+				cfg.KeyFunc, err = multiKeyfunc(givenKeys, cfg.JWKSetURLs, cfg.JWKSetMaxAge)
 				if err != nil {
 					panic("Failed to create keyfunc from JWK Set URL: " + err.Error())
 				}
@@ -278,13 +291,15 @@ func validAlgorithms(config []Config) []string {
 // of them the same refresh policy and taking the first key that matches.
 // Configured keys are asked first, not passed as Options.GivenKeys: keyfunc
 // merges those into fetched sets without their algorithm, dropping JWTAlg.
-func multiKeyfunc(givenKeys map[string]keyfunc.GivenKey, jwkSetURLs []string) (jwt.Keyfunc, error) {
-	sets := make([]*keyfunc.JWKS, len(jwkSetURLs))
+func multiKeyfunc(givenKeys map[string]keyfunc.GivenKey, jwkSetURLs []string, maxAge time.Duration) (jwt.Keyfunc, error) {
+	sets := make([]*jwkSet, len(jwkSetURLs))
 	for i, url := range jwkSetURLs {
-		set, err := keyfunc.Get(url, keyfuncOptions(jwkSetName(i)))
+		set := new(jwkSet)
+		keys, err := keyfunc.Get(url, set.keyfuncOptions(jwkSetName(i), maxAge))
 		if err != nil {
 			return nil, fmt.Errorf("%s: %s", jwkSetName(i), fetchFailure(err))
 		}
+		set.JWKS = keys
 		sets[i] = set
 	}
 	given := keyfunc.NewGiven(givenKeys)
@@ -302,20 +317,61 @@ func multiKeyfunc(givenKeys map[string]keyfunc.GivenKey, jwkSetURLs []string) (j
 	}, nil
 }
 
+// jwkSet is a JWK Set that keyfunc refreshes. While that fails, keyfunc goes on
+// with the keys it has, but a provider may have taken its endpoint down to
+// withdraw one. So the set is stale after Config.JWKSetMaxAge.
+type jwkSet struct {
+	*keyfunc.JWKS
+	fetched time.Time // not locked, as keyfunc makes one refresh at a time
+	stale   atomic.Bool
+	retry   sync.Mutex
+}
+
 // keyfuncOptions is the refresh policy every JWK Set in a configuration is
 // fetched under: hourly in the background, rate limited, and re-fetched on a
 // key ID the cache has not seen.
-func keyfuncOptions(name string) keyfunc.Options {
+func (s *jwkSet) keyfuncOptions(name string, maxAge time.Duration) keyfunc.Options {
 	return keyfunc.Options{
 		RefreshErrorHandler: func(err error) {
 			log.Printf("Failed to perform background refresh of JWK Set: %s: %s.", name, fetchFailure(err))
+			if maxAge >= 0 && time.Since(s.fetched) >= maxAge {
+				s.stale.Store(true)
+				log.Printf("Refusing the keys of %s, last refreshed at %s.", name, s.fetched.Format(time.RFC3339))
+			}
 		},
 		RefreshInterval:   time.Hour,
 		RefreshRateLimit:  time.Minute * 5,
 		RefreshTimeout:    time.Second * 10,
 		RefreshUnknownKID: true,
-		ResponseExtractor: extractJWKSet,
+		ResponseExtractor: func(ctx context.Context, resp *http.Response) (json.RawMessage, error) {
+			body, err := extractJWKSet(ctx, resp)
+			if err != nil {
+				return nil, err
+			}
+			// keyfunc reports a body it cannot parse only once: it takes the same
+			// one for unchanged the next time.
+			if _, err = keyfunc.NewJSON(body); err != nil {
+				return nil, fmt.Errorf("parse JWK Set: %w", err)
+			}
+			s.fetched = time.Now()
+			s.stale.Store(false)
+			return body, nil
+		},
 	}
+}
+
+// Keyfunc is that of keyfunc.JWKS, except that a stale set has no keys. A token
+// then asks for a refresh and waits for it, as one with an unknown key ID does,
+// but only one token at a time.
+func (s *jwkSet) Keyfunc(token *jwt.Token) (any, error) {
+	if s.stale.Load() && s.retry.TryLock() {
+		_ = s.Refresh(context.Background(), keyfunc.RefreshOptions{})
+		s.retry.Unlock()
+	}
+	if s.stale.Load() {
+		return nil, keyfunc.ErrKIDNotFound
+	}
+	return s.JWKS.Keyfunc(token)
 }
 
 // jwkSetName is what messages call a JWK Set. Its URL may hold credentials.

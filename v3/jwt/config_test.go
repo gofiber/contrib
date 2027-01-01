@@ -4,11 +4,16 @@ import (
 	"compress/gzip"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/MicahParks/keyfunc/v2"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
 	"github.com/golang-jwt/jwt/v5"
@@ -103,6 +108,46 @@ func TestFetchFailureIsOneShortLine(t *testing.T) {
 
 	name := "a\n\x1b[2K" + strings.Repeat("b", 1000)
 	require.Equal(t, `"a\n\x1b[2K`+strings.Repeat("b", 506)+`"`, fetchFailure(errors.New(name)))
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestStaleJWKSet has a provider answer with an error page for longer than a set
+// is used without a refresh. keyfunc reports the same page only once. The test
+// is not parallel, as it replaces the transport keyfunc uses.
+func TestStaleJWKSet(t *testing.T) {
+	const good, page = `{"keys":[{"kty":"oct","kid":"k","k":"AAAA"}]}`, `<html>`
+	var body atomic.Value
+	http.DefaultClient.Transport = roundTripper(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body.Load().(string)))}, nil
+	})
+	defer func() { http.DefaultClient.Transport = nil }()
+
+	synctest.Test(t, func(t *testing.T) {
+		body.Store(good)
+		set := new(jwkSet)
+		keys, err := keyfunc.Get("http://provider.example", set.keyfuncOptions("", 24*time.Hour))
+		require.NoError(t, err)
+		defer keys.EndBackground()
+		set.JWKS = keys
+		accepted := func() bool {
+			_, err := set.Keyfunc(&jwt.Token{Header: map[string]any{"alg": HS256, "kid": "k"}})
+			return err == nil
+		}
+
+		body.Store(page)
+		time.Sleep(24*time.Hour - time.Minute)
+		require.True(t, accepted())
+		time.Sleep(2 * time.Minute)
+		require.False(t, accepted())
+
+		// That token has asked for a refresh, so it does not take an hour.
+		body.Store(good)
+		time.Sleep(5 * time.Minute)
+		require.True(t, accepted())
+	})
 }
 
 func TestJWKSetSizeIsBounded(t *testing.T) {

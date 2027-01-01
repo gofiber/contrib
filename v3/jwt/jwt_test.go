@@ -2,6 +2,7 @@ package jwtware_test
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/valyala/fasthttp"
@@ -671,6 +673,35 @@ func TestJWKSetFailureHidesTheURL(t *testing.T) {
 		assert.NotContains(t, message, "secret")
 	}
 	assert.Contains(t, messages[0], "failed to parse Location header")
+}
+
+// TestJWKSetMaxAge covers a set whose first refresh fails, next to one that is fine.
+func TestJWKSetMaxAge(t *testing.T) {
+	t.Parallel()
+
+	key := base64.RawURLEncoding.EncodeToString([]byte(defaultSigningKey))
+	for maxAge, status := range map[time.Duration]int{0: fiber.StatusOK, 1: fiber.StatusUnauthorized, -1: fiber.StatusOK} {
+		var failing atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if failing.Load() && r.URL.Path == "/first" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.WriteString(w, `{"keys":[{"kty":"oct","kid":"`+r.URL.Path+`","k":"`+key+`"}]}`)
+		}))
+		app := protectedApp(jwtware.Config{
+			JWKSetURLs:   []string{server.URL + "/first", server.URL + "/second"},
+			JWKSetMaxAge: maxAge,
+		})
+		get := func(kid string) int {
+			return doGet(t, app, "Bearer "+signWith(t, jwt.MapClaims{}, map[string]any{"kid": kid})).StatusCode
+		}
+
+		failing.Store(true)
+		assert.Equal(t, fiber.StatusOK, get("/second"), "not in the first set, which is refreshed")
+		assert.Equal(t, status, get("/first"), "JWKSetMaxAge: %d", maxAge)
+		server.Close()
+	}
 }
 
 func customKeyfunc() jwt.Keyfunc {
