@@ -45,6 +45,7 @@ type Config struct {
 	Fields []string
 
 	// FieldsFunc defines a function to return custom zap fields to append to the log.
+	// It is not called for a request that timed out, whose handler may still be using c.
 	//
 	// Optional. Default: nil
 	FieldsFunc func(c fiber.Ctx) []zap.Field

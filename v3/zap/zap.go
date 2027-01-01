@@ -64,6 +64,11 @@ func New(config ...Config) fiber.Handler {
 			start = time.Now()
 		}
 
+		// As in Fiber's logger: read before the chain, since a handler that times out may go on rewriting the request.
+		received := make(map[string]string)
+		copyRequestLine(received, c, cfg.Fields)
+		announced := c.Request().Header.ContentLength()
+
 		// Handle request, store err for logging
 		chainErr := c.Next()
 
@@ -81,10 +86,15 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		response := sentResponse(c)
+		// After a timeout the handler may still be using c, so no callback gets it.
 		timedOut := response != c.Response()
-		// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
 		var result error
 		if timedOut {
+			if chainErr == nil {
+				// It was in an app run on c.RequestCtx(), which answers its own errors.
+				chainErr = fiber.NewError(response.StatusCode())
+			}
+			// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
 			result = chainErr
 		}
 
@@ -119,14 +129,20 @@ func New(config ...Config) fiber.Handler {
 		fields := make([]zap.Field, 0, len(cfg.Fields)+1)
 		fields = append(fields, zap.Error(err))
 
-		if cfg.FieldsFunc != nil {
+		if cfg.FieldsFunc != nil && !timedOut {
 			fields = append(fields, cfg.FieldsFunc(c)...)
 		}
 
 		for _, field := range cfg.Fields {
-			// As in Fiber's logger: the timed-out handler may still use the request, and reading it writes.
-			if timedOut && readsRequest(c, field) {
-				continue
+			if timedOut {
+				// As in Fiber's logger: even reading the request writes to it.
+				if readsRequest(c, field) {
+					continue
+				}
+				if value, ok := received[field]; ok {
+					fields = append(fields, zap.String(field, value))
+					continue
+				}
 			}
 			switch field {
 			case "referer":
@@ -154,8 +170,8 @@ func New(config ...Config) fiber.Handler {
 			case "status":
 				fields = append(fields, zap.Int("status", s))
 			case "resBody":
-				if cfg.SkipResBody == nil || !cfg.SkipResBody(c) {
-					// GetResBody reads c, whose response a timed-out handler still owns.
+				// After a timeout SkipResBody cannot be asked, so the body is left out.
+				if cfg.SkipResBody == nil || (!timedOut && !cfg.SkipResBody(c)) {
 					if cfg.GetResBody == nil || timedOut {
 						fields = append(fields, zap.ByteString("resBody", responseBody(response)))
 					} else {
@@ -169,10 +185,11 @@ func New(config ...Config) fiber.Handler {
 					fields = append(fields, zap.ByteString("body", requestBody(c)))
 				}
 			case "bytesReceived":
-				fields = append(fields, zap.Int("bytesReceived", bytesReceived(c, timedOut)))
+				fields = append(fields, zap.Int("bytesReceived", bytesReceived(c, announced, timedOut)))
 			case "bytesSent":
 				fields = append(fields, zap.Int("bytesSent", bytesSent(response)))
 			case "route":
+				// Also after a timeout: at worst it is the route the handler has moved on to.
 				fields = append(fields, zap.String("route", c.Route().Path))
 			case "method":
 				fields = append(fields, zap.String("method", c.Method()))
@@ -206,16 +223,23 @@ func New(config ...Config) fiber.Handler {
 	}
 }
 
-// sentResponse is what the client gets: timeout.New parks its own while the handler keeps c's.
+// sentResponse is what the client gets. A timeout answers with a response of its own; the one on c then
+// stays with the handler, which may still be writing it.
 func sentResponse(c fiber.Ctx) *fasthttp.Response {
-	// IsAbandoned goes first: its atomic load orders the read after the timeout middleware's write.
-	if c.IsAbandoned() {
-		if resp := c.RequestCtx().LastTimeoutErrorResponse(); resp != nil {
-			return resp
-		}
+	// An atomic load: a timeout.New in front may be storing the response right now.
+	parked := c.RequestCtx().LastTimeoutErrorResponse()
+	if parked == nil {
+		return c.Response()
 	}
 
-	return c.Response()
+	// A timeout.New in an app run on c.RequestCtx() abandons that app's Ctx only. Fiber would
+	// release this one, and with it clear the context the handler still uses.
+	c.Abandon()
+	// A copy: looking up a header writes to it, and another logger may be doing so at the same time.
+	sent := new(fasthttp.Response)
+	parked.CopyTo(sent)
+
+	return sent
 }
 
 // readsRequest reports whether field reads the headers, query or body, which fasthttp parses on first use.
@@ -231,6 +255,24 @@ func readsRequest(c fiber.Ctx, field string) bool {
 	return false
 }
 
+// copyRequestLine fills dst with the fields a timed-out request's entry still shows, detached from the request.
+func copyRequestLine(dst map[string]string, c fiber.Ctx, fields []string) {
+	for _, field := range fields {
+		switch field {
+		case "protocol":
+			dst[field] = utils.CopyString(c.Protocol())
+		case "host":
+			dst[field] = utils.CopyString(c.Hostname())
+		case "path":
+			dst[field] = utils.CopyString(c.Path())
+		case "url":
+			dst[field] = utils.CopyString(c.OriginalURL())
+		case "method":
+			dst[field] = c.Method()
+		}
+	}
+}
+
 // requestBody is the body as received; a stream or a body past BodyLimit is skipped,
 // as reading it buffers all of it. c.Body() would also decode it and can set the status.
 func requestBody(c fiber.Ctx) []byte {
@@ -243,16 +285,12 @@ func requestBody(c fiber.Ctx) []byte {
 }
 
 // bytesReceived is the announced Content-Length, as in Fiber's logger, so no stream or timed-out body is read.
-func bytesReceived(c fiber.Ctx, timedOut bool) int {
-	req := c.Request()
-	if n := req.Header.ContentLength(); n > 0 || timedOut {
-		return max(n, 0)
-	}
-	if req.IsBodyStream() {
-		return 0
+func bytesReceived(c fiber.Ctx, announced int, timedOut bool) int {
+	if announced > 0 || timedOut || c.Request().IsBodyStream() {
+		return max(announced, 0)
 	}
 
-	return len(req.Body())
+	return len(c.Request().Body())
 }
 
 // responseBody skips a streamed response, which is sent after the handler returns.

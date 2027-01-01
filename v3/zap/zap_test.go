@@ -787,6 +787,107 @@ func Test_Logger_TimedOutHandler_Request(t *testing.T) {
 	}
 }
 
+// A timed-out handler goes on using its request: the entry has what was read before it ran, and no callback gets c.
+func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
+	for name, tc := range map[string]struct {
+		// byHand puts the handler in an app run on c.RequestCtx(): timeout.New then abandons that app's Ctx.
+		byHand, underLongerTimeout bool
+	}{
+		"same app":                               {},
+		"app run by hand":                        {byHand: true},
+		"app run by hand under a longer timeout": {byHand: true, underLongerTimeout: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rewritten, answered := make(chan struct{}), make(chan struct{})
+			handler := timeout.New(func(c fiber.Ctx) error {
+				// As a proxy or the reading of a streamed body would.
+				c.Method(fiber.MethodPut)
+				c.Path("/late")
+				c.Request().SetRequestURI("/late?b=2")
+				c.Request().SetHost("late.example")
+				c.Request().Header.SetProtocol("HTTP/1.0")
+				c.Request().Header.SetContentLength(9)
+				close(rewritten)
+				<-answered
+				return nil
+			}, timeout.Config{Timeout: 10 * time.Millisecond})
+			if tc.byHand {
+				inner := fiber.New()
+				inner.Post("/upload", handler)
+				handler = func(c fiber.Ctx) error {
+					inner.Handler()(c.RequestCtx())
+					return nil
+				}
+			}
+
+			logger, logs := setupLogsCapture()
+			mw := New(Config{
+				Logger:      logger,
+				Fields:      []string{"status", "method", "path", "url", "host", "protocol", "bytesReceived", "resBody", "error"},
+				FieldsFunc:  func(fiber.Ctx) []zap.Field { return []zap.Field{zap.Bool("FieldsFunc", true)} },
+				SkipResBody: func(fiber.Ctx) bool { return false },
+			})
+			if tc.underLongerTimeout {
+				mw = timeout.New(mw, timeout.Config{Timeout: time.Minute})
+			}
+
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				assert.Equal(t, fiber.ErrServiceUnavailable, err)
+				assert.True(t, c.IsAbandoned())
+				return err
+			}, mw)
+			app.Post("/upload", func(c fiber.Ctx) error {
+				defer func() { <-rewritten }()
+				return c.Next()
+			}, handler)
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodPost, "/upload?a=1", bytes.NewReader([]byte("body"))))
+			close(answered)
+			assert.NoError(t, err)
+			assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+			assert.Equal(t, map[string]any{
+				"status":        int64(fiber.StatusServiceUnavailable),
+				"method":        fiber.MethodPost,
+				"path":          "/upload",
+				"url":           "/upload?a=1",
+				"host":          "example.com",
+				"protocol":      "HTTP/1.1",
+				"bytesReceived": int64(len("body")),
+				"error":         fiber.ErrServiceUnavailable.Message,
+			}, logs.All()[0].ContextMap())
+		})
+	}
+}
+
+// go test -race: looking up a header writes to it, and the loggers on both sides of a timeout read the same response.
+func Test_Logger_TimedOutHandler_TwoLoggers(t *testing.T) {
+	logger, logs := setupLogsCapture()
+	cfg := Config{Logger: logger, Fields: []string{"status", "requestId"}}
+
+	app := fiber.New()
+	app.Use(New(cfg), timeout.New(New(cfg), timeout.Config{
+		Timeout: 10 * time.Millisecond,
+		OnTimeout: func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderXRequestID, "id")
+			return c.SendStatus(fiber.StatusGatewayTimeout)
+		},
+	}), func(c fiber.Ctx) error {
+		for c.RequestCtx().LastTimeoutErrorResponse() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	})
+
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.NoError(t, err)
+	assert.Eventually(t, func() bool { return logs.Len() == 2 }, 5*time.Second, time.Millisecond)
+	for _, entry := range logs.All() {
+		assert.Equal(t, map[string]any{"status": int64(fiber.StatusGatewayTimeout), "requestId": "id"}, entry.ContextMap())
+	}
+}
+
 // go test -run Test_Body_LoggedAsReceived
 func Test_Body_LoggedAsReceived(t *testing.T) {
 	gzipped := func(b []byte) []byte {
