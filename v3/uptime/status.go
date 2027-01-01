@@ -1,6 +1,7 @@
 package uptime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -106,62 +107,107 @@ const (
 	// Caps how long a failure before the first snapshot keeps answering 500, so
 	// a recovered store is seen within seconds even with a long SampleInterval.
 	snapshotErrorHold = 5 * time.Second
+	// How long requests wait for a refresh, counted from its start, and how many
+	// may wait at a time. All others are answered at once, so that they do not
+	// pile up behind a store that hangs.
+	snapshotRefreshWait = 5 * time.Second
+	snapshotMaxWaiting  = 256
+	// Ends a refresh whose store client has no timeout of its own.
+	snapshotRefreshTimeout = 30 * time.Second
 )
 
+var errSnapshotPending = errors.New("status refresh has not finished")
+
 // cachedSnapshot limits status requests to one store refresh per cache
-// lifetime. The previous value remains available when a refresh fails,
-// preventing a temporary store outage from taking down the public status
-// endpoints.
+// lifetime. The previous value remains available when a refresh fails or is
+// late, preventing a temporary store outage from taking down the public status
+// endpoints. ctx decides only how long this caller waits.
 func (u *runtime) cachedSnapshot(ctx context.Context) (Snapshot, error) {
 	if u == nil {
 		return Snapshot{}, errors.New("uptime: nil runtime")
 	}
 
-	now := time.Now()
 	u.snapshotMu.Lock()
 	defer u.snapshotMu.Unlock()
 
-	if now.Sub(u.snapshotCachedAt) < u.snapshotTTL {
-		if u.snapshotHasCache {
-			return cloneSnapshot(u.snapshotCache), nil
+	late := false
+	if time.Since(u.snapshotCachedAt) >= u.snapshotTTL {
+		refresh := u.snapshotRefresh
+		if refresh == nil {
+			refresh = u.startSnapshotRefresh()
 		}
-		if u.snapshotErr != nil {
-			return Snapshot{}, u.snapshotErr
-		}
-	}
-
-	snapshot, err := u.buildStatus(ctx, now)
-	if err != nil {
-		if !u.snapshotHasCache {
-			// With nothing to fall back on, hold the failure itself. A done caller
-			// context is that request's own deadline, not a store outage.
-			if ctx.Err() == nil {
-				u.snapshotErr = err
-				u.snapshotCachedAt = time.Now()
-				u.snapshotTTL = min(u.config.SampleInterval, snapshotErrorHold)
+		if u.snapshotWaiting < snapshotMaxWaiting {
+			u.snapshotWaiting++
+			u.snapshotMu.Unlock()
+			select {
+			case <-refresh.Done():
+			case <-ctx.Done():
 			}
-			return Snapshot{}, err
+			u.snapshotMu.Lock()
+			u.snapshotWaiting--
 		}
-
-		// A failed attempt restarts the lifetime exactly like a successful one.
-		// Leaving snapshotCachedAt behind would send every later request back
-		// into buildStatus - each one holding snapshotMu across a call to the
-		// store that is already failing - and queue the public endpoints behind
-		// the outage this fallback exists to survive.
-		failedAt := time.Now()
-		fiberlog.Errorf("uptime: snapshot refresh failed, serving cached status: %v", err)
-		markSnapshotRefreshError(&u.snapshotCache, err, failedAt)
-		u.snapshotCachedAt = failedAt
-		return cloneSnapshot(u.snapshotCache), nil
+		// Only the store makes a refresh late, never a request that could not wait.
+		late = u.snapshotRefresh == refresh && refresh.Err() != nil
 	}
 
-	u.snapshotCache = cloneSnapshot(snapshot)
-	// Aged from the end of the refresh, so callers queued behind a slow one share it.
+	if !u.snapshotHasCache {
+		return Snapshot{}, cmp.Or(u.snapshotErr, errSnapshotPending)
+	}
+	snapshot := cloneSnapshot(u.snapshotCache)
+	if late {
+		markSnapshotRefreshError(&snapshot, errSnapshotPending, time.Now())
+	}
+	return snapshot, nil
+}
+
+// startSnapshotRefresh runs one refresh on a context of its own, because its
+// outcome is shared by requests that outlive the one that starts it. The context
+// it returns ends with the refresh, or earlier when requests have waited long
+// enough. The caller holds snapshotMu.
+func (u *runtime) startSnapshotRefresh() context.Context {
+	waiting, release := context.WithTimeout(context.Background(), snapshotRefreshWait)
+	u.snapshotRefresh = waiting
+	go func() {
+		defer release()
+		ctx, cancel := context.WithTimeout(context.Background(), snapshotRefreshTimeout)
+		defer cancel()
+
+		snapshot, err := Snapshot{}, errors.New("status refresh did not return normally")
+		defer func() {
+			// The application's recover middleware does not reach this goroutine. A
+			// panic value may hold secrets, so it is not logged.
+			_ = recover()
+			u.snapshotMu.Lock()
+			defer u.snapshotMu.Unlock()
+			u.snapshotRefresh = nil
+			u.holdSnapshot(snapshot, err)
+		}()
+		snapshot, err = u.buildStatus(ctx, time.Now())
+	}()
+	return waiting
+}
+
+// holdSnapshot keeps the outcome of a refresh for one cache lifetime. The caller
+// holds snapshotMu.
+func (u *runtime) holdSnapshot(snapshot Snapshot, err error) {
+	// Aged from the end of the refresh, so callers that waited for a slow one share
+	// it. A failed attempt restarts the lifetime exactly like a successful one, or
+	// every later request would call the store that is already failing.
 	u.snapshotCachedAt = time.Now()
-	u.snapshotTTL = snapshotLifetime(u.config.SampleInterval, snapshot)
-	u.snapshotHasCache = true
-	u.snapshotErr = nil
-	return cloneSnapshot(snapshot), nil
+	switch {
+	case err == nil:
+		u.snapshotCache = snapshot
+		u.snapshotTTL = snapshotLifetime(u.config.SampleInterval, snapshot)
+		u.snapshotHasCache = true
+		u.snapshotErr = nil
+	case u.snapshotHasCache:
+		fiberlog.Errorf("uptime: snapshot refresh failed, serving cached status: %v", err)
+		markSnapshotRefreshError(&u.snapshotCache, err, u.snapshotCachedAt)
+	default:
+		// With nothing to fall back on, hold the failure itself.
+		u.snapshotErr = err
+		u.snapshotTTL = min(u.config.SampleInterval, snapshotErrorHold)
+	}
 }
 
 // snapshotLifetime reports how long a snapshot may be served. Endpoints carry

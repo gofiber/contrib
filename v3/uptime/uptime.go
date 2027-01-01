@@ -57,6 +57,8 @@ type runtime struct {
 	snapshotTTL      time.Duration
 	snapshotHasCache bool
 	snapshotErr      error
+	snapshotRefresh  context.Context // the refresh in flight; ends when requests stop waiting for it
+	snapshotWaiting  int
 }
 
 type recordTarget struct {

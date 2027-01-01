@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gofiber/contrib/v3/uptime/internal/storage"
@@ -922,9 +923,99 @@ func TestCachedSnapshotDoesNotHoldCallerContextError(t *testing.T) {
 	for range 3 {
 		_, err = u.cachedSnapshot(context.Background())
 		requireError(t, err)
+		requireContains(t, err.Error(), "store failed")
 	}
-	requireEqual(t, 2, store.listServicesCalls)
+	requireEqual(t, 1, store.listServicesCalls)
 	requireEqual(t, 5*time.Second, u.snapshotTTL)
+}
+
+// The snapshot is shared, so a request that has no time left must not fail the
+// refresh for the requests after it.
+func TestHandlerStatusIgnoresDeadlineOfOtherRequest(t *testing.T) {
+	t.Parallel()
+
+	u := newSnapshotUptime(newSnapshotStore())
+	u.store = &contextStore{Store: u.store}
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		if c.Query("late") != "" {
+			ctx, cancel := context.WithTimeout(c.Context(), 0)
+			defer cancel()
+			c.SetContext(ctx)
+		}
+		return c.Next()
+	}, u.handler())
+	get := func(path string) (status Snapshot) {
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, path, nil))
+		requireNoError(t, err)
+		requireEqual(t, fiber.StatusOK, resp.StatusCode)
+		requireNoError(t, json.NewDecoder(resp.Body).Decode(&status))
+		requireNoError(t, resp.Body.Close())
+		requireEqual(t, "ok", status.Storage.Status)
+		return status
+	}
+
+	first := get("/uptime/api/status")
+	u.snapshotCachedAt = time.Time{}
+	get("/uptime/api/status?late=1")
+	next := get("/uptime/api/status")
+	requireEqual(t, true, next.GeneratedAt.After(first.GeneratedAt))
+}
+
+func TestCachedSnapshotLimitsWaitForHangingStore(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		u := newSnapshotUptime(newSnapshotStore())
+		store := &contextStore{Store: u.store}
+		u.store = store
+		first, err := u.cachedSnapshot(context.Background())
+		requireNoError(t, err)
+
+		store.hangs.Store(true)
+		time.Sleep(u.snapshotTTL)
+		started := time.Now()
+		ask := func(ctx context.Context, answeredAfter time.Duration, storage string) {
+			t.Helper()
+			stale, err := u.cachedSnapshot(ctx)
+			requireNoError(t, err)
+			requireEqual(t, first.GeneratedAt, stale.GeneratedAt)
+			requireEqual(t, answeredAfter, time.Since(started))
+			requireEqual(t, storage, stale.Storage.Status)
+		}
+		short, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		ask(short, time.Second, "ok")
+
+		answers := make(chan time.Duration)
+		for range snapshotMaxWaiting {
+			go func() {
+				_, _ = u.cachedSnapshot(context.Background())
+				answers <- time.Since(started)
+			}()
+		}
+		synctest.Wait()
+		ask(context.Background(), time.Second, "ok") // No more may wait.
+		for range snapshotMaxWaiting {
+			requireEqual(t, snapshotRefreshWait, <-answers)
+		}
+		ask(context.Background(), snapshotRefreshWait, "degraded")
+
+		// The refresh ends by itself, so a store that works again is used again.
+		store.hangs.Store(false)
+		time.Sleep(snapshotRefreshTimeout)
+		next, err := u.cachedSnapshot(context.Background())
+		requireNoError(t, err)
+		requireEqual(t, true, next.GeneratedAt.After(first.GeneratedAt))
+	})
+}
+
+func TestCachedSnapshotContainsStorePanic(t *testing.T) {
+	t.Parallel()
+
+	u := newSnapshotUptime(nil) // A nil store panics.
+	_, err := u.cachedSnapshot(context.Background())
+	requireError(t, err)
 }
 
 func TestCachedSnapshotLifetimeStartsAfterRefresh(t *testing.T) {
@@ -2007,6 +2098,22 @@ type slowListStore struct {
 func (s *slowListStore) ListServices(ctx context.Context) ([]storage.Service, error) {
 	time.Sleep(s.delay)
 	return s.snapshotStore.ListServices(ctx)
+}
+
+// contextStore fails when the context of a call has ended, as a Redis client does.
+type contextStore struct {
+	storage.Store
+	hangs atomic.Bool
+}
+
+func (s *contextStore) ListServices(ctx context.Context) ([]storage.Service, error) {
+	if s.hangs.Load() {
+		<-ctx.Done()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.Store.ListServices(ctx)
 }
 
 type blockingInitStore struct {
