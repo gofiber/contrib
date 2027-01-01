@@ -1276,6 +1276,8 @@ func Test_supervisor_HidesConnectionErrors(t *testing.T) {
 			`{"error":"\"https://mcp.internal\" failed: Get \"https://mcp.internal"}`,
 		},
 		{`Get "https://mcp.internal/?a=\"b\"&key=secr`, hidden, `Get `},
+		{`no host: Get "https:?key=secret": http: no Host in request URL`, "no host: " + hidden, `no host: Get `},
+		{`parse "https://a\"secret@mcp.internal/": net/url: invalid userinfo`, hidden, `parse `},
 		{
 			`fetch https://secret@[::1]:80: see https://mcp.internal/secret or Get "https://secret@[::1]:80/?key=secret": EOF`,
 			`fetch https://[::1]:80: see https://mcp.internal or ` + hidden,
@@ -1309,6 +1311,7 @@ func Test_supervisor_HidesConnectionErrors(t *testing.T) {
 		errors.New(`Post "http://mcp.internal/?key=secret": EOF`), // fails the run, where ErrorMessage hides it
 		ai.Retryf(`No such city. See https://example.com/cities or the "https://example.com" page.`),
 		ai.Retryf(`{"hint":"See \"https://example.com/cities\" for the names."}`),
+		ai.Retryf(`No such city, see "https://example.com/cities"`),
 		ai.Retryf(`calling "tools/call": rejected by transport: sending "tools/call": Service Unavailable`),
 		ai.Retryf("Cannot read unix timestamp: 12. Use tcp, udp or unix. The session ID is missing."),
 	} {
