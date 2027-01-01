@@ -447,7 +447,8 @@ itself, with the rejection; the error of the handler chain is dropped.
 
 A request is recorded once, also when the error handler or a handler after this
 middleware calls `c.RestartRouting()`. One that `Next` or `SkipURIs` excluded
-stays excluded.
+stays excluded. If middleware mounted before this one restarts routing after its
+`c.Next()` has returned, each of the two passes is recorded.
 
 A request answered by Fiber's `timeout` middleware is recorded with the status the
 client receives (`503` by default since Fiber v3.6.0, or whatever `OnTimeout`

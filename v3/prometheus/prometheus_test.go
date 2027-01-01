@@ -4988,11 +4988,11 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 			app.Get("/fails", func(fiber.Ctx) error { return fiber.ErrTeapot })
 
 			get(t, app, tc.target)
+			close(answered)
+			<-done
 			if returned == nil || returned.Code != fiber.StatusServiceUnavailable || !abandoned {
 				t.Fatalf("expected middleware in front to see the timeout, got error %v, abandoned %v", returned, abandoned)
 			}
-			close(answered)
-			<-done
 			if status != fiber.StatusOK || mark == nil {
 				t.Fatalf("expected the request not to be written to, got status %d and mark %v", status, mark)
 			}
