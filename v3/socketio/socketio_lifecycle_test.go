@@ -17,6 +17,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // captureConnect registers an EventConnect listener that hands the first
@@ -1728,6 +1729,42 @@ func TestEmitBinaryQueuesCopyOfMessage(t *testing.T) {
 	require.Equal(t, "announcement", string(listFirst.data))
 	require.Equal(t, "announcement", string(listSecond.data))
 	require.Same(t, &listFirst.data[0], &listSecond.data[0], "a list copies the message once")
+}
+
+// Listeners may keep a payload, while the memory of a request, which Fire is
+// often given, belongs to the next request once the handler has returned.
+func TestFireHandsListenersACopy(t *testing.T) {
+	resetSIOGlobals(t)
+	t.Cleanup(pool.reset)
+	var kept []*EventPayload
+	On("note", func(p *EventPayload) { kept = append(kept, p) })
+	kws := createWS()
+	pool.set(kws)
+
+	app := fiber.New()
+	app.Post("/:event", func(c fiber.Ctx) error {
+		kws.Fire(c.Params("event"), c.Body())
+		Fire(c.Params("event"), c.Body())
+		return nil
+	})
+	handler := app.Handler()
+	var request fasthttp.RequestCtx
+	request.Request.Header.SetMethod(fiber.MethodPost)
+	for _, sent := range []string{"note first", "else other"} {
+		event, body, _ := strings.Cut(sent, " ")
+		request.Request.SetRequestURI("/" + event)
+		request.Request.SetBodyString(body)
+		handler(&request)
+	}
+
+	require.Len(t, kept, 2)
+	for _, p := range kept {
+		require.Equal(t, "note", p.Name)
+		require.Equal(t, "first", string(p.Data))
+		require.Equal(t, len(p.Data), cap(p.Data), "an append must not reach what other listeners hold")
+	}
+	kws.Fire("note", nil)
+	require.Nil(t, kept[2].Args)
 }
 
 // Clients choose their namespace, so a fan-out must not copy the message once

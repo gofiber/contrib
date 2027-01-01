@@ -551,7 +551,7 @@ Custom events map directly to the event name used in `socket.emit("myEvent", …
 | SocketUUID       | `string`            | Unique connection UUID                                                                            |
 | SocketAttributes | `map[string]any`    | Snapshot of the connection's attributes at dispatch time; nil when none were set                  |
 | Error            | `error`             | (optional) Fired from disconnection or error events                                               |
-| Data             | `[]byte`            | Raw JSON of the event payload (first argument of `socket.emit`); a sub-slice of the frame the event arrived in, safe to retain |
+| Data             | `[]byte`            | Raw JSON of the event payload (first argument of `socket.emit`); a sub-slice of the frame the event arrived in, or a copy of what `Fire` was given; safe to retain |
 | Args             | `[][]byte`          | All raw JSON arguments after the event name; useful when the client emits multiple values         |
 | AckID            | `uint64`            | Ack id assigned by the client when it emitted with a callback (0 if `HasAck` is false)            |
 | HasAck           | `bool`              | True when the inbound event expects an ack reply; respond via `EventPayload.Ack(args...)`         |

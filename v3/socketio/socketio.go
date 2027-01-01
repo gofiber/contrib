@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -408,9 +409,9 @@ type message struct {
 // Byte-slice fields (Args, Data, HandshakeAuth) are backed by memory that
 // belongs to the connection, never by a buffer the transport reuses: the
 // WebSocket transport hands over a fresh buffer per message, the polling
-// transport copies each request body once, and HandshakeAuth is captured
-// during the handshake. Listeners may safely retain these slices across
-// goroutine boundaries.
+// transport copies each request body once, Fire copies its data, and
+// HandshakeAuth is captured during the handshake. Listeners may safely retain
+// these slices across goroutine boundaries.
 type EventPayload struct {
 	// Kws is the connection that fired the event. Use it to call
 	// Emit/EmitEvent/Close from inside the listener.
@@ -1486,18 +1487,18 @@ func Broadcast(message []byte, mType ...int) {
 
 // Fire delivers a synthetic event to the listeners registered for event on
 // this connection only. It does not produce a wire frame; use it to inject
-// internal events from server-side code. The data slice is exposed as the
-// listener's EventPayload.Data and as Args[0].
+// internal events from server-side code. A copy of data is exposed as the
+// listener's EventPayload.Data and as Args[0], so the caller may reuse it.
 func (kws *Websocket) Fire(event string, data []byte) {
-	kws.fireEvent(event, data, nil)
+	kws.fireEvent(utils.CopyString(event), slices.Clip(bytes.Clone(data)), nil)
 }
 
 // Fire delivers a synthetic event to the listeners registered for event on
 // every connected session (see Websocket.Broadcast for what connected
-// means). It does not produce a wire frame. See Websocket.Fire for the
-// per-connection variant.
+// means). It does not produce a wire frame. The sessions share one copy of
+// data. See Websocket.Fire for the per-connection variant.
 func Fire(event string, data []byte) {
-	fireGlobalEvent(event, data, nil)
+	fireGlobalEvent(utils.CopyString(event), slices.Clip(bytes.Clone(data)), nil)
 }
 
 // Emit sends message to the client wrapped as a Socket.IO "message" event
@@ -2901,8 +2902,8 @@ type eventCallback func(payload *EventPayload)
 // On is concurrency-safe and may be called at any time, including from
 // inside another listener; later registrations may or may not be observed
 // by concurrent dispatch loops (eventual consistency). Listeners cannot be
-// unregistered. A listener that calls payload.Ack must do so synchronously
-// or pass the payload to a goroutine that copies any byte slices it needs.
+// unregistered. A listener may keep the payload, for example to call
+// payload.Ack from another goroutine later.
 func On(event string, callback eventCallback) {
 	listeners.set(event, callback)
 }
