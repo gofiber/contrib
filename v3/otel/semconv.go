@@ -506,12 +506,13 @@ func isSensitiveQueryParam(key []byte, extra []string) bool {
 	if bytes.ContainsFunc(key, isKeyNotation) {
 		parts := strings.FieldsFunc(strings.ReplaceAll(string(key), "[]", ""), isKeyNotation)
 		matches = func(name string) bool {
+			found := false
 			for part := range strings.FieldsFuncSeq(name, isKeyNotation) {
-				if !slices.Contains(parts, part) {
-					return false
+				if found = slices.Contains(parts, part); !found {
+					break
 				}
 			}
-			return true
+			return found || string(key) == name
 		}
 	}
 

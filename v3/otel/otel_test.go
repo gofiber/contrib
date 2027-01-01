@@ -2698,17 +2698,19 @@ func TestRedactedQueryParams(t *testing.T) {
 }
 
 // Bind().Query reads token[] as token and auth[secret] as auth.secret, and a name may be given in either form.
+// However odd a name is, it matches itself.
 func TestRedactedQueryParamsInBrackets(t *testing.T) {
 	t.Parallel()
 
-	app, sr := newTracedApp(t, fiber.Config{}, WithRedactedQueryParams("token", "key[]", "auth[secret]", ""))
+	app, sr := newTracedApp(t, fiber.Config{}, WithRedactedQueryParams("token", "key[]", "auth[secret]", "", "[]", ".", "api[]key"))
 
-	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/?token[]=a&key=b&auth[secret]=c&auth.secret=d&q[]=otel", nil))
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/?token[]=a&key=b&auth[secret]=c&auth.secret=d&q[]=otel&[]=e&.=f&api[]key=g", nil))
 	require.NoError(t, err)
 
 	spans := sr.Ended()
 	require.Len(t, spans, 1)
-	assert.Contains(t, spans[0].Attributes(), semconv.URLQuery("token[]=REDACTED&key=REDACTED&auth[secret]=REDACTED&auth.secret=REDACTED&q[]=otel"))
+	assert.Contains(t, spans[0].Attributes(), semconv.URLQuery(
+		"token[]=REDACTED&key=REDACTED&auth[secret]=REDACTED&auth.secret=REDACTED&q[]=otel&[]=REDACTED&.=REDACTED&api[]key=REDACTED"))
 }
 
 func TestResponsePropagators(t *testing.T) {

@@ -207,10 +207,8 @@ func WithCapturedResponseHeaders(headers ...string) Option {
 func WithRedactedQueryParams(params ...string) Option {
 	return optionFunc(func(cfg *config) {
 		for _, param := range params {
-			// A list named token[] is read from token as well; an empty name would match every nested key.
-			if param = strings.TrimFunc(param, isKeyNotation); param != "" {
-				cfg.RedactedQueryParams = append(cfg.RedactedQueryParams, param)
-			}
+			// As given, and without empty brackets, as Fiber's binder reads it: token[] is token as well.
+			cfg.RedactedQueryParams = append(cfg.RedactedQueryParams, param, strings.ReplaceAll(param, "[]", ""))
 		}
 	})
 }
