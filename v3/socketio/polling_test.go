@@ -2682,6 +2682,41 @@ func TestPollingHonorsConfigNext(t *testing.T) {
 	require.EqualValues(t, 1, events.Load())
 }
 
+// A page of another site can make a browser send a GET that has the user's
+// cookies but no Origin. Listeners must not act on the session it opens.
+func TestPollingOpenWithoutOriginFiresNothing(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable, prevTimeout := EnablePolling, HandshakeTimeout
+	EnablePolling, HandshakeTimeout = true, 50*time.Millisecond
+	t.Cleanup(func() { EnablePolling, HandshakeTimeout = prevEnable, prevTimeout })
+
+	const allowed = "https://app.example"
+	var fired atomic.Int32
+	On(EventDisconnect, func(*EventPayload) { fired.Add(1) })
+	On(EventError, func(*EventPayload) { fired.Add(1) })
+	app := fiber.New()
+	app.All("/", New(func(*Websocket) {}, fws.Config{Origins: []string{allowed}}))
+
+	for _, tt := range []struct {
+		origin, packets string
+		want            int32
+	}{
+		{"", "", 0},
+		{allowed, "", 2},    // both events of the handshake timeout
+		{"", "40\x1e41", 1}, // the POST showed its Origin
+	} {
+		fired.Store(0)
+		_, sid := pollAs(t, app, http.MethodGet, "", "", tt.origin)
+		kws, ok := getEIOSession(sid)
+		require.True(t, ok)
+		if tt.packets != "" {
+			pollAs(t, app, http.MethodPost, sid, tt.packets, allowed)
+		}
+		waitClosed(t, kws, 3*time.Second)
+		require.Equal(t, tt.want, fired.Load(), "opened with Origin %q, sent %q", tt.origin, tt.packets)
+	}
+}
+
 // All sessions of the process share one table, but a sid must not take a client
 // past the checks of the endpoint that issued it.
 func TestPollingSidStaysAtItsEndpoint(t *testing.T) {

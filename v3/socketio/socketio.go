@@ -674,6 +674,11 @@ type Websocket struct {
 	// the handler there checks. Each of its requests has to match both.
 	pollEndpoint pollingEndpoint
 	pollGuard    *pollingGuard
+	// originUnknown is set on a session opened by a GET without the Origin that
+	// the config asks for, until a POST has passed the guard. Any site can have
+	// a browser send that GET with the user's cookies, but not such a POST, so
+	// no listener hears of the session before that.
+	originUnknown atomic.Bool
 	// pollGate ensures at most one concurrent long-poll GET per polling
 	// session. Engine.IO mandates a single in-flight poll per sid; a
 	// second GET while another is blocked is rejected with HTTP 400 and
@@ -2817,7 +2822,7 @@ func singleArg(data []byte) [][]byte {
 // dispatches nil rather than allocating an empty map per event.
 func (kws *Websocket) fireEventWithAck(event string, args [][]byte, fireErr error, ackID uint64, hasAck, inbound bool) {
 	callbacks := listeners.get(event)
-	if len(callbacks) == 0 {
+	if len(callbacks) == 0 || kws.originUnknown.Load() {
 		return
 	}
 	if inbound && kws.running.CompareAndSwap(idle, userCode) {

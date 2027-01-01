@@ -371,6 +371,7 @@ func handlePolling(c fiber.Ctx, guard *pollingGuard, callback func(kws *Websocke
 	case fiber.MethodGet:
 		return true, drainPolling(c, kws)
 	case fiber.MethodPost:
+		kws.originUnknown.Store(false)
 		return true, ingestPolling(c, kws)
 	default:
 		return true, writePollingError(c, 2)
@@ -419,7 +420,8 @@ func newPollingEndpoint(c fiber.Ctx) pollingEndpoint {
 }
 
 // originAllowed matches Origin as the upgrader does, except that a GET may omit
-// it: browsers send none on a same-origin GET, and CONNECT only arrives by POST.
+// it: browsers send none on a same-origin GET. Nor do they when another site has
+// them load a page or an image, see Websocket.originUnknown.
 func (g *pollingGuard) originAllowed(c fiber.Ctx) bool {
 	if len(g.origins) == 0 {
 		return true
@@ -444,6 +446,7 @@ func openPollingSession(c fiber.Ctx, guard *pollingGuard, callback func(kws *Web
 	kws := newWebsocket()
 	kws.pollQ = newPollQueue()
 	kws.pollEndpoint, kws.pollGuard = newPollingEndpoint(c), guard
+	kws.originUnknown.Store(len(guard.origins) > 0 && c.Get(fiber.HeaderOrigin) == "")
 
 	// Snapshot per-request state into immutable lookup maps. fasthttp
 	// recycles its RequestCtx after the handler returns, so capturing
