@@ -4953,6 +4953,8 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 			var status int
 			var mark any
 			answered, done := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(answered) })
+			t.Cleanup(release) // also if the request fails
 			handler := timeout.New(func(c fiber.Ctx) error {
 				defer close(done)
 				c.Status(fiber.StatusOK)
@@ -4988,7 +4990,7 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 			app.Get("/fails", func(fiber.Ctx) error { return fiber.ErrTeapot })
 
 			get(t, app, tc.target)
-			close(answered)
+			release()
 			<-done
 			if returned == nil || returned.Code != fiber.StatusServiceUnavailable || !abandoned {
 				t.Fatalf("expected middleware in front to see the timeout, got error %v, abandoned %v", returned, abandoned)
