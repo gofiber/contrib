@@ -681,6 +681,44 @@ func TestPollingConcurrentGetsRejected(t *testing.T) {
 	}
 }
 
+// Engine.IO clients send one POST at a time. Another one is refused like a
+// second GET, because nothing would end its wait, not even the client hanging up.
+func TestPollingConcurrentPostsRejected(t *testing.T) {
+	resetSIOGlobals(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	releaseFirst := sync.OnceFunc(func() { close(release) })
+	defer releaseFirst()
+	On("slow", func(*EventPayload) {
+		close(entered)
+		<-release
+	})
+	var chats atomic.Int32
+	On("chat", func(*EventPayload) { chats.Add(1) })
+	_, c, td := newPollingTestServer(t, func(_ *Websocket) {})
+	defer td()
+	c.Timeout = 2 * time.Second
+
+	sid, _, _ := pollOpen(t, c)
+	first := make(chan error, 1)
+	go func() {
+		resp, err := c.Post("http://test/?EIO=4&transport=polling&sid="+sid, "text/plain", strings.NewReader("40\x1e42[\"slow\"]"))
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		first <- err
+	}()
+	await(t, entered)
+	body, status := pollPost(t, c, sid, []byte(`42["chat"]`))
+	require.Equal(t, http.StatusBadRequest, status)
+	require.Contains(t, string(body), `"code":3`)
+
+	releaseFirst()
+	require.NoError(t, await(t, first))
+	_, status = pollPost(t, c, sid, []byte(`42["chat"]`))
+	require.Equal(t, http.StatusOK, status)
+	require.EqualValues(t, 1, chats.Load())
+}
+
 // TestPollingCloseDeliversDisconnect verifies that Close() on a polling
 // session enqueues SIO DISCONNECT + EIO CLOSE so an in-flight long-poll
 // receives them and subsequent GETs report unknown sid.
@@ -1182,7 +1220,7 @@ func TestPollingPostQueuedBehindRefusedConnectNotDispatched(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.False(t, kws.IsAlive())
 
-	// Replay the queued POST: it passed the sid lookup, then waited on postGate.
+	// Replay a POST that passed the sid lookup before that.
 	app := fiber.New()
 	fctx := &fasthttp.RequestCtx{}
 	fctx.Request.Header.SetMethod(fiber.MethodPost)

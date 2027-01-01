@@ -691,15 +691,12 @@ type Websocket struct {
 	connectFired atomic.Bool
 	// connected is set once New and EventConnect admitted the session; only then is it a Broadcast/Fire target.
 	connected atomic.Bool
-	// postGate serialises polling POST handlers per session. Engine.IO
-	// clients send POSTs sequentially, but a misbehaving or hostile
-	// client could fire two simultaneously; without serialisation the
-	// dispatch order across the two POSTs would race and break the
-	// per-session FIFO guarantee that user listeners rely on. Held for
-	// the whole of ingestPolling - the body is materialised under it, so
-	// queued POSTs wait before allocating rather than after - but never
-	// held across other locks.
-	postGate sync.Mutex
+	// postGate ensures at most one concurrent POST per polling session, held
+	// for the whole of ingestPolling. Engine.IO clients send POSTs
+	// sequentially; dispatching two at a time would break the per-session
+	// FIFO order that user listeners rely on, and a queue of them would have
+	// no end: a waiting handler does not notice that its client has gone.
+	postGate atomic.Bool
 	// handshakeTimer is the time.AfterFunc scheduled by openPollingSession
 	// to enforce HandshakeTimeout on polling sessions. Stopped in
 	// disconnected so a gracefully-closed session does not keep the
