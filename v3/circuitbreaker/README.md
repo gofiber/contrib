@@ -64,6 +64,11 @@ It is recognised by an error status already set on a request no route handler se
 `Next` makes such a request neutral whatever a later handler answers, and one that resets the
 status below 400 makes a refused request count, so register the circuit breaker before them.
 
+Register `cache` and `idempotency` before the circuit breaker. Behind it, a 5xx they answer without
+the handler counts as a failure: `cache`'s 504 for `only-if-cached`, or an answer `idempotency`
+repeats. In front of it, `idempotency` stores what `OnOpen` and `OnHalfOpen` write and repeats it
+after the circuit has closed, so let them return an error instead.
+
 ## Benefits of Using a Circuit Breaker
 
 ✅ **Prevents cascading failures** in microservices.  
