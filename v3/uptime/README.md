@@ -106,6 +106,13 @@ Every instance runs its own probes, so N replicas sharing a `StorageKeyPrefix`
 send N times the probe traffic to each target. A slot counts as up when any
 replica saw the endpoint up.
 
+Every probe opens a connection of its own, with the settings of
+`http.DefaultTransport`, and closes it when the probe ends, so the reported
+duration includes connecting. If the application has replaced
+`http.DefaultTransport` with something other than an `*http.Transport`, probes
+use that as it is. A target that stops reading can then hold up a probe, and the
+shutdown, beyond `Timeout`.
+
 The first probe runs when `New` is called, before `app.Listen` has opened the
 port. Endpoints pointing at the app's own routes therefore miss their first
 slot or two on startup.

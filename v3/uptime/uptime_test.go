@@ -3,12 +3,14 @@ package uptime
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
 	stdlog "log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	goruntime "runtime"
@@ -1747,6 +1749,75 @@ func TestProbeResultTimeoutAndCancellation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The target reads nothing after the TLS handshake, so the client waits in a
+// write, which the context of a request does not interrupt.
+func TestEndpointProbeClosesStuckConnection(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewTLSServer(nil)
+	t.Cleanup(server.Close)
+	for _, shutdown := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shutdown %t", shutdown), func(t *testing.T) {
+			t.Parallel()
+
+			connected, closed := make(chan struct{}), make(chan struct{})
+			transport := server.Client().Transport.(*http.Transport).Clone()
+			transport.ForceAttemptHTTP2 = true
+			transport.DialContext = func(context.Context, string, string) (net.Conn, error) {
+				near, far := net.Pipe() // has no buffer
+				t.Cleanup(func() { _ = far.Close() })
+				go func() {
+					defer close(closed)
+					target := tls.Server(far, &tls.Config{Certificates: server.TLS.Certificates, NextProtos: []string{"h2"}})
+					err := target.Handshake()
+					close(connected)
+					for err == nil {
+						_, err = target.Write([]byte("\x00\x00\x00\x04\x00\x00\x00\x00\x00")) // SETTINGS
+					}
+				}()
+				return near, nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			timeout := 250 * time.Millisecond
+			if shutdown {
+				timeout = time.Minute
+				go func() {
+					<-connected
+					cancel()
+				}()
+			}
+			u := &runtime{httpClient: &http.Client{Transport: transport}}
+			requireEqual(t, false, u.probeEndpoint(ctx, newEndpointProbe(EndpointConfig{ID: "health", URL: server.URL, Timeout: timeout})))
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the connection outlived the probe")
+			}
+		})
+	}
+}
+
+func TestEndpointProbeLimitsResponseHeaders(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/"+strings.Repeat("a", probeMaxHeaderBytes))
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(server.Close)
+	probe := newEndpointProbe(EndpointConfig{ID: "health", URL: server.URL, Timeout: 5 * time.Second})
+	requireEqual(t, false, new(runtime).probeEndpoint(context.Background(), probe))
+}
+
+// A transport that uses HTTP/2 only because it is a plain one must not lose it.
+func TestProbeTransportKeepsHTTP2(t *testing.T) {
+	t.Parallel()
+
+	transport := probeTransport(context.Background(), new(http.Transport)).(*http.Transport)
+	requireEqual(t, true, transport.ForceAttemptHTTP2)
 }
 
 func TestProbeResultRecordTarget(t *testing.T) {

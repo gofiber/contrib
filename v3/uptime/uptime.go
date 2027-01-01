@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -81,6 +82,10 @@ const (
 	headerCacheControl        = "Cache-Control"
 	headerXContentTypeOptions = "X-Content-Type-Options"
 	headerAllow               = "Allow"
+
+	// The client converts the target of a redirect, which takes seconds for one of
+	// several megabytes, whatever the timeout. No ordinary endpoint sends this much.
+	probeMaxHeaderBytes = 256 << 10
 )
 
 // New creates a Fiber handler that records uptime and serves the dashboard/API.
@@ -289,6 +294,40 @@ func newProbeHTTPClient() *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+// probeTransport returns a copy of base for a single probe. Its connections close
+// when ctx ends, because a context alone does not interrupt a write to a target
+// that has stopped reading, and the probe itself may wait for that write.
+func probeTransport(ctx context.Context, base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	shared, ok := base.(*http.Transport)
+	if !ok {
+		return base // Its connections may serve other requests, too.
+	}
+	transport := shared.Clone()
+	transport.DisableKeepAlives = true
+	transport.MaxResponseHeaderBytes = probeMaxHeaderBytes
+	if shared.TLSNextProto["h2"] != nil {
+		// The dial function would turn HTTP/2 off, and the copied entry may put
+		// connections into a pool that the application uses.
+		transport.ForceAttemptHTTP2, transport.TLSNextProto = true, nil
+	}
+	dial := shared.DialContext
+	if dial == nil {
+		dial = new(net.Dialer).DialContext
+	}
+	transport.DialContext = func(_ context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		context.AfterFunc(ctx, func() { _ = conn.Close() })
+		return conn, nil
+	}
+	return transport
 }
 
 func registerShutdownHook(app *fiber.App, u *runtime) {
@@ -611,10 +650,11 @@ func (u *runtime) probeEndpoint(ctx context.Context, probe *endpointProbe) (succ
 		req.Header.Set(key, value)
 	}
 
-	client := u.httpClient
-	if client == nil {
-		client = newProbeHTTPClient()
+	client := *newProbeHTTPClient()
+	if u.httpClient != nil {
+		client = *u.httpClient
 	}
+	client.Transport = probeTransport(probeCtx, client.Transport)
 	resp, err := client.Do(req)
 	if err != nil {
 		return false
