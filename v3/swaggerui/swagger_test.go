@@ -869,3 +869,20 @@ func TestOAuth2Callback(t *testing.T) {
 		require.Equal(t, callbackURL, page)
 	})
 }
+
+// Fiber runs the Use chain for a request it refused to read and keeps the headers set there for its error response.
+func TestRefusedRequestIsLeftToFiber(t *testing.T) {
+	for _, target := range []string{"/docs", "/docs/oauth2-callback", "/swagger.json"} {
+		var headers map[string][]string
+		app := fiber.New(fiber.Config{Immutable: true, BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, _ error) error {
+			headers = c.GetRespHeaders()
+			return nil
+		}})
+		app.Use(New())
+
+		req := httptest.NewRequest(fiber.MethodPost, target, strings.NewReader("too large"))
+		_, err := app.Test(req, fiber.TestConfig{Timeout: 0})
+		require.Error(t, err, "Test reports the read error of a refused request")
+		require.Equal(t, map[string][]string{fiber.HeaderContentType: {fiber.MIMETextPlainCharsetUTF8}}, headers, target)
+	}
+}
