@@ -29,10 +29,11 @@ func New(config ...Config) fiber.Handler {
 		if request.UserValue(handlingErrorKey{&cfg}) != nil {
 			return c.Next()
 		}
+		skip := cfg.Next != nil && cfg.Next(c) // it may panic, so there is no mark yet
 		request.SetUserValue(handlingErrorKey{&cfg}, true)
 
 		// Don't execute middleware if Next returns true. The mark stays, or a restart would bring the request back.
-		if cfg.Next != nil && cfg.Next(c) {
+		if skip {
 			return c.Next()
 		}
 

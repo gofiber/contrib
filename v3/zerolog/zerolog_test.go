@@ -1224,7 +1224,7 @@ func Test_Body_LoggedAsReceived(t *testing.T) {
 func Test_Logger_RestartedRouting(t *testing.T) {
 	t.Parallel()
 
-	for path, entries := range map[string]int{"/behind": 1, "/skipped": 0, "/in-front": 2, "/panics": 1} {
+	for path, entries := range map[string]int{"/behind": 1, "/skipped": 0, "/in-front": 2, "/panics": 1, "/next-panics": 1} {
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
 
@@ -1247,7 +1247,12 @@ func Test_Logger_RestartedRouting(t *testing.T) {
 			var logs [2]bytes.Buffer
 			for i := range logs {
 				logger := zerolog.New(&logs[i])
-				app.Use(New(Config{Logger: &logger, Next: func(c fiber.Ctx) bool { return c.Path() == "/skipped" }}))
+				app.Use(New(Config{Logger: &logger, Next: func(c fiber.Ctx) bool {
+					if c.Path() == "/next-panics" {
+						panic("test")
+					}
+					return c.Path() == "/skipped"
+				}}))
 			}
 			app.Get("/behind", func(c fiber.Ctx) error {
 				c.Path("/missing")
