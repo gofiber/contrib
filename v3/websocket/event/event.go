@@ -283,6 +283,8 @@ type Websocket struct {
 	// holds counts the New callback and the listeners that began while the
 	// connection was alive and still run. The end is reported after them.
 	holds int
+	// closeHeld is set while the EventClose listeners are one of these.
+	closeHeld atomic.Bool
 	// grace reports the end when a listener takes longer than listenerGrace.
 	grace *time.Timer
 	// told is set once the end is reported, telling until its listeners are
@@ -835,13 +837,16 @@ func (kws *Websocket) Close() {
 	}
 }
 
-// shut ends the connection with a close frame and reports whether this call
-// ended it. Only the first call sends the frame and fires EventClose, and not
-// within closeOnce: the listeners may lead back here.
+// shut ends the connection with a close frame and reports whether this call is
+// what ended it, also through the peer's answer. Only the first call sends the
+// frame and fires EventClose, and not within closeOnce: the listeners may lead
+// back here. A second one does not wait for the rest of them.
 func (kws *Websocket) shut(code int, reason string) bool {
 	first := false
 	kws.closeOnce.Do(func() {
-		if first = kws.IsAlive(); first {
+		// Hold it now: the peer may hang up before the listeners run.
+		if first = kws.hold(); first {
+			kws.closeHeld.Store(true)
 			kws.closing.Store(true)
 			kws.writeClose(code, reason, nil)
 		}
@@ -849,7 +854,8 @@ func (kws *Websocket) shut(code int, reason string) bool {
 	if first {
 		kws.fireEvent(EventClose, nil, nil)
 	}
-	return kws.end(nil)
+	kws.releaseClose()
+	return kws.end(nil) || first
 }
 
 // writeClose sends an RFC 6455 compliant close control frame using
@@ -1270,6 +1276,14 @@ func (kws *Websocket) release() {
 	}
 }
 
+// releaseClose is release for the EventClose listeners, at the latest when
+// somebody else ends the connection on purpose.
+func (kws *Websocket) releaseClose() {
+	if kws.closeHeld.Swap(false) {
+		kws.release()
+	}
+}
+
 // sendFailed is disconnected for a failed write. While the connection is being
 // accepted the report waits for that however long it takes, so the listeners
 // see all that the New callback and EventConnect have set up.
@@ -1378,13 +1392,13 @@ func (kws *Websocket) fire(event string, data []byte, err error, clone bool) {
 	// connection, or on one that was dead already with a Close.
 	refusals := kws.refusals.Load()
 	tearDown := event == EventDisconnect || event == EventClose || event == EventError
-	live := !tearDown && kws.hold()
+	live := event != EventClose && kws.hold() // shut does that for EventClose
 	if live {
 		defer kws.release() // EventDisconnect comes after it
 	}
 	cleanup := tearDown || kws.cleanup.Load()
 	stopped := func() bool {
-		if live {
+		if live && !tearDown {
 			return !kws.IsAlive()
 		}
 		return !cleanup && kws.refusals.Load() != refusals
@@ -1565,7 +1579,10 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 		}
 		for _, kws := range ended {
 			go kws.closeConn()
-			go kws.settle(true)
+			go func() {
+				kws.releaseClose()
+				kws.settle(true)
+			}()
 		}
 		return ctx.Err()
 	}

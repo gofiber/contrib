@@ -3,6 +3,7 @@ package event
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1112,12 +1113,14 @@ func TestMethodEmitToFiresEventError(t *testing.T) {
 		if errors.Is(p.Error, ErrorInvalidConnection) {
 			atomic.AddInt32(&errs, 1)
 		}
+		p.Kws.Close()
 	})
+	On(EventError, func(*EventPayload) { atomic.AddInt32(&errs, 1) }) // also after that Close
 
 	kws := createWS()
 	err := kws.EmitTo("does-not-exist", []byte("x"))
 	require.ErrorIs(t, err, ErrorInvalidConnection)
-	require.Equal(t, int32(1), atomic.LoadInt32(&errs))
+	require.Equal(t, int32(2), atomic.LoadInt32(&errs))
 }
 
 func TestMethodEmitToListFiresEventError(t *testing.T) {
@@ -2036,25 +2039,31 @@ func TestSendFailureDuringCallbackDisconnectsAfterIt(t *testing.T) {
 // after a listener that was running when the connection was lost.
 func TestLostConnectionIsReportedAfterTheRunningListener(t *testing.T) {
 	for name, tc := range map[string]struct {
-		cfg  Config
-		lose func(kws *Websocket)
+		cfg   Config
+		event string               // the listener is for EventMessage if this is empty
+		start func(kws *Websocket) // fires event
+		lose  func(kws *Websocket)
 	}{
 		"failed write": {lose: func(kws *Websocket) { kws.Emit([]byte("reply")) }},
 		"failed ping":  {cfg: Config{PingInterval: 10 * time.Millisecond}},
 		"CloseAll": {lose: func(*Websocket) {
 			go func() { _ = CloseAll(context.Background(), websocket.CloseGoingAway, "bye") }()
 		}},
+		"EventError listener": {event: EventError, start: func(kws *Websocket) { _ = kws.EmitTo("gone", nil) }},
+		"EventClose listener": {event: EventClose, start: (*Websocket).Close},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resetState()
 			order := make(chan string, 3)
 			early := make(chan struct{})
+			running := make(chan struct{}, 2)
 			hungUp := make(chan struct{})
 			On(EventDisconnect, func(*EventPayload) {
 				order <- "disconnect"
 				close(early)
 			})
-			On(EventMessage, func(p *EventPayload) {
+			On(cmp.Or(tc.event, EventMessage), func(p *EventPayload) {
+				running <- struct{}{}
 				<-hungUp
 				if tc.lose != nil {
 					tc.lose(p.Kws)
@@ -2067,14 +2076,57 @@ func TestLostConnectionIsReportedAfterTheRunningListener(t *testing.T) {
 				order <- "listener returns"
 			})
 
-			conn := serve(t, NewWithConfig(func(*Websocket) {}, tc.cfg))("")
-			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("join")))
+			conn := serve(t, NewWithConfig(func(kws *Websocket) {
+				if tc.start != nil {
+					go tc.start(kws)
+				}
+			}, tc.cfg))("")
+			if tc.start == nil {
+				require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("join")))
+			}
+			<-running
 			require.NoError(t, conn.Close())
 			close(hungUp)
 			require.Equal(t, "listener returns", <-order)
 			require.Equal(t, "disconnect", <-order)
 		})
 	}
+}
+
+// The peer may hang up before the listeners for EventClose run.
+func TestEventCloseComesBeforeEventDisconnect(t *testing.T) {
+	resetState()
+	for range 2000 {
+		kws := createWS()
+		var gone atomic.Bool
+		kws.On(EventDisconnect, func(*EventPayload) { gone.Store(true) })
+		kws.On(EventClose, func(*EventPayload) { assert.False(t, gone.Load()) })
+		var wg sync.WaitGroup
+		wg.Go(kws.Close)
+		wg.Go(func() {
+			for !kws.closing.Load() {
+				runtime.Gosched()
+			}
+			kws.disconnected(nil)
+		})
+		wg.Wait()
+	}
+}
+
+// Also if the peer's answer ends the connection while another listener still runs.
+func TestCloseFiresEventDisconnectBeforeItReturns(t *testing.T) {
+	resetState()
+	kws := createWS()
+	require.True(t, kws.hold()) // the other listener
+	var events []string
+	kws.On(EventClose, func(p *EventPayload) {
+		kws.disconnected(nil)
+		events = append(events, p.Name)
+	})
+	kws.On(EventDisconnect, func(p *EventPayload) { events = append(events, p.Name) })
+	kws.Close()
+	require.Equal(t, []string{EventClose, EventDisconnect}, events)
+	kws.release()
 }
 
 func TestNothingFollowsEventDisconnect(t *testing.T) {
