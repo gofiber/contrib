@@ -259,11 +259,19 @@ func validString(value string) string {
 	return strings.ToValidUTF8(value, "�")
 }
 
-// exceptionAttributes is RecordError's event for err, its message validated and copied off request buffers.
+// maxExceptionMessage limits exception.message, in bytes: an error may quote the decompressed request
+// body, processors keep the text until the next export, and the SDK cuts no attribute of a span event.
+const maxExceptionMessage = 4096
+
+// exceptionAttributes is RecordError's event for err, its message cut, validated and copied off request buffers.
 func exceptionAttributes(err error) []attribute.KeyValue {
+	message := err.Error()
+	// Cut before it is copied, or the rest would be kept too; validString mends a rune cut in two.
+	message = message[:min(len(message), maxExceptionMessage)]
+
 	return []attribute.KeyValue{
 		semconv.ExceptionType(exceptionType(err)),
-		semconv.ExceptionMessage(strings.Clone(validString(err.Error()))),
+		semconv.ExceptionMessage(utils.CopyString(validString(message))),
 	}
 }
 

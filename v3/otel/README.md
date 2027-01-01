@@ -121,7 +121,7 @@ attributes below.
 The span status is left unset for 1xx to 4xx responses - a 4xx is the
 client's error, not the server's - and set to `Error` for 5xx responses and
 codes outside `[100, 600)`. An error returned by the handler chain is recorded
-on the span as an `exception` event.
+on the span as an `exception` event, with the first 4096 bytes of its message.
 
 ### Attributes
 
