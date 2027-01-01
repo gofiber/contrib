@@ -240,6 +240,7 @@ Only the throttler and the breaker care whether a request failed. Everything tha
 
 - `OnReject` gets failsafe-go's error, so `errors.Is(err, circuitbreaker.ErrOpen)` works. If the request's context ended while it waited, `OnReject` gets the context's error.
 - By default the refusal goes to the app's `ErrorHandler`, like any other error. There is no `Retry-After` header, because only the breaker knows when to try again.
+- A refused request carries `Cache-Control: no-store` unless the handler sets another value.
 - `OnReject` can call `c.Next()` to let the request through, for example to log what a new limit would refuse before you enforce it.
 
 ### Using more than one

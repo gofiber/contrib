@@ -89,6 +89,8 @@ func New(config Config) fiber.Handler {
 		if ran {
 			return handlerErr // Fiber gets the handler's own error, unchanged
 		}
+		// The answer is about the load at this moment, so a cache must not serve it later.
+		c.Set(fiber.HeaderCacheControl, "no-store")
 		err = cfg.OnReject(c, cmp.Or(refusal, err))
 		if !timedOut(c) && !c.IsAbandoned() { // OnReject may have called c.Next
 			c.Locals(refusedKey{}, true)

@@ -586,6 +586,31 @@ func TestPriorityReachesTheLimiterAndTheHandler(t *testing.T) {
 }
 
 // Letting refused requests through and only logging them is a way to try limits out.
+// A refusal is about the load at that moment, so a cache must not serve it later.
+func TestARefusalIsNotStored(t *testing.T) {
+	for name, tc := range map[string]struct {
+		onReject func(fiber.Ctx, error) error
+		want     string
+	}{
+		"default":  {nil, "no-store"},
+		"OnReject": {func(c fiber.Ctx, _ error) error { return c.SendString("busy") }, "no-store"},
+		"OnReject with a value of its own": {func(c fiber.Ctx, _ error) error {
+			c.Set(fiber.HeaderCacheControl, "max-age=1")
+			return c.SendString("busy")
+		}, "max-age=1"},
+	} {
+		app := fiber.New()
+		app.Use(failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), OnReject: tc.onReject}))
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := resp.Header.Get(fiber.HeaderCacheControl); got != tc.want {
+			t.Errorf("%s: Cache-Control %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
 func TestOnRejectCanLetTheRequestThrough(t *testing.T) {
 	t.Parallel()
 	breaker := newBreaker(100)
