@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -863,6 +864,9 @@ func TestClientErrorsDoNotCloseHalfOpen(t *testing.T) {
 	app.Get("/not-found", func(c fiber.Ctx) error {
 		return c.SendStatus(fiber.StatusNotFound)
 	})
+	app.Get("/not-implemented", func(c fiber.Ctx) error {
+		return fiber.ErrNotImplemented
+	})
 
 	trip(t, app, 1)
 	clock.Advance(time.Minute)
@@ -872,6 +876,7 @@ func TestClientErrorsDoNotCloseHalfOpen(t *testing.T) {
 		require.Equal(t, fiber.StatusNotFound, get(t, app, "/no-such-route").StatusCode)
 		require.Equal(t, fiber.StatusBadRequest, get(t, app, "/bad-request").StatusCode)
 		require.Equal(t, fiber.StatusNotFound, get(t, app, "/not-found").StatusCode)
+		require.Equal(t, fiber.StatusNotImplemented, get(t, app, "/not-implemented").StatusCode)
 	}
 	require.Equal(t, circuitbreaker.StateHalfOpen, cb.GetState(), "4xx probes say nothing about recovery")
 
@@ -979,7 +984,7 @@ func TestNilErrorsCountAsServerErrors(t *testing.T) {
 
 	var nilErr *fiber.Error
 	var nilBindErr *fiber.BindError
-	for _, handlerErr := range []error{nilErr, fmt.Errorf("lookup: %w", nilErr), nilBindErr, &fiber.BindError{Source: fiber.BindSourceBody, Err: nilErr}} {
+	for _, handlerErr := range []error{nilErr, fmt.Errorf("lookup: %w", nilErr), nilBindErr, &fiber.BindError{Source: fiber.BindSourceBody, Err: nilErr}, (*url.Error)(nil)} {
 		for _, tc := range []struct {
 			isFailure func(fiber.Ctx, error) bool
 			want      circuitbreaker.State

@@ -35,8 +35,8 @@ type Config struct {
 	// Zero means a success resets the count, so only failures in a row open the circuit.
 	Interval time.Duration
 	// Custom failure detector function (return true if response should count as failure).
-	// An outcome it does not count that ends with a 4xx status or a request bind error is
-	// neutral: neither failure nor success.
+	// An outcome it does not count that ends with a 4xx status, a 501 or a request bind error
+	// is neutral: neither failure nor success.
 	IsFailure func(c fiber.Ctx, err error) bool
 
 	// Clock reads the current time. Recovery is derived from it rather than
@@ -70,18 +70,7 @@ var DefaultConfig = Config{
 	Interval:              0,
 	Clock:                 time.Now,
 	IsFailure: func(c fiber.Ctx, err error) bool {
-		if err == nil {
-			return c.Response().StatusCode() >= http.StatusInternalServerError
-		}
-		if isNilBindError(err) {
-			return true
-		}
-		// Below 500 a *fiber.Error is about the request (route miss, 405, 4xx), which any client can cause.
-		// Fiber answers a nil *fiber.Error with 500, also inside a bind error.
-		if fiberErr, ok := errors.AsType[*fiber.Error](err); ok {
-			return fiberErr == nil || fiberErr.Code >= http.StatusInternalServerError
-		}
-		return !isRequestBindError(err)
+		return isServerError(outcomeStatus(c, err))
 	},
 	OnOpen: func(c fiber.Ctx) error {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
@@ -257,31 +246,34 @@ func (cb *CircuitBreaker) serve(c fiber.Ctx, next func() error) error {
 	return err
 }
 
-// isClientError reports an outcome the client caused: a 4xx from a returned *fiber.Error
-// or else from the response, or a request bind error.
+// isClientError reports an outcome the client caused: a 4xx or a 501, see outcomeStatus.
 func isClientError(c fiber.Ctx, err error) bool {
-	status := c.Response().StatusCode()
-	if err != nil {
-		if isNilBindError(err) {
-			return false
-		}
-		fiberErr, ok := errors.AsType[*fiber.Error](err)
-		if !ok {
-			return isRequestBindError(err)
-		}
-		if fiberErr == nil {
-			return false
-		}
-		status = fiberErr.Code
-	}
-	return status >= http.StatusBadRequest && status < http.StatusInternalServerError
+	status := outcomeStatus(c, err)
+	return status >= http.StatusBadRequest && !isServerError(status)
 }
 
-// isNilBindError reports a nil *fiber.BindError: errors.As would panic calling its Unwrap,
-// and Fiber answers it with 500 like any other error.
-func isNilBindError(err error) bool {
-	bindErr, ok := err.(*fiber.BindError)
-	return ok && bindErr == nil
+// isServerError reports a status that blames the service. A 501 turns down what the client asked
+// for, such as a Content-Encoding that Fiber cannot decode.
+func isServerError(status int) bool {
+	return status >= http.StatusInternalServerError && status != http.StatusNotImplemented
+}
+
+// outcomeStatus returns the status to judge a request by. For an error that is the one Fiber
+// answers it with by default, except that input that does not bind is a 400 and not a 500.
+func outcomeStatus(c fiber.Ctx, err error) (status int) {
+	if err == nil {
+		return c.Response().StatusCode()
+	}
+	status = fiber.StatusInternalServerError
+	defer func() { _ = recover() }() // an error's own methods may panic, as those of a nil pointer do
+	if fiberErr, ok := errors.AsType[*fiber.Error](err); ok {
+		if fiberErr != nil {
+			status = fiberErr.Code
+		}
+	} else if isRequestBindError(err) {
+		status = fiber.StatusBadRequest
+	}
+	return status
 }
 
 // isRequestBindError reports malformed request input; RespHeader binds the server's own response.

@@ -46,6 +46,7 @@ Client errors are **neutral** in every state: a request that `IsFailure` does no
 and that ends with a 4xx status (a returned `*fiber.Error` below 500, such as a route miss
 or `fiber.ErrBadRequest`, or a 4xx response status) counts neither as a failure nor as a
 success. In half-open it gives its probe slot back, so the next request probes instead.
+A 501, Fiber's answer to a `Content-Encoding` it cannot decode, is neutral too.
 A `*fiber.BindError` from binding the request (not `RespHeader`), custom binders included, is
 neutral too, although the default error handler answers it with 500. That holds when it is
 returned as is, wrapped with `%w`, or joined (`errors.Join`) with other request bind errors only;
@@ -100,7 +101,7 @@ reclaims it, or `Timeout` has passed since it was taken.
 | SuccessThreshold | `int` | Number of successful probes required to close the circuit | `1` |
 | HalfOpenMaxConcurrent | `int` | Max concurrent probes in half-open state | `1` |
 | Interval | `time.Duration` | Period after which failure counts reset in closed state; successes do not reset them. Zero means that a success resets the count, so the circuit opens after `FailureThreshold` failures in a row. | `0` |
-| IsFailure | `func(c fiber.Ctx, err error) bool` | Decides whether a served request counts as a failure; it is not asked for a request the server refused before routing. An outcome it does not count that ends with a 4xx status or a request `*fiber.BindError` is neutral, unless the bind error carries a 5xx or nil `*fiber.Error`. | `Status >= 500`, taken from a returned `*fiber.Error` or else from the response; any other returned error except a request `*fiber.BindError` |
+| IsFailure | `func(c fiber.Ctx, err error) bool` | Decides whether a served request counts as a failure; it is not asked for a request the server refused before routing. An outcome it does not count that ends with a 4xx status, a 501 or a request `*fiber.BindError` is neutral; a bind error that carries a `*fiber.Error` is judged by that one. | `Status >= 500` except 501, taken from a returned `*fiber.Error` or else from the response; any other returned error except a request `*fiber.BindError` |
 | Clock | `func() time.Time` | Reads the current time. Recovery is derived from it, so substituting a clock drives the circuit through every state without waiting. | `time.Now` |
 | OnOpen | `func(fiber.Ctx) error` | Answers a request **refused because the circuit is open** | `503 response` |
 | OnHalfOpen | `func(fiber.Ctx) error` | Answers a request **refused because half-open is already at `HalfOpenMaxConcurrent`** | `429 response` |
