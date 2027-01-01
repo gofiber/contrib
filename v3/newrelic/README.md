@@ -14,7 +14,7 @@ Only the headers the New Relic agent itself consumes are forwarded to New Relic 
 
 Transactions are named `{method} {route}`, for example `GET /users/:id`. A request that no route handles (404, 405) is named after its method alone, so clients cannot create new transaction names, and the metrics the agent keeps for each of them, by varying the path. A handler can still rename its transaction with `FromContext(c).SetName(...)`.
 
-The host and the URL of a transaction are reported with the port the client sent, for example `http://example.com:8080/users/1`.
+The host and the URL of a transaction are reported with the port the client sent, for example `http://example.com:8080/users/1`. The path is `c.Path()`, the one Fiber routes on, so an encoded slash is reported as `%2F` unless `fiber.Config.UnescapePath` is set.
 
 When a handler returns an error, the recorded status is the code of the `*fiber.Error` it is or wraps, and `500` for any other error, as Fiber's default `ErrorHandler` answers it. The middleware records it before the app's `ErrorHandler` runs, so if yours maps errors to other statuses, set `ErrorStatusCodeHandler` to map them the same way.
 

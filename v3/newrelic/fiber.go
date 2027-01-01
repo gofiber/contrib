@@ -13,6 +13,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/newrelic/go-agent/v3/newrelic"
+	"github.com/newrelic/go-agent/v3/newrelic/integrationsupport"
 )
 
 // The contextKey type is unexported to prevent collisions with context keys defined in
@@ -112,8 +113,13 @@ func New(cfg Config) fiber.Handler {
 			method = utils.CopyString(c.Method())
 		)
 
-		scheme := c.Request().URI().Scheme()
-		txn.SetWebRequest(createWebRequest(c, host, method, string(scheme), cfg.RequestHeaderFilter))
+		scheme := string(c.Request().URI().Scheme())
+		webRequest := createWebRequest(c, host, method, scheme, cfg.RequestHeaderFilter)
+		txn.SetWebRequest(webRequest)
+		if path := webRequest.URL.RawPath; path != "" {
+			// The agent encodes Path instead, which makes a separator of an encoded slash.
+			integrationsupport.AddAgentAttribute(txn, newrelic.AttributeRequestURI, scheme+"://"+host+path, nil)
+		}
 
 		fiber.StoreInContext(c, transactionKey, txn)
 		c.SetContext(newrelic.NewContext(c.Context(), txn))
@@ -292,17 +298,27 @@ func createWebRequest(c fiber.Ctx, host, method, scheme string, filter func(key,
 		headers.Add(headerKey, headerValue)
 	}
 
+	target := &url.URL{
+		Host:   host,
+		Scheme: scheme,
+		// Not URI().Path(), which resolves an encoded slash before "..", and so may name another path than the routed one.
+		Path:     utils.CopyString(c.Path()),
+		RawQuery: string(c.Request().URI().QueryString()),
+	}
+	// Fiber leaves the path encoded unless UnescapePath is set.
+	if strings.Contains(target.Path, "%") && !c.App().Config().UnescapePath {
+		target.RawPath = target.Path
+		if decoded, err := url.PathUnescape(target.RawPath); err == nil {
+			target.Path = decoded
+		}
+	}
+
 	return newrelic.WebRequest{
 		Header:    headers,
 		Host:      host,
 		Method:    method,
 		Transport: transport(scheme),
-		URL: &url.URL{
-			Host:     host,
-			Scheme:   scheme,
-			Path:     string(c.Request().URI().Path()),
-			RawQuery: string(c.Request().URI().QueryString()),
-		},
+		URL:       target,
 	}
 }
 

@@ -697,6 +697,31 @@ func TestReportedURLKeepsPort(t *testing.T) {
 	}
 }
 
+// fasthttp's own path resolves an encoded slash and empty segments before "..", and so may name another resource.
+func TestReportedPathIsTheRoutedPath(t *testing.T) {
+	nrApp, reported := newAgent(t)
+
+	for _, tt := range []struct {
+		target, path string
+		unescapePath bool
+	}{
+		{target: "/users/42/..%2f77%2fx/..", path: "/users/42/"},
+		{target: "/users/42//..", path: "/users/42/"},
+		{target: "/files/a%2fb%20c", path: "/files/a%2Fb%20c"},
+		{target: "/files/a%2fb%2520c", path: "/files/a/b%2520c", unescapePath: true},
+	} {
+		app := fiber.New(fiber.Config{UnescapePath: tt.unescapePath})
+		app.Use(New(Config{Application: nrApp}), func(c fiber.Ctx) error {
+			assert.Equal(t, tt.path, createWebRequest(c, "", "", "", nil).URL.EscapedPath())
+			return fiber.ErrForbidden
+		})
+
+		_, err := app.Test(httptest.NewRequest(http.MethodGet, tt.target, http.NoBody))
+		assert.NoError(t, err)
+		assert.Equal(t, "http://example.com"+tt.path, reported.GetRequestURI())
+	}
+}
+
 func TestReportedStatusOfPlainError(t *testing.T) {
 	app, reported := newReportingApp(t, errors.New("system error"))
 
