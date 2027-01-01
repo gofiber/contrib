@@ -106,9 +106,10 @@ app.Get("/ws/:id", event.New(func(kws *event.Websocket) {
 
 Listeners run in registration order, global before per-connection. Once one of
 them has ended the connection (for example with `Close`), the listeners after it
-are skipped; only `EventDisconnect`, `EventClose` and `EventError` always reach
-every listener. Messages, pings and pongs that arrive once `Close` or `CloseAll`
-has started are not delivered, even while the close frame waits on a slow peer.
+are skipped, also if the connection was lost before that `Close`; only
+`EventDisconnect`, `EventClose` and `EventError` always reach every listener.
+Messages, pings and pongs that arrive once `Close` or `CloseAll` has started are
+not delivered, even while the close frame waits on a slow peer.
 
 `EventDisconnect` comes last, so that it can undo what other listeners set up: it
 waits for the `New` callback and for listeners that are still running, for these at

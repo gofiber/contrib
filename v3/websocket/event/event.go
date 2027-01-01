@@ -277,9 +277,13 @@ type Websocket struct {
 	holds int
 	// grace reports the end when a listener takes longer than listenerGrace.
 	grace *time.Timer
-	// told is set once the end is reported, telling until its listeners are done.
+	// told is set once the end is reported, telling until its listeners are
+	// done. cleanup is set while these run.
 	told    atomic.Bool
 	telling sync.WaitGroup
+	cleanup atomic.Bool
+	// refusals counts the calls of Close that found the connection dead.
+	refusals atomic.Uint32
 	// pending is set until the New callback and EventConnect have accepted the connection.
 	pending    atomic.Bool
 	acceptOnce sync.Once
@@ -740,6 +744,7 @@ const closeFrameMaxReason = 123
 // is still running its EventClose listeners.
 func (kws *Websocket) Close() {
 	if !kws.IsAlive() {
+		kws.refusals.Add(1)
 		return
 	}
 	if kws.shut(websocket.CloseNormalClosure, "Connection closed") {
@@ -1130,6 +1135,8 @@ func (kws *Websocket) tell() {
 		kws.grace.Stop()
 	}
 	kws.mu.Unlock()
+	kws.cleanup.Store(true)
+	defer kws.cleanup.Store(false)
 	kws.fireEvent(EventDisconnect, nil, err)
 	if err != nil {
 		kws.fireEvent(EventError, nil, err)
@@ -1248,11 +1255,21 @@ func (kws *Websocket) fire(event string, data []byte, err error, clone bool) {
 		return
 	}
 
-	// The tear-down events reach every listener. Any other dispatch on a live
-	// connection stops with it, and EventDisconnect comes after it.
-	live := event != EventDisconnect && event != EventClose && event != EventError && kws.hold()
+	// The tear-down events reach every listener, and so does what the listeners
+	// that report the end fire to clean up. Any other dispatch stops with the
+	// connection, or on one that was dead already with a Close.
+	refusals := kws.refusals.Load()
+	tearDown := event == EventDisconnect || event == EventClose || event == EventError
+	live := !tearDown && kws.hold()
 	if live {
-		defer kws.release()
+		defer kws.release() // EventDisconnect comes after it
+	}
+	cleanup := tearDown || kws.cleanup.Load()
+	stopped := func() bool {
+		if live {
+			return !kws.IsAlive()
+		}
+		return !cleanup && kws.refusals.Load() != refusals
 	}
 	switch event {
 	case EventConnect, EventMessage, EventPing, EventPong:
@@ -1280,14 +1297,14 @@ func (kws *Websocket) fire(event string, data []byte, err error, clone bool) {
 		Error:            err,
 	}
 	for _, callback := range globalCallbacks {
-		if live && !kws.IsAlive() {
+		if stopped() {
 			return
 		}
 		p := payload
 		kws.invokeCallback(event, callback, &p)
 	}
 	for _, callback := range localCallbacks {
-		if live && !kws.IsAlive() {
+		if stopped() {
 			return
 		}
 		p := payload
@@ -1332,7 +1349,8 @@ type EventCallback func(payload *EventPayload)
 //
 // Listeners run in registration order, global before per-connection. Once one
 // has ended the connection (for example with Close), the ones after it are
-// skipped; EventDisconnect, EventClose and EventError always reach them all.
+// skipped; EventDisconnect, EventClose and EventError always reach them all. A
+// Close counts as well if the connection was lost before it.
 //
 // EventDisconnect waits for the New callback and for listeners that began
 // before the connection ended, for these at most 5 seconds. Only Close does not

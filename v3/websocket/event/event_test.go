@@ -1599,6 +1599,53 @@ func TestCloseFromCloseListeners(t *testing.T) {
 	}
 }
 
+// A listener refuses what it is given with Close. That holds on a connection
+// that was lost before, except for what EventDisconnect listeners fire to clean up.
+func TestCloseStopsAFireOnADeadConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		firedBy string
+		refuse  func(*Websocket)
+		want    int32
+	}{
+		{"fired by a message listener", EventMessage, (*Websocket).Close, 0},
+		{"fired once the end is reported", "", (*Websocket).Close, 0},
+		{"clean-up", EventDisconnect, (*Websocket).Close, 1},
+		{"clean-up, closed by an EventError listener", EventDisconnect, func(kws *Websocket) { _ = kws.EmitTo("gone", nil) }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetState()
+			var ran atomic.Int32
+			On("command", func(p *EventPayload) { tc.refuse(p.Kws) })
+			On("command", func(*EventPayload) { ran.Add(1) })
+			On(EventError, func(p *EventPayload) { p.Kws.Close() })
+			fire := func(p *EventPayload) {
+				if p.Name == tc.firedBy {
+					p.Kws.Fire("command", nil)
+				}
+			}
+			On(EventMessage, func(p *EventPayload) {
+				p.Kws.sendFailed(errors.New("write failed"))
+				fire(p)
+			})
+			reported := make(chan *Websocket, 1)
+			On(EventDisconnect, func(p *EventPayload) {
+				fire(p)
+				reported <- p.Kws
+			})
+
+			conn := serve(t, New(func(*Websocket) {}))("")
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("command")))
+			kws := <-reported
+			if tc.firedBy == "" {
+				kws.telling.Wait()
+				kws.Fire("command", nil)
+			}
+			require.Equal(t, tc.want, ran.Load())
+		})
+	}
+}
+
 func TestConnectSkipsConnectionDeadAtDispatch(t *testing.T) {
 	resetState()
 
