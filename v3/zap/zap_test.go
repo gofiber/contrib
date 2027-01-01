@@ -950,9 +950,11 @@ func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
 		path string // "/missing" gets to the handler by a restart of the error handler
 		// byHand puts the handler in an app run on c.RequestCtx(): timeout.New then abandons that app's Ctx.
 		byHand, underLongerTimeout bool
+		keepsErr                   bool // the error handler keeps the error of the restarted chain
 	}{
 		"same app":                               {path: "/upload"},
 		"restarted chain":                        {path: "/missing"},
+		"restarted chain, error kept":            {path: "/missing", keepsErr: true},
 		"app run by hand":                        {path: "/upload", byHand: true},
 		"app run by hand under a longer timeout": {path: "/upload", byHand: true, underLongerTimeout: true},
 	} {
@@ -1002,7 +1004,10 @@ func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
 
 			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
 				c.Path("/upload")
-				return c.RestartRouting()
+				if err := c.RestartRouting(); !tc.keepsErr {
+					return err
+				}
+				return nil
 			}})
 			app.Use(func(c fiber.Ctx) error {
 				err := c.Next()
