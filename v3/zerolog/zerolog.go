@@ -54,15 +54,14 @@ func New(config ...Config) fiber.Handler {
 		// Handle request, store err for logging
 		chainErr := c.Next()
 		// For a refusal Fiber runs the error handler, and the headers a run here set would go out with that answer.
-		if chainErr != nil && refusal == 0 {
+		if chainErr != nil && refusal == 0 && request.LastTimeoutErrorResponse() == nil {
 			// Manually call error handler
-			if err := c.App().ErrorHandler(c, chainErr); err != nil {
-				if request.LastTimeoutErrorResponse() != nil {
-					// It restarted a chain that timed out, whose handler may still be using the response.
-					chainErr = err
-				} else {
-					_ = c.SendStatus(fiber.StatusInternalServerError)
-				}
+			err := c.App().ErrorHandler(c, chainErr)
+			if request.LastTimeoutErrorResponse() != nil {
+				// It restarted a chain that timed out, whose handler may still be using the response.
+				chainErr = err
+			} else if err != nil {
+				_ = c.SendStatus(fiber.StatusInternalServerError)
 			}
 		}
 
@@ -72,7 +71,7 @@ func New(config ...Config) fiber.Handler {
 		switch {
 		case timedOut:
 			if chainErr == nil {
-				// It was in an app run on c.RequestCtx(), which answers its own errors.
+				// An app run on c.RequestCtx() answers its own errors, and the error handler may keep that of a restart.
 				chainErr = fiber.NewError(response.StatusCode())
 			}
 			// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.

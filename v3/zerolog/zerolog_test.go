@@ -1493,12 +1493,14 @@ func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		byHand bool   // in an app run on c.RequestCtx(), timeout.New abandons the Ctx of that app, not the logger's
-		path   string // "/missing" gets to the handler by a restart of the error handler
+		byHand   bool   // in an app run on c.RequestCtx(), timeout.New abandons the Ctx of that app, not the logger's
+		path     string // "/missing" gets to the handler by a restart of the error handler
+		keepsErr bool   // the error handler keeps the error of the restarted chain
 	}{
-		"same app":        {path: "/upload"},
-		"app run by hand": {path: "/upload", byHand: true},
-		"restarted chain": {path: "/missing"},
+		"same app":                    {path: "/upload"},
+		"app run by hand":             {path: "/upload", byHand: true},
+		"restarted chain":             {path: "/missing"},
+		"restarted chain, error kept": {path: "/missing", keepsErr: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1539,7 +1541,10 @@ func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
 			var returned error
 			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
 				c.Path("/upload")
-				return c.RestartRouting()
+				if err := c.RestartRouting(); !tc.keepsErr {
+					return err
+				}
+				return nil
 			}})
 			app.Use(func(c fiber.Ctx) error {
 				c.SetContext(context.WithValue(c.Context(), ctxValueKey{}, "set"))
