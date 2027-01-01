@@ -1,12 +1,14 @@
 package spnego
 
 import (
+	"errors"
 	"os"
 	"path"
 	"testing"
 	"time"
 
 	"github.com/gofiber/contrib/v3/spnego/utils"
+	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,6 +78,39 @@ func TestKeytabFileLookupCaching(t *testing.T) {
 		_, err = fn()
 		require.ErrorIs(t, err, ErrLoadKeytabFileFailed)
 	})
+}
+
+// Removing a keytab revokes its keys, and a replacement that is still being written does not
+// bring them back.
+func TestKeysOfARemovedKeytabStayRevoked(t *testing.T) {
+	kdc := newTestKDC(t, testEtype)
+	content, err := kdc.keytab.Marshal()
+	require.NoError(t, err)
+	for name, revoke := range map[string]func(t *testing.T, filename, another string){
+		"removed":    func(t *testing.T, filename, _ string) { require.NoError(t, os.Remove(filename)) },
+		"unreadable": func(t *testing.T, filename, _ string) { makeUnreadable(t, filename) },
+		"removed while another changes": func(t *testing.T, filename, another string) {
+			require.NoError(t, errors.Join(os.Remove(filename), os.Chtimes(another, time.Time{}, time.Now().Add(time.Hour))))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			another := writeMockKeytab(t, t.TempDir(), "another.keytab", "HTTP/another.example.com")
+			filename := path.Join(t.TempDir(), "sso.keytab")
+			require.NoError(t, os.WriteFile(filename, content, 0o600))
+			lookup, err := NewKeytabFileLookupFunc(another, filename)
+			require.NoError(t, err)
+			send := protectedApp(t, Config{KeytabLookup: lookup})
+			requireAccepted(t, send(kdc.forge(t).header), "alice@"+testRealm)
+
+			revoke(t, filename, another)
+			require.Equal(t, fiber.StatusInternalServerError, send(kdc.forge(t).header).Response.StatusCode())
+			require.NoError(t, os.RemoveAll(filename))
+			require.NoError(t, os.WriteFile(filename, nil, 0o600))
+			require.Equal(t, fiber.StatusInternalServerError, send(kdc.forge(t).header).Response.StatusCode())
+			require.NoError(t, os.WriteFile(filename, content, 0o600))
+			requireAccepted(t, send(kdc.forge(t).header), "alice@"+testRealm)
+		})
+	}
 }
 
 func TestNewSystemKeytabLookupFunc(t *testing.T) {
