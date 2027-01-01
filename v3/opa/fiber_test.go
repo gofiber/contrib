@@ -2,10 +2,12 @@ package opa
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"io"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
@@ -448,6 +450,86 @@ hidden if {
 
 		assert.NoError(t, err)
 		assert.Equal(t, tC.statusCode, resp.StatusCode, tC.method+" "+tC.path)
+	}
+}
+
+func TestOpaRequestHostRegoPolicyShouldCoverDomainSpelling(t *testing.T) {
+	module := `
+package example.authz
+
+default allow := false
+
+allow if not hidden
+
+hosts := {input.headers[name] | some name in ["Host", "X-Forwarded-Host"]} | {input.site}
+
+hidden if {
+	input.method == "GET"
+	input.path == "/users"
+	"admin.example.com" in hosts
+}
+
+hidden if "www.example.com:8080" in hosts
+`
+	const www, admin = "www.example.com", "admin.example.com"
+	proxied := fiber.Config{TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}}}
+	direct := fiber.Config{TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"10.0.0.1"}}}
+
+	testCases := []struct {
+		desc       string
+		config     fiber.Config
+		include    []string
+		site       func(fiber.Ctx) string
+		request    string
+		host       string
+		forwarded  string
+		statusCode int
+	}{
+		{desc: "allowed host spelled another way", include: []string{"Host"}, host: "WWW.example.com..:80", statusCode: 200},
+		{desc: "refused host spelled another way", include: []string{"Host"}, host: "Admin.example.com..:80", statusCode: 400},
+		{desc: "refused port", include: []string{"Host"}, host: www + ":8080", statusCode: 400},
+		{desc: "refused path and method spelled another way", include: []string{"Host"}, request: "HEAD /Users/", host: admin + ".", statusCode: 400},
+		{desc: "forwarded host", config: proxied, include: []string{"Host"}, host: www, forwarded: "Admin.example.com", statusCode: 400},
+		{desc: "two forwarded hosts", config: proxied, include: []string{"X-Forwarded-Host"}, host: www, forwarded: admin + ", " + www, statusCode: 400},
+		{desc: "no forwarded host", config: proxied, include: []string{"X-Forwarded-Host"}, host: admin, statusCode: 400},
+		{desc: "forwarded host from another peer", config: direct, include: []string{"X-Forwarded-Host"}, host: admin, forwarded: www, statusCode: 400},
+		{desc: "forwarded host without TrustProxy", include: []string{"X-Forwarded-Host"}, host: admin, forwarded: www, statusCode: 200},
+		{desc: "input with the header", site: func(c fiber.Ctx) string { return c.Get("Host") }, host: "Admin.example.com:80", statusCode: 400},
+		{desc: "input with c.Host", site: fiber.Ctx.Host, host: admin + ":80", statusCode: 400},
+		{desc: "input with c.Hostname", site: fiber.Ctx.Hostname, host: admin + ".", statusCode: 400},
+	}
+
+	ok := func(ctx fiber.Ctx) error {
+		return ctx.SendStatus(200)
+	}
+
+	for _, tC := range testCases {
+		app := fiber.New(tC.config)
+		app.Use(New(Config{
+			RegoQuery:      "data.example.authz.allow",
+			RegoPolicy:     bytes.NewBufferString(module),
+			IncludeHeaders: tC.include,
+			InputCreationMethod: func(c fiber.Ctx) (map[string]any, error) {
+				input, err := defaultInput(c)
+				if input["site"] = ""; tC.site != nil {
+					input["site"] = tC.site(c)
+				}
+				return input, err
+			},
+		}))
+		app.Domain(www).Get("/users", ok)
+		app.Domain(admin).Get("/users", ok)
+
+		method, path, _ := strings.Cut(cmp.Or(tC.request, "GET /users"), " ")
+		r := httptest.NewRequest(method, path, nil)
+		r.Host = tC.host
+		if tC.forwarded != "" {
+			r.Header.Set(fiber.HeaderXForwardedHost, tC.forwarded)
+		}
+		resp, err := app.Test(r, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+
+		assert.NoError(t, err)
+		assert.Equal(t, tC.statusCode, resp.StatusCode, tC.desc)
 	}
 }
 

@@ -139,8 +139,7 @@ func allowedMethods(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]
 		if method == c.Method() {
 			continue
 		}
-		in := maps.Clone(input)
-		in["method"] = method
+		in := with(input, map[string]any{"method": method})
 		if allowed, err := evaluate(c, query, in, method); err == nil && allowed {
 			methods = append(methods, method)
 		}
@@ -151,37 +150,64 @@ func allowedMethods(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]
 // evaluate reports whether the policy allows input, the input for a request with method.
 // The router serves other readings of the request alike, so the policy has to allow those too.
 func evaluate(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any, method string) (bool, error) {
-	res, err := query.Eval(context.Background(), rego.EvalInput(input))
-	if err != nil || !res.Allowed() {
-		return false, err
-	}
 	for _, in := range routerInputs(c, input, method) {
-		if res, err = query.Eval(context.Background(), rego.EvalInput(in)); err != nil || !res.Allowed() {
+		if res, err := query.Eval(context.Background(), rego.EvalInput(in)); err != nil || !res.Allowed() {
 			return false, err
 		}
 	}
 	return true, nil
 }
 
-// routerInputs returns copies of input with each other path spelling, if input carries c.Path(),
-// and with GET for HEAD, which the router answers with GET handlers unless DisableHeadAutoRegister.
+// routerInputs returns input and a copy of it for each other reading of the request: with each other path spelling,
+// if input carries c.Path(), with GET for HEAD, which the router answers with GET handlers unless
+// DisableHeadAutoRegister, and with the host that Domain routes match on.
 func routerInputs(c fiber.Ctx, input map[string]any, method string) []map[string]any {
-	var inputs []map[string]any
+	inputs := []map[string]any{input}
 	if input["path"] == c.Path() {
 		for _, path := range routerPaths(c) {
-			in := maps.Clone(input)
-			in["path"] = path
-			inputs = append(inputs, in)
+			inputs = append(inputs, with(input, map[string]any{"path": path}))
 		}
 	}
 	if method == fiber.MethodHead && input["method"] == method && !c.App().Config().DisableHeadAutoRegister {
-		for _, in := range append([]map[string]any{input}, inputs...) {
-			in = maps.Clone(in)
-			in["method"] = fiber.MethodGet
-			inputs = append(inputs, in)
+		for _, in := range inputs {
+			inputs = append(inputs, with(in, map[string]any{"method": fiber.MethodGet}))
+		}
+	}
+	if served := servedValues(c, input); len(served) > 0 {
+		for _, in := range inputs {
+			inputs = append(inputs, with(in, served))
 		}
 	}
 	return inputs
+}
+
+// with returns a copy of input that has these values too.
+func with(input, values map[string]any) map[string]any {
+	input = maps.Clone(input)
+	maps.Copy(input, values)
+	return input
+}
+
+// servedValues returns the values of input that hold the host as it was sent, with the host Domain routes match on.
+func servedValues(c fiber.Ctx, input map[string]any) map[string]any {
+	host := utils.CopyString(utilsstrings.ToLower(utils.TrimRight(c.Hostname(), '.')))
+	sent := []any{c.Get(fiber.HeaderHost), c.Host(), c.Hostname()}
+	served := make(map[string]any)
+	for key, value := range input {
+		if value != "" && value != host && slices.Contains(sent, value) {
+			served[key] = host
+		}
+	}
+	headers, _ := input["headers"].(map[string]any)
+	for name, value := range headers {
+		// From any peer: one that is not trusted is routed by Host, whatever X-Forwarded-Host it sends.
+		forwarded := utils.EqualFold(name, fiber.HeaderXForwardedHost) && c.App().Config().TrustProxy
+		if value != host && (forwarded || utils.EqualFold(name, fiber.HeaderHost)) {
+			headers = with(headers, map[string]any{name: host})
+			served["headers"] = headers
+		}
+	}
+	return served
 }
 
 // routerPaths returns the other spellings of c.Path() the router works with: slash-trimmed,
