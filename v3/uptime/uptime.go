@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -377,7 +378,9 @@ func (u *runtime) handler() fiber.Handler {
 
 		page := dashboardPath(c, u.config.UI.Path)
 		route := matchUptimeRoute(c.Path(), page)
-		if route == "" {
+		// No route guarding the page ran for a refused request, and the headers set for the page
+		// would be sent with Fiber's answer to the refusal.
+		if route == "" || refused(c) {
 			return c.Next()
 		}
 
@@ -396,6 +399,20 @@ func (u *runtime) handler() fiber.Handler {
 			return fiber.ErrNotFound
 		}
 	}
+}
+
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refused reports whether the server refused this request while reading it. Fiber runs the Use
+// chain for such a request all the same, with the routes skipped, discards the error and the body
+// the chain produced, and sends its own answer with the headers the chain left.
+func refused(c fiber.Ctx) (marked bool) {
+	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		marked = marked || (key != nil && reflect.TypeOf(key).PkgPath() == replayPackage)
+	})
+	return marked
 }
 
 const (

@@ -581,6 +581,26 @@ func TestHandlerPassesThroughUnknownUIPath(t *testing.T) {
 	requireEqual(t, "custom", string(body))
 }
 
+func TestHandlerPassesOnRefusedRequest(t *testing.T) {
+	t.Parallel()
+
+	for _, path := range []string{"/uptime", "/uptime/api/status"} {
+		store := newSnapshotStore()
+		passedOn := false
+		app := fiber.New(fiber.Config{BodyLimit: 1})
+		app.Use(newSnapshotUptime(store).handler(), func(c fiber.Ctx) error {
+			passedOn = c.GetRespHeader(headerCacheControl) == ""
+			return c.Next()
+		})
+
+		// For a request the server could not read, Test returns the read error and no response.
+		_, err := app.Test(httptest.NewRequest(fiber.MethodGet, path, strings.NewReader("too large")))
+		requireError(t, err)
+		requireEqual(t, true, passedOn)
+		requireEqual(t, 0, store.listServicesCalls)
+	}
+}
+
 func TestHandlerNext(t *testing.T) {
 	t.Parallel()
 
