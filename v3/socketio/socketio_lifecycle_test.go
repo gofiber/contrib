@@ -90,6 +90,17 @@ func forEachTransport(t *testing.T, f func(t *testing.T, start func(callback fun
 	})
 }
 
+func await[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out")
+		panic("unreachable")
+	}
+}
+
 // smallSendQueues lets a client that does not read overflow its queue at once.
 func smallSendQueues(t *testing.T) {
 	t.Helper()
@@ -458,14 +469,95 @@ func TestSocketIOLostSessionReportedAfterListener(t *testing.T) {
 				})
 				start(func(*Websocket) {}, `42["message"]`)
 
-				require.Equal(t, CloseTimeout < time.Second, <-during)
-				select {
-				case <-gone:
-				case <-time.After(2 * time.Second):
-					t.Fatal("EventDisconnect did not fire")
+				require.Equal(t, CloseTimeout < time.Second, await(t, during))
+				await(t, gone)
+			})
+		})
+	}
+}
+
+// On a lost session Close still stops what a listener passed on with Fire. What
+// EventDisconnect passes on is clean-up and reaches every listener.
+func TestSocketIOCloseStopsFireOnLostSession(t *testing.T) {
+	smallSendQueues(t)
+	for packet, want := range map[string][]string{
+		`42["pass on"]`: {"transfer 1", "leave 1", "leave 2"},
+		`42["lose"]`:    {"leave 1", "leave 2"},
+	} {
+		t.Run(packet, func(t *testing.T) {
+			forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+				order := make(chan string, 8)
+				On("lose", func(p *EventPayload) { overflow(p.Kws) })
+				On("pass on", func(p *EventPayload) {
+					overflow(p.Kws)
+					p.Kws.Fire("transfer", nil)
+				})
+				On(EventDisconnect, func(p *EventPayload) { p.Kws.Fire("leave", nil) })
+				for _, event := range []string{"transfer", "leave"} {
+					On(event, func(p *EventPayload) {
+						order <- event + " 1"
+						p.Kws.Close()
+					})
+					On(event, func(*EventPayload) { order <- event + " 2" })
+				}
+				start(func(*Websocket) {}, packet)
+				for _, event := range want {
+					require.Equal(t, event, await(t, order))
 				}
 			})
 		})
+	}
+}
+
+// A client refused while another goroutine, such as Shutdown, is inside Close stays refused.
+func TestSocketIORefusalDuringConcurrentClose(t *testing.T) {
+	for _, stage := range []string{"callback", EventConnect, "chat"} {
+		t.Run(stage, func(t *testing.T) {
+			forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+				closing, release := make(chan struct{}), make(chan struct{})
+				On(EventClose, func(*EventPayload) {
+					close(closing)
+					<-release
+				})
+				var other sync.WaitGroup
+				defer other.Wait()
+				defer close(release)
+				refused := make(chan *Websocket, 1)
+				refuse := func(kws *Websocket) {
+					other.Go(kws.Close)
+					<-closing
+					kws.Close()
+					refused <- kws
+				}
+				callback, guarded := refuse, EventConnect
+				if stage != "callback" {
+					callback, guarded = func(*Websocket) {}, stage
+					On(stage, func(p *EventPayload) { refuse(p.Kws) })
+				}
+				var served atomic.Bool
+				On(guarded, func(*EventPayload) { served.Store(true) })
+
+				start(callback, `42["chat"]`)
+				kws := await(t, refused)
+				require.Never(t, served.Load, 100*time.Millisecond, 5*time.Millisecond)
+				require.Equal(t, stage == "chat", kws.connected.Load())
+			})
+		})
+	}
+}
+
+// A session can end between the check in front of a packet and its dispatch.
+func TestSocketIOClientEventSkipsDeadSession(t *testing.T) {
+	resetSIOGlobals(t)
+	var fired atomic.Int32
+	for _, event := range []string{"chat", EventMessage, EventPong, EventError} {
+		On(event, func(*EventPayload) { fired.Add(1) })
+	}
+	kws := createWS()
+	kws.setAlive(false)
+	for _, packet := range []string{`42["chat"]`, "45raw", "3", `42["error"]`} {
+		kws.dispatchEIOPacket([]byte(packet))
+		require.Zero(t, fired.Load(), packet)
 	}
 }
 

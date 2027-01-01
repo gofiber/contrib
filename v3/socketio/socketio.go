@@ -544,8 +544,9 @@ type Websocket struct {
 	// finishOnce guards finishRun: the final cleanup (socket close,
 	// send goroutine join, closed channel) runs exactly once.
 	finishOnce sync.Once
-	// closeStarted flips on the first Close call; concurrent or re-entrant
-	// callers return immediately.
+	// closeStarted flips on the first Close call, also on a session that is
+	// already gone, or when the end is reported. Later Close calls return
+	// immediately.
 	closeStarted atomic.Bool
 	// running and lostErr let lost leave its events to the session's own goroutine.
 	running atomic.Int32
@@ -980,24 +981,18 @@ func New(callback func(kws *Websocket), config ...websocket.Config) func(fiber.C
 			return
 		}
 
-		// If the callback actively closed the socket (for example after
-		// inspecting HandshakeAuth), do not emit EventConnect for a connection
-		// user code already rejected. The closing handshake it queued still
-		// runs to completion: read drains until the peer's Close frame or
-		// the CloseTimeout deadline, exactly as it would after run.
-		if !kws.IsAlive() {
-			kws.read()
-			kws.finishRun()
-			return
-		}
-
-		// 4. Notify listeners that the socket is ready.
+		// 4. Notify listeners that the socket is ready. fireEvent runs none
+		//    for a connection that the callback rejected with Close (for
+		//    example after inspecting HandshakeAuth), nor while another
+		//    goroutine is closing it.
 		kws.fireEvent(EventConnect, nil, nil)
-		if kws.IsAlive() {
+		if kws.acceptsInbound() {
 			kws.connected.Store(true)
 		}
 
-		// 5. Heartbeat and read loop; blocks until the connection closes.
+		// 5. Heartbeat and read loop; blocks until the connection closes. On
+		//    a closed one it drains until the peer's Close frame or the
+		//    CloseTimeout deadline.
 		kws.run()
 	}, config...)
 	guard := newPollingGuard(config)
@@ -1752,10 +1747,8 @@ func adaptSingleArgAck(cb AckCallback) func(args [][]byte, err error) {
 // Callers may invoke Close from inside an event listener; it does not
 // block on the listener's own goroutine.
 func (kws *Websocket) Close() {
-	if !kws.IsAlive() {
-		return
-	}
-	if !kws.closeStarted.CompareAndSwap(false, true) {
+	// Taken on a dead session too: it stops the dispatch the call is made from.
+	if !kws.closeStarted.CompareAndSwap(false, true) || !kws.IsAlive() {
 		return
 	}
 
@@ -2550,13 +2543,9 @@ func (kws *Websocket) connectPolling(ns, auth []byte) {
 		kws.disconnected(fmt.Errorf("socketio: polling callback panic: %v", r))
 		return
 	}
-	if !kws.IsAlive() {
-		kws.disconnected(nil)
-		return
-	}
 	if kws.connectFired.CompareAndSwap(false, true) {
 		kws.fireEvent(EventConnect, nil, nil)
-		if kws.IsAlive() {
+		if kws.acceptsInbound() {
 			kws.connected.Store(true)
 		}
 	}
@@ -2660,6 +2649,9 @@ func (kws *Websocket) release() {
 
 // fireDisconnect is the half of disconnected that user code sees; it runs once, after end.
 func (kws *Websocket) fireDisconnect(err error) {
+	// From here on a Fire is clean-up, which no Close cuts short.
+	kws.closeStarted.Store(true)
+
 	// Drain pending outbound ack callbacks: invoke each with
 	// ErrAckDisconnected so callers can distinguish "ack received" (cb
 	// gets ack bytes, err nil) from "connection closed" (cb gets nil,
@@ -2780,12 +2772,16 @@ func (kws *Websocket) fireEventWithAck(event string, args [][]byte, fireErr erro
 		firstArg = args[0]
 	}
 
-	// Once a listener closes the session (e.g. refused auth) the rest are skipped; tear-down events
-	// reach all, EventConnect none once the session is dead.
-	stopWhenDead := event == EventConnect || (event != EventDisconnect && event != EventClose && event != EventError && kws.IsAlive())
+	// Once a listener closes the session (e.g. refused auth) or loses it, the rest are skipped; what the
+	// client sent, EventConnect included, needs an open session to begin with. Tear-down events reach all.
+	alive, closing := true, false
+	if !inbound {
+		alive, closing = kws.IsAlive(), kws.closeStarted.Load()
+	}
+	tearDown := !inbound && (event == EventDisconnect || event == EventClose || event == EventError)
 
 	for _, callback := range callbacks {
-		if stopWhenDead && !kws.IsAlive() {
+		if !tearDown && (kws.IsAlive() != alive || kws.closeStarted.Load() != closing) {
 			return
 		}
 		// Recover from listener panics so one buggy handler cannot kill
@@ -2832,9 +2828,11 @@ type eventCallback func(payload *EventPayload)
 // On registers callback for the named event. The callback fires for every
 // connection that receives event, in registration order. Multiple callbacks
 // may be registered for the same event; all run synchronously on the
-// connection's read goroutine. Once a callback has ended the session (for
-// example with Websocket.Close), the callbacks registered after it are
-// skipped; EventDisconnect, EventClose and EventError always reach them all.
+// connection's read goroutine. Once a callback has called Websocket.Close or
+// lost the session, the callbacks registered after it are skipped; a client's
+// event and EventConnect reach none from the moment anything closes the
+// session. EventDisconnect, EventClose and EventError always reach them all,
+// and so does a Fire on a session that is already closed.
 //
 // Close, Fire and an emit whose target is gone or whose event name is reserved
 // run the callbacks on the caller's goroutine. A full send queue or a lost
