@@ -29,7 +29,8 @@ type Config struct {
 	Timeout time.Duration
 	// Success threshold to close the circuit from half-open
 	SuccessThreshold int
-	// Maximum concurrent requests allowed in half-open state
+	// Maximum concurrent requests allowed in half-open state; a few more while
+	// neutral ones (see IsFailure) take up all of them
 	HalfOpenMaxConcurrent int
 	// Interval for resetting failure counts in closed state; successes do not reset them.
 	// Zero means a success resets the count, so only failures in a row open the circuit.
@@ -112,6 +113,11 @@ type CircuitBreaker struct {
 	probes     []probe
 	lastTicket uint64
 
+	// extraSlots come on top of HalfOpenMaxConcurrent until the next transition;
+	// neutralTime is how long neutral probes held slots since one was added.
+	extraSlots  int
+	neutralTime time.Duration
+
 	expiry time.Time // when the failure count is dropped, if Interval is set
 
 	config                Config
@@ -188,6 +194,7 @@ func Middleware(cb *CircuitBreaker) fiber.Handler {
 type admission struct {
 	state State
 	gen   uint64
+	at    time.Time // when a probe was admitted
 	// any belongs to the deprecated protocol, which reports an outcome with no
 	// admission to match it against.
 	any bool
@@ -242,18 +249,15 @@ func (cb *CircuitBreaker) serve(c fiber.Ctx, next func() error) error {
 
 	err := next()
 
-	if refused {
-		return err
-	}
-
 	// A timeout comes first, as IsFailure must not get a c that the handler may still be using.
-	if timedOut(c) || cb.config.IsFailure(c, err) {
+	if !refused && (timedOut(c) || cb.config.IsFailure(c, err)) {
 		cb.recordFailure(cb.clock(), adm)
 		return err
 	}
 
 	// A 4xx or a malformed request describes the request, not the service, so it is neither failure nor success.
-	if isClientError(c, err) {
+	if refused || isClientError(c, err) {
+		cb.recordNeutral(cb.clock(), adm)
 		return err
 	}
 
@@ -376,7 +380,7 @@ func (cb *CircuitBreaker) admitProbeLocked(now time.Time) (bool, admission, func
 	cb.probes = slices.DeleteFunc(cb.probes, func(p probe) bool {
 		return !now.Before(p.admitted.Add(cb.timeout))
 	})
-	if len(cb.probes) >= cb.halfOpenMaxConcurrent {
+	if len(cb.probes) >= cb.halfOpenMaxConcurrent+cb.extraSlots {
 		cb.rejectedRequests.Add(1)
 		return false, admission{state: StateHalfOpen}, func() {}
 	}
@@ -384,7 +388,7 @@ func (cb *CircuitBreaker) admitProbeLocked(now time.Time) (bool, admission, func
 	cb.lastTicket++
 	ticket := cb.lastTicket
 	cb.probes = append(cb.probes, probe{ticket: ticket, admitted: now})
-	return true, admission{state: StateHalfOpen, gen: cb.gen}, func() { cb.releaseProbe(ticket) }
+	return true, admission{state: StateHalfOpen, gen: cb.gen, at: now}, func() { cb.releaseProbe(ticket) }
 }
 
 // releaseProbe gives back the slot taken under ticket. A probe whose slot was
@@ -421,6 +425,8 @@ func (cb *CircuitBreaker) recoverLocked(now time.Time) {
 // the admissions of the generation that just ended stale.
 func (cb *CircuitBreaker) nextGenLocked() {
 	cb.probes = nil
+	cb.extraSlots = 0
+	cb.neutralTime = 0
 	cb.gen++
 }
 
@@ -514,6 +520,29 @@ func (cb *CircuitBreaker) recordSuccess(now time.Time, adm admission) bool {
 
 	cb.closeLocked(now)
 	return true
+}
+
+// recordNeutral adds a half-open slot when probes that say nothing about the
+// service take up all of them: the first at once, another after each further
+// Timeout they held them. Otherwise a client whose requests all end that way
+// could keep everybody else out, and the circuit would never get its answer.
+func (cb *CircuitBreaker) recordNeutral(now time.Time, adm admission) {
+	if adm.state != StateHalfOpen {
+		return
+	}
+
+	cb.mutex.Lock()
+	defer cb.mutex.Unlock()
+
+	if !adm.current(cb.gen) {
+		return
+	}
+	cb.neutralTime += now.Sub(adm.at)
+	full := len(cb.probes) >= cb.halfOpenMaxConcurrent+cb.extraSlots
+	if full && (cb.extraSlots == 0 || cb.neutralTime >= cb.timeout) {
+		cb.extraSlots++
+		cb.neutralTime = 0
+	}
 }
 
 // dropExpiredFailuresLocked forgets accumulated failures once the Interval

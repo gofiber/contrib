@@ -890,6 +890,56 @@ func TestClientErrorsDoNotCloseHalfOpen(t *testing.T) {
 	require.Equal(t, circuitbreaker.StateClosed, cb.GetState(), "a real success still closes it")
 }
 
+// Requests that all end with a 4xx must not keep everybody else out of a half-open circuit.
+func TestNeutralProbesMakeRoomForOthers(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock()
+	cb := circuitbreaker.New(circuitbreaker.Config{FailureThreshold: 1, Timeout: time.Minute, Clock: clock.Now})
+	app := newApp(cb)
+	entered, release := make(chan struct{}), make(chan struct{})
+	app.Get("/slow", func(fiber.Ctx) error {
+		entered <- struct{}{}
+		<-release
+		return fiber.ErrNotFound
+	})
+	// probe has up to limit requests admitted at once, ends them with a 404 after d and returns how many they were.
+	probe := func(limit int, d time.Duration) int {
+		var admitted []*bgRequest
+		for refused := false; !refused && len(admitted) < limit; {
+			r := inBackground(app, "/slow")
+			select {
+			case <-entered:
+				admitted = append(admitted, r)
+			case <-r.done:
+				refused = true
+			case <-time.After(waitBound):
+				t.Fatal("a request was neither admitted nor refused")
+			}
+		}
+		clock.Advance(d)
+		for range admitted {
+			release <- struct{}{}
+		}
+		for _, r := range admitted {
+			r.wait(t)
+		}
+		return len(admitted)
+	}
+
+	trip(t, app, 1)
+	clock.Advance(time.Minute)
+	require.Equal(t, 1, probe(9, time.Second))
+	probe(1, time.Minute)
+	require.Equal(t, 2, probe(9, time.Second), "one more at once, but none for a probe that left a slot free")
+	require.Equal(t, 3, probe(9, time.Second), "another one after a Timeout of neutral probes")
+	require.Equal(t, 3, probe(9, time.Second), "and none before the next Timeout is full")
+
+	get(t, app, "/fail")
+	clock.Advance(time.Minute)
+	require.Equal(t, 1, probe(9, time.Second), "the next half-open state starts over")
+}
+
 func TestBindErrorsAreNeutral(t *testing.T) {
 	t.Parallel()
 
