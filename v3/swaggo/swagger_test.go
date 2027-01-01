@@ -131,6 +131,19 @@ func Test_Swagger(t *testing.T) {
 	}
 }
 
+func Test_Swagger_HandlerDefault_Uses_Changed_ConfigDefault(t *testing.T) {
+	original := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = original })
+	ConfigDefault.Title = "Changed"
+
+	app := fiber.New()
+	app.Get("/swag/*", HandlerDefault)
+
+	if _, body := swaggerRequest(t, app, "/swag/index.html", ""); !strings.Contains(body, "<title>Changed</title>") {
+		t.Fatal("the page does not have the title set in ConfigDefault")
+	}
+}
+
 // app.Test connects from 0.0.0.0.
 var trustTestProxy = fiber.Config{
 	TrustProxy:       true,

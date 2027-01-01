@@ -22,12 +22,17 @@ const (
 	headerForwardedPrefix = "X-Forwarded-Prefix"
 )
 
-var HandlerDefault = New()
+// HandlerDefault serves ConfigDefault as it is when a request arrives: an application
+// can change it only after this package is initialized.
+var HandlerDefault = newHandler(&ConfigDefault)
 
 // New returns custom handler
 func New(config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
+	return newHandler(&cfg)
+}
 
+func newHandler(cfg *Config) fiber.Handler {
 	index, err := template.New("swagger_index.html").Parse(indexTmpl)
 	if err != nil {
 		panic(fmt.Errorf("fiber: swagger middleware error -> %w", err))
@@ -49,7 +54,7 @@ func New(config ...Config) fiber.Handler {
 			prefix = forwardedPrefix + prefix
 		}
 
-		cfgCopy := cfg
+		cfgCopy := *cfg
 		if len(cfgCopy.URL) == 0 {
 			cfgCopy.URL = path.Join(prefix, defaultDocURL)
 		}

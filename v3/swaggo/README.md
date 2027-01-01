@@ -28,7 +28,7 @@ We only support the latest two versions of Go. Visit [https://go.dev/doc/devel/r
 
 ### Signatures
 ```go
-var HandlerDefault = New()
+var HandlerDefault fiber.Handler
 func New(config ...Config) fiber.Handler
 ```
 
@@ -158,6 +158,8 @@ var ConfigDefault = Config{
     SyntaxHighlight: &SyntaxHighlightConfig{Activate: true, Theme: "agate"},
 }
 ```
+
+`New()` uses `ConfigDefault` as it is when it is called, `HandlerDefault` as it is when a request arrives. Change it only before the app starts.
 
 > Refer to `config.go` for a complete list of options and documentation strings.
 
