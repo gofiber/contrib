@@ -159,7 +159,8 @@ var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorrep
 // refusalStatus returns 0, or the status Fiber gave a request the server refused while reading it.
 // Fiber runs the Use chain for such a request all the same, with the routes skipped, discards the
 // error and the body the chain produced, and sends its own answer with the headers the chain left.
-// Call it before the chain runs: the chain may overwrite the status.
+// Call it before the chain runs: the chain may overwrite the status. Middleware in front may have
+// done so already, which cannot be told, as Fiber keeps the status nowhere else.
 func refusalStatus(c fiber.Ctx) (status int) {
 	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
 		if key != nil && reflect.TypeOf(key).PkgPath() == replayPackage {
