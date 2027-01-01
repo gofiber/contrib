@@ -2,6 +2,7 @@ package zerolog
 
 import (
 	"context"
+	"reflect"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -32,9 +33,12 @@ func New(config ...Config) fiber.Handler {
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
 		}
+
+		refusal := refusalStatus(c)
 		defer func() {
+			// After a refusal Fiber runs the error handler, which may restart routing too.
 			// After a timeout the handler may still be using the user values.
-			if request.LastTimeoutErrorResponse() == nil {
+			if refusal == 0 && request.LastTimeoutErrorResponse() == nil {
 				request.SetUserValue(handlingErrorKey{&cfg}, nil)
 			}
 		}()
@@ -47,7 +51,8 @@ func New(config ...Config) fiber.Handler {
 
 		// Handle request, store err for logging
 		chainErr := c.Next()
-		if chainErr != nil {
+		// For a refusal Fiber runs the error handler, and the headers a run here set would go out with that answer.
+		if chainErr != nil && refusal == 0 {
 			// Manually call error handler
 			if err := c.App().ErrorHandler(c, chainErr); err != nil {
 				if request.LastTimeoutErrorResponse() != nil {
@@ -61,15 +66,20 @@ func New(config ...Config) fiber.Handler {
 
 		response := sentResponse(c)
 		timedOut := response != c.Response()
-		status := response.StatusCode()
 		var result error
-		if timedOut {
+		switch {
+		case timedOut:
 			if chainErr == nil {
 				// It was in an app run on c.RequestCtx(), which answers its own errors.
-				chainErr = fiber.NewError(status)
+				chainErr = fiber.NewError(response.StatusCode())
 			}
 			// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
 			result = chainErr
+		case refusal != 0:
+			// Fiber keeps only the headers of what the chain wrote, and answers after us.
+			response = new(fasthttp.Response)
+			c.Response().Header.CopyTo(&response.Header)
+			response.SetStatusCode(refusal)
 		}
 
 		// New: Skip check AFTER c.Next() but BEFORE log assembly
@@ -78,6 +88,8 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		latency := time.Since(start)
+
+		status := response.StatusCode()
 
 		index := 0
 		switch {
@@ -106,7 +118,7 @@ func New(config ...Config) fiber.Handler {
 		}
 		message := cfg.Messages[messageIndex]
 
-		logger := cfg.logger(c, response, received, announced, latency, chainErr)
+		logger := cfg.logger(c, response, timedOut, received, announced, latency, chainErr)
 		ctx := reqCtx
 		if !timedOut {
 			ctx = logContext{Context: c.Context(), c: c}
@@ -145,6 +157,24 @@ func (l logContext) Value(key any) any {
 		return v
 	}
 	return l.c.Value(key)
+}
+
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refusalStatus returns 0, or the status Fiber gave a request the server refused while reading it.
+// Fiber runs the Use chain for such a request all the same, with the routes skipped, discards the
+// error and the body the chain produced, and sends its own answer with the headers the chain left.
+// Call it before the chain runs: the chain may overwrite the status. Middleware in front may have
+// done so already, which cannot be told, as Fiber keeps the status nowhere else.
+func refusalStatus(c fiber.Ctx) (status int) {
+	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		if key != nil && reflect.TypeOf(key).PkgPath() == replayPackage {
+			status = c.Response().StatusCode()
+		}
+	})
+	return status
 }
 
 // sentResponse is what the client gets: a timeout has a response of its own, while the request and the response

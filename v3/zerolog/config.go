@@ -148,9 +148,8 @@ func (c *Config) loggerCtx(fc fiber.Ctx) zerolog.Context {
 	return c.Logger.With()
 }
 
-func (c *Config) logger(fc fiber.Ctx, resp *fasthttp.Response, received []string, announced int, latency time.Duration, err error) zerolog.Logger {
+func (c *Config) logger(fc fiber.Ctx, resp *fasthttp.Response, timedOut bool, received []string, announced int, latency time.Duration, err error) zerolog.Logger {
 	zc := c.loggerCtx(fc)
-	timedOut := resp != fc.Response()
 
 	for i, field := range c.Fields {
 		// As in Fiber's logger: the timed-out handler may still use the request, and reading it writes.
@@ -190,8 +189,8 @@ func (c *Config) logger(fc fiber.Ctx, resp *fasthttp.Response, received []string
 				field = fieldResBody_
 			}
 			resBody := responseBody(resp)
-			// GetResBody reads fc, whose response a timed-out handler still owns.
-			if c.GetResBody != nil && !timedOut {
+			// GetResBody reads fc, whose response is not resp after a timeout or a refusal.
+			if c.GetResBody != nil && resp == fc.Response() {
 				if customResBody := c.GetResBody(fc); customResBody != nil {
 					resBody = customResBody
 				}

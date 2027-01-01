@@ -75,6 +75,9 @@ should check `c.IsAbandoned()` before it writes a response. Register the logger
 before `timeout.New`: after it, the logger runs before that middleware answers.
 A request is logged once, or not at all if `Next` skipped it, also when the
 `ErrorHandler` or a handler after the logger calls `c.RestartRouting()`.
+A request the server refused to read, such as one over `BodyLimit`, is logged
+with the status of the refusal and the error the `Use` chain returned. Fiber
+answers it after the logger has run, so `resBody` is empty and `bytesSent` is `0`.
 A multipart form that fasthttp parsed within `BodyLimit` is marshaled back for
 `body`, as in Fiber's logger; use `SkipField` to leave it out. `body` does not
 decode a `Content-Encoding`: such a body is logged as received.

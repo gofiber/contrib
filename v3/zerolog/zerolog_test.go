@@ -1142,6 +1142,44 @@ func Test_Logger_RestartedRouting(t *testing.T) {
 	}
 }
 
+// Fiber runs the Use chain for a request it refused to read, and then the error handler, once, for the refusal.
+func Test_Logger_RefusedRequest(t *testing.T) {
+	t.Parallel()
+
+	for name, next := range map[string]fiber.Handler{
+		"chain fails":   func(fiber.Ctx) error { return fiber.ErrForbidden },
+		"chain answers": func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusServiceUnavailable) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+
+			var handled []error
+			app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+				if handled = append(handled, err); len(handled) < 10 {
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(New(Config{
+				Logger:     &logger,
+				Fields:     []string{FieldStatus, FieldBytesSent, FieldResBody, FieldRequestID},
+				GetResBody: func(c fiber.Ctx) []byte { return c.Response().Body() },
+			}), func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderXRequestID, "id")
+				return c.Next()
+			}, next)
+
+			_, err := app.Test(httptest.NewRequest(http.MethodPost, "/", strings.NewReader("too large")))
+			assert.Error(t, err, "Test returns the read error of a refused request")
+			assert.Equal(t, []error{fiber.ErrRequestEntityTooLarge}, handled)
+			assert.Equal(t, `{"level":"warn","status":413,"bytesSent":0,"resBody":"","requestId":"id","message":"Client error"}`+"\n", buf.String())
+		})
+	}
+}
+
 func Test_Logger_TimedOutHandler(t *testing.T) {
 	t.Parallel()
 
