@@ -1,6 +1,7 @@
 package casbin
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
 	"os"
@@ -726,6 +727,7 @@ func Test_RoutePermission_EnforcedPaths(t *testing.T) {
 		desc   string
 		config fiber.Config
 		opaque bool // AllowAmbiguousSlashes
+		host   string
 		use    string
 		route  string
 		path   string
@@ -754,6 +756,8 @@ func Test_RoutePermission_EnforcedPaths(t *testing.T) {
 		{desc: "empty optional param", route: "/files/:dir?/*", path: "/FILES//Plan.txt", want: []string{"/FILES//Plan.txt", "/files//Plan.txt", "/files//plan.txt", "/FILES/Plan.txt", "/files/Plan.txt", "/files/plan.txt"}},
 		{desc: "dots in a name", route: "/export/:name.json", path: "/export/a..b.json", want: []string{"/export/a..b.json"}},
 		{desc: "dot segment as a param", route: "/export/:name.json", path: "/export/...json"},
+		{desc: "dot segment for the domain", host: "acme.example.com", route: "/export/:name", path: "/export/...json"},
+		{desc: "dot segment for another domain only", route: "/export/:name", path: "/export/...json", want: []string{"/export/...json"}},
 		{desc: "dot segment behind a param of one byte", route: "/f/:a:b.txt", path: "/F/x...txt"},
 		{desc: "dot segment behind an escaped slash", route: "/files/*", path: "/files/a/..%2Fb.csv"},
 		{desc: "ambiguous slashes allowed", opaque: true, route: "/p/:id", path: "/p/..%2F1%40a%2F", want: []string{"/p/..%2F1%40a%2F", "/p/..%2f1%40a%2f", "/p/..%2F1@a%2F", "/p/..%2f1@a%2f"}},
@@ -779,9 +783,11 @@ func Test_RoutePermission_EnforcedPaths(t *testing.T) {
 			if tC.route != "" {
 				app.Get(tC.route, func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
 			}
+			app.Domain(":tenant.example.com").Get("/export/:name.json", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
 
 			fctx := &fasthttp.RequestCtx{}
 			fctx.Request.SetRequestURI(tC.path)
+			fctx.Request.Header.SetHost(cmp.Or(tC.host, "example.com"))
 			app.Handler()(fctx)
 
 			if code := fctx.Response.StatusCode(); (code == fiber.StatusForbidden) != (tC.want == nil) {

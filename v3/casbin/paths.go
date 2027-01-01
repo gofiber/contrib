@@ -72,7 +72,7 @@ func routePaths(c fiber.Ctx, allowAmbiguousSlashes bool) ([]string, bool) {
 		return nil, false
 	}
 	// Endpoint leaves out the handlers of a Use and what runs after a Next, so every route is looked at.
-	endpoint, slashed := c.Endpoint(), path+"/"
+	endpoint, slashed, host := c.Endpoint(), path+"/", servedHost(c)
 	registered := endpoint != nil && asRegistered(endpoint, sent[0], folded[0])
 	for _, route := range c.App().Stack()[slices.Index(cfg.RequestMethods, c.Method())] {
 		// Most routes differ from the path before their first param already.
@@ -80,7 +80,7 @@ func routePaths(c fiber.Ctx, allowAmbiguousSlashes bool) ([]string, bool) {
 		if i := strings.IndexAny(lead, `:*+\`); i >= 0 {
 			lead = lead[:i]
 		}
-		if route.Path == "/" || !utils.HasPrefixFold(slashed, lead) {
+		if route.Path == "/" || !utils.HasPrefixFold(slashed, lead) || !servesHost(route, host) {
 			continue
 		}
 		// A Use on "/apiV1" in front of "/apiV1/getUser" would ask for "/apiv1/getUser", which no policy names. So
@@ -122,6 +122,24 @@ func routePaths(c fiber.Ctx, allowAmbiguousSlashes bool) ([]string, bool) {
 		paths = appendNew(paths, strings.ReplaceAll(path, "?", "="), strings.ReplaceAll(path, "?", "@"))
 	}
 	return paths, len(paths) <= maxPaths
+}
+
+// servedHost returns the host as Domain routes match it.
+func servedHost(c fiber.Ctx) string {
+	return utilsstrings.ToLower(utils.TrimRight(c.Hostname(), '.'))
+}
+
+// servesHost reports whether the route serves the host, as no or every Domain it is behind matches it.
+func servesHost(route *fiber.Route, host string) bool {
+	for _, domain := range route.Domains() {
+		// A part that begins with ":" is a param.
+		if !slices.EqualFunc(strings.Split(domain, "."), strings.Split(host, "."), func(part, label string) bool {
+			return part == label || strings.HasPrefix(part, ":")
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 // routePattern returns the path of the route as the router compares it, cut in front of every param. The parts behind
