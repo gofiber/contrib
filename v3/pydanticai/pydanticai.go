@@ -524,12 +524,19 @@ func isClosed(channel <-chan struct{}) bool {
 	}
 }
 
-// shutdownSignal is serverDone if cancelOnShutdown, else nil.
+// shutdownSignal returns a channel that is closed once a shutdown begins if
+// cancelOnShutdown, else nil.
 func shutdownSignal(c fiber.Ctx, cancelOnShutdown bool) <-chan struct{} {
 	if !cancelOnShutdown {
 		return nil
 	}
-	return serverDone(c.RequestCtx())
+	done := serverDone(c.RequestCtx())
+	if isClosed(done) {
+		// fasthttp leaves it closed after a shutdown that gave up waiting, also once the app
+		// listens again: only the app knows whether a shutdown runs.
+		return c.App().ShutdownSignal()
+	}
+	return done
 }
 
 type admission[Deps, In any] struct {

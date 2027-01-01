@@ -24,7 +24,7 @@ go get -u github.com/gofiber/contrib/v3/pydanticai
 go get -u github.com/Kludex/pydantic-ai-go/ai
 ```
 
-The module needs Fiber v3.7 or later.
+The module needs Fiber v3.8 or later.
 
 ## Signatures
 

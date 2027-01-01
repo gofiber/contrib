@@ -1059,6 +1059,40 @@ func Test_serverDone(t *testing.T) {
 	})
 }
 
+// fasthttp leaves the channel of its server closed after a shutdown that gave up waiting.
+func Test_shutdownSignal_OfAnAppThatListensAgain(t *testing.T) {
+	t.Parallel()
+
+	signals := make(chan (<-chan struct{}), 1)
+	held, release := make(chan struct{}), make(chan struct{})
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		signals <- shutdownSignal(c, true)
+		return nil
+	})
+	app.Get("/held", func(fiber.Ctx) error {
+		close(held)
+		<-release
+		return nil
+	})
+	get := func(url string) {
+		if response, err := http.Get(url); err == nil {
+			_ = response.Body.Close()
+		}
+	}
+
+	go get(listen(t, app) + "/held")
+	receive(t, held, "the request that holds up the shutdown")
+	require.ErrorIs(t, app.ShutdownWithTimeout(50*time.Millisecond), context.DeadlineExceeded)
+	close(release)
+
+	get(listen(t, app) + "/")
+	signal := receive(t, signals, "the handler")
+	require.False(t, isClosed(signal), "no shutdown runs")
+	require.NoError(t, app.ShutdownWithTimeout(observeTimeout))
+	require.True(t, isClosed(signal), "a shutdown ran")
+}
+
 func Test_messageFor(t *testing.T) {
 	t.Parallel()
 
