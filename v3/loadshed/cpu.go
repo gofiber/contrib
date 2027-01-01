@@ -2,7 +2,6 @@ package loadshed
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"math/rand"
 	"sync"
@@ -25,10 +24,9 @@ type CPULoadCriteria struct {
 	Interval       time.Duration
 	Getter         CPUPercentGetter
 
-	once    sync.Once
-	cached  atomic.Uint64
-	lastErr atomic.Value // stores error; nil means "no error"
-	cancel  context.CancelFunc
+	once   sync.Once
+	cached atomic.Uint64
+	cancel context.CancelFunc
 }
 
 // minSamplerSleep is the minimum pause between sampler iterations to prevent
@@ -86,15 +84,13 @@ func (c *CPULoadCriteria) startSampler() {
 }
 
 // sample performs a single CPU measurement with panic recovery.
-// If the getter panics, it recovers and fails open (cached → 0) while
-// recording the underlying error for observability.
+// If the getter panics, it recovers and fails open (cached → 0).
 func (c *CPULoadCriteria) sample(ctx context.Context, interval time.Duration) {
 	defer func() {
 		if r := recover(); r != nil {
 			// Fail open: treat CPU as idle so the middleware never sheds
-			// based on a panicking getter, but record the panic as an error.
+			// based on a panicking getter.
 			c.cached.Store(math.Float64bits(0))
-			c.lastErr.Store(fmt.Errorf("cpu percent getter panicked: %v", r))
 		}
 	}()
 
@@ -105,14 +101,6 @@ func (c *CPULoadCriteria) sample(ctx context.Context, interval time.Duration) {
 		// Fail open on sampling errors or empty results: treat CPU as
 		// idle so the middleware never sheds based on stale high values.
 		c.cached.Store(math.Float64bits(0))
-
-		// Persist the underlying error so callers can observe persistent
-		// sampling failures, even though the value fails open.
-		if err != nil {
-			c.lastErr.Store(err)
-		} else {
-			c.lastErr.Store(fmt.Errorf("cpu percent getter returned no samples"))
-		}
 	}
 }
 

@@ -507,6 +507,19 @@ func Test_CPULoadCriteria_EmptyGetter(t *testing.T) {
 	assert.Equal(t, float64(0), metric)
 }
 
+func Test_CPULoadCriteria_DifferentFailures(t *testing.T) {
+	// A getter may fail differently each time. Every failure should fail
+	// open (cached → 0), and none should panic in the sampler goroutine.
+	criteria := &CPULoadCriteria{}
+	for _, getter := range []CPUPercentGetter{&ErrorGetter{}, &EmptyGetter{}, &PanickingGetter{}} {
+		criteria.Getter = getter
+		criteria.cached.Store(math.Float64bits(100))
+
+		require.NotPanics(t, func() { criteria.sample(context.Background(), time.Second) })
+		assert.Equal(t, float64(0), math.Float64frombits(criteria.cached.Load()))
+	}
+}
+
 func Test_CPULoadCriteria_MetricCancelledContext(t *testing.T) {
 	// Metric() with a cancelled context should fail open (return 0)
 	// but surface the context error for observability.
