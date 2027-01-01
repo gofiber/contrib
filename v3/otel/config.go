@@ -176,7 +176,8 @@ func WithSpanStartOptions(opts ...oteltrace.SpanStartOption) Option {
 }
 
 // WithResponsePropagators sets the propagators that inject the trace context into responses.
-// They default to the extraction propagators.
+// They default to the extraction propagators, which then send no baggage. Those set here may
+// send it, but a shared cache would serve one client's baggage to the others.
 func WithResponsePropagators(propagators propagation.TextMapPropagator) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.ResponsePropagators = propagators

@@ -79,7 +79,7 @@ You can configure the middleware using functional parameters.
 | `WithoutMetrics` | `bool` | Disables metrics collection when set to true. | `false` |
 | `WithLoggerProvider` | `otellog.LoggerProvider` | Emits one log record per request with this provider, correlated with the span. Pass `otel.GetLoggerProvider()` for the global one. | none: no log records |
 | `WithPropagators` | `propagation.TextMapPropagator` | The propagators that extract the caller's trace context from the request, and inject the request's into the response. | the global propagator |
-| `WithResponsePropagators` | `propagation.TextMapPropagator` | The propagators that inject the trace context into the response. `propagation.TraceContext{}` keeps baggage out of responses; `propagation.NewCompositeTextMapPropagator()` sends no trace context at all. | the `WithPropagators` ones |
+| `WithResponsePropagators` | `propagation.TextMapPropagator` | The propagators that inject the trace context into the response. Only one named here sends baggage; `propagation.NewCompositeTextMapPropagator()` sends no trace context at all. | the `WithPropagators` ones, without baggage |
 | `WithTraceResponseHeader` | `string` | A response header that carries the request's trace ID, such as `X-Trace-Id`. | none |
 | `WithPublicEndpoint` | - | Treats every request as coming from a client you do not control: its span starts a new trace and links to the caller's span context instead of continuing it. | off |
 | `WithPublicEndpointFn` | `func(fiber.Ctx) bool` | Decides per request, before the span starts, whether it comes from a public endpoint. | `nil` |
@@ -314,14 +314,16 @@ usual, since a child left uncanceled would stay registered with that context
 until it ends.
 
 The trace context is injected into the response headers too, by the
-`WithPropagators` propagators unless `WithResponsePropagators` names others. To
+`WithPropagators` propagators unless `WithResponsePropagators` names others.
+Baggage and `tracestate` are left out, because a shared cache would serve one
+client's to the others; only a propagator named for responses sends baggage. To
 expose the trace ID under a header of your own, for instance so a support
 request can quote it:
 
 ```go
 app.Use(fiberotel.New(
     fiberotel.WithTraceResponseHeader("X-Trace-Id"),
-    // Optionally, keep the propagation headers - and baggage - out of responses.
+    // Optionally, keep the propagation headers out of responses.
     fiberotel.WithResponsePropagators(propagation.NewCompositeTextMapPropagator()),
 ))
 ```

@@ -2603,8 +2603,9 @@ func TestResponsePropagators(t *testing.T) {
 		traceparent bool
 		baggage     bool
 	}{
-		{name: "default: the extracting propagators", traceparent: true, baggage: true},
+		{name: "default: the extracting propagators, without baggage", traceparent: true},
 		{name: "trace context only", propagators: propagation.TraceContext{}, traceparent: true},
+		{name: "baggage by choice", propagators: propagation.Baggage{}, baggage: true},
 		{name: "none", propagators: propagation.NewCompositeTextMapPropagator()},
 	}
 
@@ -2622,11 +2623,13 @@ func TestResponsePropagators(t *testing.T) {
 
 			r := httptest.NewRequest(http.MethodGet, "/", nil)
 			r.Header.Set("traceparent", traceparent)
+			r.Header.Set("tracestate", "vendor=value")
 			r.Header.Set("baggage", "tenant=acme")
 			resp, err := app.Test(r)
 			require.NoError(t, err)
 
 			assert.Equal(t, tc.traceparent, resp.Header.Get("traceparent") != "")
+			assert.Empty(t, resp.Header.Get("tracestate"))
 			assert.Equal(t, tc.baggage, resp.Header.Get("baggage") == "tenant=acme")
 		})
 	}

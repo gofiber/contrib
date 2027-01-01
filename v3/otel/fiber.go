@@ -153,9 +153,6 @@ func newMiddleware(cfg config) *middleware {
 	if m.Propagators == nil {
 		m.Propagators = otel.GetTextMapPropagator()
 	}
-	if m.ResponsePropagators == nil {
-		m.ResponsePropagators = m.Propagators
-	}
 	m.requestHeaders = capturedHeaders("http.request.header.", m.CapturedRequestHeaders)
 	m.responseHeaders = capturedHeaders("http.response.header.", m.CapturedResponseHeaders)
 	if m.Port != nil {
@@ -470,12 +467,20 @@ func (m *middleware) setTraceHeaders(c fiber.Ctx, ctx context.Context, r *reques
 		}
 	}
 
+	// A shared cache serves the headers it stored to other clients. So tracestate is never sent, and
+	// only propagators chosen for responses are given the baggage and whatever else ctx holds.
+	spanContext := oteltrace.SpanContextFromContext(ctx).WithTraceState(oteltrace.TraceState{})
+	propagators := m.ResponsePropagators
+	if propagators == nil {
+		propagators, ctx = m.Propagators, context.Background()
+	}
+
 	// Propagate tracing context as headers in outbound response
 	var carrier propagation.TextMapCarrier = (*responseCarrier)(header)
 	if folding {
 		carrier = foldingResponseCarrier{(*responseCarrier)(header)}
 	}
-	m.ResponsePropagators.Inject(ctx, carrier)
+	propagators.Inject(oteltrace.ContextWithSpanContext(ctx, spanContext), carrier)
 }
 
 // end finishes the request's telemetry, on a panic too, which it does not recover.
