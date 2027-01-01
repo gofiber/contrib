@@ -45,6 +45,7 @@ Build the policies with failsafe-go's own builders, and set one field for each.
 | CircuitBreaker | `circuitbreaker.CircuitBreaker[any]` | Refuses every request for a while after too many failed. | `nil` |
 | IsFailure | `func(fiber.Ctx, error) bool` | Reports whether a request failed, for `AdaptiveThrottler` and `CircuitBreaker`. | A 5xx status except 501. An error counts as the status that Fiber's default `ErrorHandler` gives it, but input that doesn't bind as a 400 |
 | Priority | `func(fiber.Ctx) priority.Priority` | Sets the request's priority, for a prioritized `AdaptiveLimiter`. | `nil` |
+| UsageTracker | `priority.UsageTracker` | The tracker of the `AdaptiveLimiter`'s prioritizer, if it has one. | `nil` |
 | OnReject | `func(fiber.Ctx, error) error` | Answers a refused request. Returning `nil` without writing a response sends an empty `200`. | `429` for the rate limiter, `503` for the rest |
 
 Two `failsafe.New` calls with the same policy share its limits. Servers don't share them, and neither do prefork children.
@@ -221,6 +222,8 @@ A wrong order is costly. In a test, a breaker outside the adaptive limiter count
 It learns only from requests that succeeded: not refused, no error returned, and a status below 400. Refusals and quick errors are over in microseconds, so hardly any run at once, and the limit would shrink to match.
 
 In a test, a limiter that learned from everything refused 85% of healthy requests in the first minute after a two-minute outage. One that learned only from successes refused none.
+
+The limiter charges only those requests to their user, too. If its prioritizer has a `UsageTracker`, set it in the config as well, and `failsafe` charges the rest. Without that, a user whose requests all fail looks idle, and under overload the others are refused first.
 
 ### What counts as a failure
 

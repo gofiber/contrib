@@ -449,6 +449,49 @@ func TestAdaptiveLimiterLearnsOnlyFromSuccesses(t *testing.T) {
 	}
 }
 
+// countingTracker counts how often each user is charged.
+type countingTracker struct {
+	priority.UsageTracker
+	charges map[string]int
+}
+
+func (t countingTracker) RecordUsage(user string, _ int64) { t.charges[user]++ }
+
+func TestAUserIsChargedOnceForEveryRequestThatRan(t *testing.T) {
+	t.Parallel()
+	for name, handler := range map[string]fiber.Handler{
+		"success":       ok,
+		"404":           func(fiber.Ctx) error { return fiber.ErrNotFound },
+		"panic":         func(fiber.Ctx) error { panic("boom") },
+		"context ended": ok,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tracker := countingTracker{priority.NewUsageTracker(time.Hour, 10), map[string]int{}}
+			prioritizer := adaptivelimiter.NewPrioritizerBuilder().WithUsageTracker(tracker).Build()
+			app := fiber.New()
+			app.Use(recover.New(), func(c fiber.Ctx) error {
+				ctx, cancel := context.WithCancel(priority.ContextWithUser(c.Context(), c.Get("X-User")))
+				defer cancel()
+				if name == "context ended" {
+					cancel()
+				}
+				c.SetContext(ctx)
+				return c.Next()
+			})
+			app.Get("/", failsafe.New(failsafe.Config{
+				AdaptiveLimiter: adaptivelimiter.NewBuilder[any]().BuildPrioritized(prioritizer), UsageTracker: tracker,
+			}), handler)
+			ctx := &fasthttp.RequestCtx{}
+			for _, user := range []string{"alice", "bobby"} { // the second request reuses the memory of the first
+				ctx.Request.Header.Set("X-User", user)
+				app.Handler()(ctx)
+			}
+			require.Equal(t, map[string]int{"alice": 1, "bobby": 1}, tracker.charges)
+		})
+	}
+}
+
 func TestAPanicFreesEverySlot(t *testing.T) {
 	t.Parallel()
 	full := bulkhead.New[any](1)

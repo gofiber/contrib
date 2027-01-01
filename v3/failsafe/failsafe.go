@@ -5,10 +5,12 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"time"
 
 	failsafego "github.com/failsafe-go/failsafe-go"
 	"github.com/failsafe-go/failsafe-go/priority"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
 )
 
 // refusedKey marks a refused request in c.Locals, for a failsafe around this one.
@@ -41,12 +43,28 @@ func New(config Config) fiber.Handler {
 		var ran, succeeded bool
 		var handlerErr, refusal error
 
+		// A copy, as a usage tracker keeps it and the original may be in memory that Fiber reuses.
+		user := utils.CopyString(priority.UserFromContext(ctx))
+
 		outerCtx, forget := ctx, func() {}
 		if cfg.AdaptiveLimiter != nil {
-			outerCtx, forget = context.WithCancel(ctx)
+			if user != "" {
+				outerCtx = priority.ContextWithUser(ctx, user)
+			}
+			outerCtx, forget = context.WithCancel(outerCtx)
 			defer forget()
 		}
 		err := run(outerCtx, outer, func() (any, error) {
+			started := time.Now()
+			defer func() {
+				if succeeded && ctx.Err() == nil {
+					return // the adaptive limiter learns from it, and charges its user
+				}
+				forget() // it drops the timing of a cancelled request, but also the usage
+				if cfg.UsageTracker != nil && user != "" {
+					cfg.UsageTracker.RecordUsage(user, time.Since(started).Nanoseconds())
+				}
+			}()
 			refusal = run(ctx, inner, func() (any, error) {
 				ran = true
 				handlerErr = c.Next()
@@ -60,9 +78,6 @@ func New(config Config) fiber.Handler {
 				}
 				return nil, cmp.Or(err, errServerStatus)
 			})
-			if !succeeded {
-				forget() // the adaptive limiter drops the timing of a cancelled request
-			}
 			return nil, nil
 		})
 		if ran {

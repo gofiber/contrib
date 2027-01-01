@@ -73,6 +73,13 @@ type Config struct {
 	// Optional. Default: nil
 	Priority func(c fiber.Ctx) priority.Priority
 
+	// UsageTracker is the tracker of AdaptiveLimiter's prioritizer, if it has one. The limiter
+	// charges users only for requests that succeed, so the middleware charges them for the rest.
+	// A request names its user with priority.ContextWithUser.
+	//
+	// Optional. Default: nil
+	UsageTracker priority.UsageTracker
+
 	// OnReject answers a refused request. err is the error of the policy that refused
 	// it, or of the request's context if that ended first. Returning nil without
 	// writing a response sends an empty 200.
