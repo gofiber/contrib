@@ -111,6 +111,15 @@ func (m *middleware) instrument(c fiber.Ctx) error {
 		return c.Next()
 	}
 
+	// Deferred, as the chain may panic.
+	defer func() {
+		// The mark stays after a timeout, as the handler may still be using the user values, and after a
+		// refusal: Fiber runs the error handler for it next, and that may restart routing.
+		if refusal == 0 && request.LastTimeoutErrorResponse() == nil {
+			request.SetUserValue(handlingErrorKey{m}, nil)
+		}
+	}()
+
 	started := time.Now()
 	sequence := m.requests.Add(1)
 	m.inFlight.Add(1)
@@ -120,10 +129,10 @@ func (m *middleware) instrument(c fiber.Ctx) error {
 
 	err := c.Next()
 	// For a refusal Fiber runs the error handler, and the headers a run here set would go out with that answer.
-	if err != nil && refusal == 0 {
-		handlerErr := c.App().ErrorHandler(c, err)
+	if err != nil && refusal == 0 && request.LastTimeoutErrorResponse() == nil {
+		err = c.App().ErrorHandler(c, err)
 		// If the error handler restarted a chain that timed out, the response is still in use there.
-		if handlerErr != nil && request.LastTimeoutErrorResponse() == nil {
+		if err != nil && request.LastTimeoutErrorResponse() == nil {
 			_ = c.SendStatus(fiber.StatusInternalServerError) //nolint:errcheck // mirrors Fiber's fallback
 		}
 	}
@@ -138,12 +147,13 @@ func (m *middleware) instrument(c fiber.Ctx) error {
 		status = timedOut.StatusCode()
 		// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
 		result = err
+		if err == nil && c.IsAbandoned() { // the error handler kept that of the chain it restarted
+			result = fiber.NewError(status)
+		}
 	case refusal != 0:
-		// The mark stays: Fiber runs the error handler next, and that may restart routing.
 		status = refusal
 	default:
 		status = c.Response().StatusCode()
-		request.SetUserValue(handlingErrorKey{m}, nil)
 	}
 	m.recordStatus(status)
 

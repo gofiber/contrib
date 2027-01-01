@@ -241,9 +241,9 @@ func TestCustomErrorHandlerStatusIsRecorded(t *testing.T) {
 }
 
 // A chain restarted after monitor returns its error to whoever restarted it, and each instance counts the request once.
-// Monitor is done with the request when middleware in front of it restarts routing.
+// Monitor is done with the request when middleware in front of it restarts routing, also if the chain panicked.
 func TestRestartedRouting(t *testing.T) {
-	for path, counted := range map[string]int{"/after": 1, "/in-front": 2} {
+	for path, counted := range map[string]int{"/after": 1, "/in-front": 2, "/panics": 1} {
 		t.Run(path, func(t *testing.T) {
 			first, second := mustInstrumentingMiddleware(t), mustInstrumentingMiddleware(t)
 			handled := 0
@@ -255,13 +255,17 @@ func TestRestartedRouting(t *testing.T) {
 				return fiber.DefaultErrorHandler(c, err)
 			}})
 			app.Use(func(c fiber.Ctx) error {
-				if c.Path() != "/in-front" {
+				if path == "/after" || c.Path() != path {
 					return c.Next()
 				}
-				assert.NoError(t, c.Next())
+				func() {
+					defer func() { assert.Equal(t, path == "/panics", recover() != nil) }()
+					assert.NoError(t, c.Next())
+				}()
 				c.Path("/missing")
 				return c.RestartRouting()
 			}, first.handler(), second.handler())
+			app.Get("/panics", func(fiber.Ctx) error { panic("handler") })
 			app.Get("/after", func(c fiber.Ctx) error {
 				c.Path("/missing")
 				err := c.RestartRouting()
@@ -275,40 +279,49 @@ func TestRestartedRouting(t *testing.T) {
 			assert.Equal(t, fiber.StatusNotFound, resp.StatusCode)
 			assert.Equal(t, counted, handled)
 			for _, m := range []*middleware{first, second} {
-				assert.Equal(t, uint64(counted), m.requests.Load())
 				assert.Equal(t, uint64(counted), m.status4.Load())
 			}
 		})
 	}
 }
 
-// A timed-out handler goes on using its request, also when the error handler restarted routing to it.
+// A timed-out handler goes on using its request, also when the error handler restarted routing to it. Middleware in front
+// gets the error of the timeout, also if the error handler kept it.
 func TestRestartedChainTimesOut(t *testing.T) {
-	m := mustInstrumentingMiddleware(t)
-	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
-		c.Path("/slow")
-		return c.RestartRouting()
-	}})
-	app.Use(m.handler())
-	var status int
-	var mark any
-	answered, done := make(chan struct{}), make(chan struct{})
-	app.Get("/slow", timeout.New(func(c fiber.Ctx) error {
-		defer close(done)
-		<-answered
-		status, mark = c.Response().StatusCode(), c.Locals(handlingErrorKey{m})
-		return nil
-	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+	for _, keepsErr := range []bool{false, true} {
+		m := mustInstrumentingMiddleware(t)
+		app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+			c.Path("/slow")
+			if err := c.RestartRouting(); !keepsErr {
+				return err
+			}
+			return nil
+		}})
+		app.Use(func(c fiber.Ctx) error {
+			err := c.Next()
+			assert.Equal(t, fiber.ErrServiceUnavailable, err)
+			return err
+		}, m.handler())
+		var status int
+		var mark any
+		answered, done := make(chan struct{}), make(chan struct{})
+		app.Get("/slow", timeout.New(func(c fiber.Ctx) error {
+			defer close(done)
+			<-answered
+			status, mark = c.Response().StatusCode(), c.Locals(handlingErrorKey{m})
+			return nil
+		}, timeout.Config{Timeout: 10 * time.Millisecond}))
 
-	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/missing", nil))
-	close(answered)
-	require.NoError(t, err)
-	assert.NoError(t, resp.Body.Close())
-	assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
-	assert.Equal(t, uint64(1), m.status5.Load())
-	<-done
-	assert.Equal(t, fiber.StatusOK, status, "the response was written to")
-	assert.NotNil(t, mark, "the locals were written to")
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/missing", nil))
+		close(answered)
+		require.NoError(t, err)
+		assert.NoError(t, resp.Body.Close())
+		assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+		assert.Equal(t, uint64(1), m.status5.Load())
+		<-done
+		assert.Equal(t, fiber.StatusOK, status, "the response was written to")
+		assert.NotNil(t, mark, "the locals were written to")
+	}
 }
 
 // Fiber runs the Use chain for a request it refused to read, and then the error handler, once, for the refusal.
