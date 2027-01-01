@@ -529,6 +529,7 @@ func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
 			}
 		}))
 	}
+	kws.refuseDuringShutdown()
 
 	c.Set(fiber.HeaderContentType, "text/plain; charset=UTF-8")
 	c.Set(fiber.HeaderCacheControl, "no-store")

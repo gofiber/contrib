@@ -495,13 +495,16 @@ func (ep *EventPayload) Ack(args ...[]byte) error {
 // block so a panicking callback cannot leak the session. Returns the
 // recovered panic value (nil on clean return). Used by both the
 // WebSocket and polling open paths so a single recover discipline
-// applies regardless of transport.
+// applies regardless of transport. A session that Shutdown closed while it
+// waited for its CONNECT is not handed to the callback any more.
 func runUserCallback(callback func(*Websocket), kws *Websocket) (recovered any) {
 	if kws.running.CompareAndSwap(idle, userCode) {
 		defer kws.release()
 	}
 	defer func() { recovered = recover() }()
-	callback(kws)
+	if kws.acceptsInbound() {
+		callback(kws)
+	}
 	return nil
 }
 
@@ -1082,6 +1085,7 @@ func (kws *Websocket) handshake() error {
 		deadline = time.Now().Add(HandshakeTimeout)
 	}
 	_ = conn.SetReadDeadline(deadline)
+	kws.refuseDuringShutdown()
 	mType, msg, err := conn.ReadMessage()
 	if err != nil {
 		if websocket.IsUnexpectedCloseError(err) {
@@ -1742,16 +1746,25 @@ func adaptSingleArgAck(cb AckCallback) func(args [][]byte, err error) {
 // SIO DISCONNECT packet and the Close control frame are queued behind
 // every frame emitted so far, so a listener may still send a final message
 // that reaches the peer ahead of them. The regular disconnected tear-down
-// (which fires EventDisconnect) follows synchronously; the socket itself
-// is closed once the peer answers the Close frame or CloseTimeout elapses.
+// (which fires EventDisconnect) follows synchronously, even if another
+// goroutine is in the New callback or a listener of this session; the socket
+// itself is closed once the peer answers the Close frame or CloseTimeout
+// elapses.
 // Callers may invoke Close from inside an event listener; it does not
 // block on the listener's own goroutine.
 func (kws *Websocket) Close() {
-	// Taken on a dead session too: it stops the dispatch the call is made from.
-	if !kws.closeStarted.CompareAndSwap(false, true) || !kws.IsAlive() {
-		return
+	if kws.beginsClose() {
+		kws.close()
 	}
+}
 
+// beginsClose reports whether the caller is the one to close the session. The flag is taken on a
+// dead session too: it stops the dispatch Close is called from.
+func (kws *Websocket) beginsClose() bool {
+	return kws.closeStarted.CompareAndSwap(false, true) && kws.IsAlive()
+}
+
+func (kws *Websocket) close() {
 	kws.fireEvent(EventClose, nil, nil)
 
 	// Re-capture the grace period at call time so a caller that lowered
@@ -2620,9 +2633,10 @@ func (kws *Websocket) end(err error) bool {
 
 // What the session's own goroutine, the upgrade handler's or that of a POST, is in.
 const (
-	idle     int32 = iota
-	userCode       // the New callback, the listeners of a client's event or an ack callback
-	heldEnd        // and the end of the session is reported once it has returned
+	idle      int32 = iota
+	userCode        // the New callback, the listeners of a client's event or an ack callback
+	heldEnd         // and the end of the session is reported once it has returned
+	heldClose       // and the session is closed once it has returned, see Shutdown
 )
 
 // lost ends the session for a goroutine that found the connection gone: an emitter, the writer or
@@ -2633,7 +2647,7 @@ func (kws *Websocket) lost(err error) {
 		return
 	}
 	kws.lostErr = err
-	if !kws.running.CompareAndSwap(userCode, heldEnd) {
+	if !kws.running.CompareAndSwap(userCode, heldEnd) && !kws.running.CompareAndSwap(heldClose, heldEnd) {
 		go kws.fireDisconnect(err)
 	} else if kws.connected.Load() {
 		// A listener may itself be waiting for EventDisconnect.
@@ -2642,8 +2656,11 @@ func (kws *Websocket) lost(err error) {
 }
 
 func (kws *Websocket) release() {
-	if kws.running.Swap(idle) == heldEnd {
+	switch kws.running.Swap(idle) {
+	case heldEnd:
 		kws.fireDisconnect(kws.lostErr)
+	case heldClose:
+		kws.close()
 	}
 }
 
@@ -2848,11 +2865,27 @@ func On(event string, callback eventCallback) {
 	listeners.set(event, callback)
 }
 
+// shutdowns is the number of Shutdown calls in progress.
+var shutdowns atomic.Int32
+
+// refuseDuringShutdown closes a session that has just joined the pool if Shutdown is running and may
+// have gone through the pool before that.
+func (kws *Websocket) refuseDuringShutdown() {
+	if shutdowns.Load() > 0 {
+		kws.Close()
+	}
+}
+
 // Shutdown closes every active socket.io connection in the pool and waits
 // for each to release its socket and goroutines, or until ctx is cancelled.
 // Connections that were already closed but are still draining their
 // closing handshake are waited for as well; whatever is still in flight
 // when ctx expires is closed outright.
+//
+// A client that connects while Shutdown is running is closed without reaching
+// the New callback; once it has returned, clients are served again. A session
+// that is in its New callback or an EventConnect listener is closed when that
+// returns, so that EventDisconnect finds what it registered.
 //
 // Wire this into fiber.App.Shutdown / fiber.App.ShutdownWithContext so an
 // application shutdown deterministically tears down sockets instead of
@@ -2861,6 +2894,8 @@ func On(event string, callback eventCallback) {
 // Returns ctx.Err() when ctx is cancelled before all connections finished
 // draining; otherwise returns nil.
 func Shutdown(ctx context.Context) error {
+	shutdowns.Add(1)
+	defer shutdowns.Add(-1)
 	conns := pool.snapshot()
 	inFlight := drainingSessions()
 	if len(conns) == 0 && len(inFlight) == 0 {
@@ -2885,7 +2920,10 @@ func Shutdown(ctx context.Context) error {
 		wg.Add(1)
 		go func(k *Websocket) {
 			defer wg.Done()
-			k.Close() // a no-op for a session that is already draining
+			// A no-op for a session that is already draining.
+			if k.beginsClose() && (k.connected.Load() || !k.running.CompareAndSwap(userCode, heldClose)) {
+				k.close()
+			}
 			select {
 			case <-k.closed:
 			case <-ctx.Done():

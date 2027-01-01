@@ -935,6 +935,112 @@ func TestSocketIOShutdownWaitsForClosingSessions(t *testing.T) {
 	}
 }
 
+// A session that still waits for its CONNECT is in the pool, so Shutdown closes
+// it. A CONNECT that comes after that must not run New any more.
+func TestSocketIOConnectAfterShutdownSkipsCallback(t *testing.T) {
+	resetSIOGlobals(t)
+	gone := make(chan struct{})
+	On(EventDisconnect, func(*EventPayload) { close(gone) })
+	var callbacks atomic.Int32
+	ln, teardown := newSIOTestServer(t, func(*Websocket) { callbacks.Add(1) })
+	defer teardown()
+	conn := dialSIO(t, ln)
+	defer conn.Close()
+	_, _, err := conn.ReadMessage() // EIO OPEN
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() { done <- Shutdown(context.Background()) }()
+	await(t, gone)
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("40")))
+	for err == nil {
+		_, _, err = conn.ReadMessage()
+	}
+	require.NoError(t, await(t, done))
+	require.Zero(t, callbacks.Load())
+}
+
+// EventDisconnect has to find what New and EventConnect register before they
+// return, so Shutdown lets them finish. It does not wait for other listeners.
+func TestSocketIOShutdownDuringUserCode(t *testing.T) {
+	smallSendQueues(t)
+	prev := CloseTimeout
+	CloseTimeout = time.Second // the WebSocket client does not answer the Close frame
+	defer func() { CloseTimeout = prev }()
+	for stage, want := range map[string][]string{
+		"callback":      {"returned", EventClose, EventDisconnect},
+		"lost callback": {"returned", EventDisconnect},
+		EventConnect:    {"returned", EventClose, EventDisconnect},
+		"chat":          {EventClose, EventDisconnect, "returned"},
+	} {
+		t.Run(stage, func(t *testing.T) {
+			forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+				order, gone := make(chan string, 4), make(chan struct{})
+				On(EventClose, func(*EventPayload) { order <- EventClose })
+				On(EventDisconnect, func(*EventPayload) {
+					order <- EventDisconnect
+					close(gone)
+				})
+				done := make(chan error, 1)
+				run := func(kws *Websocket) {
+					go func() { done <- Shutdown(context.Background()) }()
+					for kws.acceptsInbound() {
+						time.Sleep(time.Millisecond)
+					}
+					patience := 50 * time.Millisecond
+					switch stage {
+					case "lost callback":
+						overflow(kws)
+					case "chat":
+						patience = 3 * time.Second
+					}
+					select {
+					case <-gone:
+					case <-time.After(patience):
+					}
+					order <- "returned"
+				}
+				callback := func(*Websocket) {}
+				if strings.Contains(stage, "callback") {
+					callback = run
+				} else {
+					On(stage, func(p *EventPayload) { run(p.Kws) })
+				}
+				start(callback, `42["chat"]`)
+				for _, event := range want {
+					require.Equal(t, event, await(t, order))
+				}
+				require.NoError(t, await(t, done))
+			})
+		})
+	}
+}
+
+// Shutdown has not seen a session that joins while it is running.
+func TestSocketIOShutdownRefusesLateSession(t *testing.T) {
+	forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+		first := newWebsocket()
+		first.pollQ = newPollQueue()
+		pool.set(first)
+		closing, release := make(chan struct{}), make(chan struct{})
+		On(EventClose, func(p *EventPayload) {
+			if p.Kws == first {
+				close(closing)
+				<-release
+			}
+		})
+		done := make(chan error, 1)
+		go func() { done <- Shutdown(context.Background()) }()
+		await(t, closing)
+
+		var callbacks atomic.Int32
+		start(func(*Websocket) { callbacks.Add(1) }, `42["chat"]`)
+		close(release)
+		require.NoError(t, await(t, done))
+		require.Never(t, func() bool { return callbacks.Load() > 0 }, 100*time.Millisecond, 5*time.Millisecond)
+	})
+}
+
 // TestSocketIOShutdownDeadlineClosesTogether verifies that sessions whose
 // clients never answer the Close frame do not each add their wait to a
 // Shutdown that is past its deadline.
