@@ -17,6 +17,7 @@ import (
 
 	"github.com/gofiber/contrib/v3/circuitbreaker"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -1095,6 +1096,67 @@ func TestRequestsRefusedByTheServerAreNeutral(t *testing.T) {
 
 			require.Equal(t, fiber.StatusOK, get(t, app, "/ok").StatusCode)
 			require.Equal(t, circuitbreaker.StateClosed, cb.GetState())
+		})
+	}
+}
+
+// timeout.New answers and leaves the handler running, so c is no longer the circuit breaker's to touch.
+func TestTimedOutRequestsAreFailures(t *testing.T) {
+	t.Parallel()
+
+	limited := func(h fiber.Handler) fiber.Handler {
+		return timeout.New(h, timeout.Config{
+			Timeout:   time.Millisecond,
+			OnTimeout: func(fiber.Ctx) error { return fiber.ErrRequestTimeout },
+		})
+	}
+	byHand := func(h fiber.Handler) fiber.Handler {
+		inner := fiber.New()
+		inner.Get("/", h)
+		return func(c fiber.Ctx) error {
+			inner.Handler()(c.RequestCtx())
+			return nil
+		}
+	}
+	same := func(h fiber.Handler) fiber.Handler { return h }
+	for name, wrap := range map[string]struct {
+		breaker, handler func(fiber.Handler) fiber.Handler
+	}{
+		"behind the circuit breaker":      {same, limited},
+		"in an app run by hand":           {same, func(h fiber.Handler) fiber.Handler { return byHand(limited(h)) }},
+		"in front of the circuit breaker": {limited, same},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cb := circuitbreaker.New(circuitbreaker.Config{IsFailure: func(fiber.Ctx, error) bool {
+				t.Error("IsFailure was given a c that the handler may still be using")
+				return false
+			}})
+			release, judged, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			answered := releaser(t, release)
+			app := fiber.New()
+			app.Get("/", wrap.breaker(func(c fiber.Ctx) error {
+				defer close(judged)
+				return circuitbreaker.Middleware(cb)(c)
+			}), wrap.handler(func(c fiber.Ctx) error {
+				defer close(done)
+				for i := 0; ; i++ {
+					select {
+					case <-release:
+						return nil
+					default: // still using the request
+						c.Status(fiber.StatusOK)
+						c.Locals(i%2, i)
+					}
+				}
+			}))
+
+			get(t, app, "/")
+			answered()
+			<-done
+			<-judged
+			require.Equal(t, int64(1), cb.Metrics()["failures"])
 		})
 	}
 }

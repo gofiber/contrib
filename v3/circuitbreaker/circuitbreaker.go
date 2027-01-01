@@ -36,7 +36,8 @@ type Config struct {
 	Interval time.Duration
 	// Custom failure detector function (return true if response should count as failure).
 	// An outcome it does not count that ends with a 4xx status, a 501 or a request bind error
-	// is neutral: neither failure nor success.
+	// is neutral: neither failure nor success. It is not asked about a request that timed out,
+	// which is a failure: the handler may still be using c.
 	IsFailure func(c fiber.Ctx, err error) bool
 
 	// Clock reads the current time. Recovery is derived from it rather than
@@ -229,7 +230,8 @@ func (cb *CircuitBreaker) serve(c fiber.Ctx, next func() error) error {
 		return err
 	}
 
-	if cb.config.IsFailure(c, err) {
+	// A timeout comes first, as IsFailure must not get a c that the handler may still be using.
+	if timedOut(c) || cb.config.IsFailure(c, err) {
 		cb.recordFailure(cb.clock(), adm)
 		return err
 	}
@@ -244,6 +246,15 @@ func (cb *CircuitBreaker) serve(c fiber.Ctx, next func() error) error {
 		_ = cb.config.OnClose(c)
 	}
 	return err
+}
+
+// timedOut reports whether timeout.New gave up on the handler, which may still be using c.
+func timedOut(c fiber.Ctx) bool {
+	if c.RequestCtx().LastTimeoutErrorResponse() == nil {
+		return false
+	}
+	c.Abandon() // an app that is run by hand on this RequestCtx has only abandoned a Ctx of its own
+	return true
 }
 
 // isClientError reports an outcome the client caused: a 4xx or a 501, see outcomeStatus.
