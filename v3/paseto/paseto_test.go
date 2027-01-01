@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -825,6 +827,52 @@ func Test_PASETO_Challenge(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.status, resp.StatusCode)
 			assert.Equal(t, []string{tt.challenge}, resp.Header.Values(fiber.HeaderWWWAuthenticate))
+		})
+	}
+}
+
+func Test_PASETO_RefusalText(t *testing.T) {
+	const fixed = "Invalid or expired PASETO"
+
+	token, err := CreateTokenWithVersion([]byte(symmetricKey), testMessage, durationTest, PurposeLocal, Version4, nil)
+	require.NoError(t, err)
+
+	cause := errors.New("dial tcp 10.0.0.7:5432: connection refused")
+	fail := func(err error) Config {
+		return Config{Validate: func([]byte) (any, error) { return nil, err }}
+	}
+	sendError := func(_ fiber.Ctx, err error) error {
+		return fiber.NewError(fiber.StatusUnauthorized, err.Error())
+	}
+
+	tests := []struct {
+		name   string
+		token  string
+		config Config
+		want   string
+	}{
+		{name: "wrong header", token: "<b>v4</b>.local.x", want: fixed},
+		{name: "wrong header, custom handler", token: "<b>v4</b>.local.x", config: Config{ErrorHandler: sendError}, want: "incorrect token header"},
+		{name: "error of Validate", token: token, config: fail(cause), want: fixed},
+		{name: "known error with a cause", token: token, config: fail(fmt.Errorf("%w: %w", ErrExpiredToken, cause)), want: "token has expired"},
+		{name: "fiber.Error", token: token, config: fail(fiber.NewError(fiber.StatusForbidden, "account disabled")), want: "account disabled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.config.SymmetricKey = []byte(symmetricKey)
+			tt.config.Version = Version4
+			tt.config.Extractor = extractors.FromQuery("token")
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Type("html") // the site's pages
+				return c.Next()
+			}, New(tt.config))
+
+			resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/?token="+url.QueryEscape(tt.token), nil))
+			require.NoError(t, err)
+			assert.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+			assert.Equal(t, fiber.MIMETextPlainCharsetUTF8, resp.Header.Get(fiber.HeaderContentType))
+			assert.Equal(t, tt.want, readResponseBody(t, resp))
 		})
 	}
 }
