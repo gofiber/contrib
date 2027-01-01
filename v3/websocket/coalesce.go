@@ -28,6 +28,7 @@ const (
 	coalesceLimit    = 64 << 10               // a write that would push pending past this goes out
 	coalesceMaxDelay = time.Millisecond       // flush if the reader has not returned by then
 	closeFlushGrace  = 100 * time.Millisecond // how long Close waits to send what is pending
+	attachWriteGrace = time.Second            // how long a write that attach's reads cause may take
 	resetGrace       = 500 * time.Millisecond // how long a peer that this side refused gets to read why
 	// minCoalesceFill is the smallest fill that can hold two client frames, each
 	// at least 6 bytes of header and mask; a smaller one has nothing to
@@ -95,8 +96,9 @@ func (c *coalescingConn) takeHandshake() []byte {
 
 // attach binds the hijacked conn. Whatever fasthttp buffered past the
 // handshake is stashed so reads can go straight to the socket; with that
-// buffer empty the expired deadline fails before any syscall. A conn that
-// refuses the deadline would block the drain instead, so it keeps reading
+// buffer empty the expired deadline fails before any syscall. Writes get a
+// deadline too, since a TLS conn answers a key update while it reads. A conn
+// that refuses either would block the drain instead, so it keeps reading
 // through fasthttp's buffer.
 func (c *coalescingConn) attach(src net.Conn) {
 	raw := src
@@ -104,7 +106,7 @@ func (c *coalescingConn) attach(src net.Conn) {
 	var stash []byte
 	if u, ok := src.(interface{ UnsafeConn() net.Conn }); ok {
 		raw = u.UnsafeConn()
-		if src.SetReadDeadline(time.Unix(1, 0)) == nil {
+		if src.SetWriteDeadline(time.Now().Add(attachWriteGrace)) == nil && src.SetReadDeadline(time.Unix(1, 0)) == nil {
 			scratch := scratchPool.Get().(*[]byte)
 			for {
 				n, err := src.Read(*scratch)
@@ -114,9 +116,9 @@ func (c *coalescingConn) attach(src net.Conn) {
 				}
 			}
 			scratchPool.Put(scratch)
-			_ = raw.SetReadDeadline(time.Time{})
 			rd = raw
 		}
+		_ = raw.SetDeadline(time.Time{})
 	}
 	c.mu.Lock()
 	c.raw, c.rd, c.stash = raw, rd, stash

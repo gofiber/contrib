@@ -509,6 +509,43 @@ func TestCoalescingConnReadsThroughSourceWithoutReadDeadline(t *testing.T) {
 	assert.Equal(t, [][]byte{[]byte("out")}, raw.written(), "writes still reach the socket")
 }
 
+// replyingConn answers each read with a write, as a TLS conn does when the peer
+// asks it to update its key.
+type replyingConn struct{ net.Conn }
+
+func (r replyingConn) Read([]byte) (int, error) {
+	if _, err := r.Write([]byte("reply")); err != nil {
+		return 0, err
+	}
+	return 0, errScriptedTimeout
+}
+
+func (r replyingConn) UnsafeConn() net.Conn { return r.Conn }
+
+func TestCoalescingConnAttachBoundsWritesItsReadsCause(t *testing.T) {
+	server, peer := net.Pipe() // unbuffered, so a write waits for the peer
+	defer server.Close()
+	defer peer.Close()
+
+	c := newCoalescingConn()
+	attached := make(chan struct{})
+	go func() {
+		c.attach(replyingConn{server})
+		close(attached)
+	}()
+	select {
+	case <-attached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("attach waits for a peer that is not reading")
+	}
+
+	go func() { _, _ = io.Copy(peer, peer) }()
+	_, err := c.Write([]byte("x"))
+	require.NoError(t, err, "attach left its write deadline behind")
+	_, err = c.Read(make([]byte, 1))
+	require.NoError(t, err, "attach left its read deadline behind")
+}
+
 func TestCoalescingConnWriteErrorIsSticky(t *testing.T) {
 	c, src := attachedConn(t)
 	src.failWrites(errors.New("boom"))
