@@ -58,6 +58,8 @@ Using the default config:
 app.Use(swaggerui.New())
 ```
 
+The page, the spec and the OAuth2 callback support `GET` and `HEAD`. Other methods return `405 Method Not Allowed`.
+
 Using a custom config:
 ```go
 cfg := swaggerui.Config{

@@ -268,6 +268,12 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
+		// Mounted with app.Use, this runs for every method
+		if method := c.Method(); method != fiber.MethodGet && method != fiber.MethodHead {
+			c.Set(fiber.HeaderAllow, fiber.MethodGet+", "+fiber.MethodHead)
+			return fiber.ErrMethodNotAllowed
+		}
+
 		// Pass Fiber context to handler
 		return middlewareHandler(c)
 	}

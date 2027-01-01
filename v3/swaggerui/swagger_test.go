@@ -886,3 +886,25 @@ func TestRefusedRequestIsLeftToFiber(t *testing.T) {
 		require.Equal(t, map[string][]string{fiber.HeaderContentType: {fiber.MIMETextPlainCharsetUTF8}}, headers, target)
 	}
 }
+
+func TestMethods(t *testing.T) {
+	app := fiber.New()
+	app.Use(New())
+	app.Post("/tasks", func(c fiber.Ctx) error { return c.SendString("success") })
+
+	for _, target := range []string{"/docs", "/docs/oauth2-callback", "/swagger.json"} {
+		for _, method := range app.Config().RequestMethods {
+			status, allow := fiber.StatusMethodNotAllowed, "GET, HEAD"
+			if method == fiber.MethodGet || method == fiber.MethodHead {
+				status, allow = fiber.StatusOK, ""
+			}
+
+			resp := performRequest(method, target, app)
+			require.Equal(t, status, resp.StatusCode, "%s %s", method, target)
+			require.Equal(t, allow, resp.Header.Get(fiber.HeaderAllow), "%s %s", method, target)
+		}
+	}
+
+	// Routes on other paths keep their methods
+	require.Equal(t, fiber.StatusOK, performRequest(fiber.MethodPost, "/tasks", app).StatusCode)
+}
