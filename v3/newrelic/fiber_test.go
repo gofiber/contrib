@@ -689,7 +689,8 @@ func TestNoticedErrorHasClassOfCause(t *testing.T) {
 }
 
 func TestRecordedPanicOutlivesRequest(t *testing.T) {
-	buf := []byte(strings.Repeat("a", 5000))
+	kept := strings.Repeat("a", 4095)
+	buf := []byte(kept + strings.Repeat("€", 500)) // the first byte of "€" alone would still fit
 	panicErr := errors.New(utils.UnsafeString(buf))
 	nrApp, reported := newAgent(t, func(cfg *newrelic.Config) { cfg.ErrorCollector.RecordPanics = true })
 
@@ -705,7 +706,7 @@ func TestRecordedPanicOutlivesRequest(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, panicErr, recovered)
 	copy(buf, "b")
-	assert.Equal(t, strings.Repeat("a", 4096), reported.Message)
+	assert.Equal(t, kept, reported.Message)
 	assert.Equal(t, newrelic.PanicErrorClass, reported.Class)
 }
 

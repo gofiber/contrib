@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gofiber/utils/v2"
 
@@ -293,7 +294,11 @@ const maxTextSize = 4096
 
 // ownText copies a text that may be a view of the request's memory. Cut first, or all of it would be kept.
 func ownText(text string) string {
-	return utils.CopyString(text[:min(len(text), maxTextSize)])
+	end := min(len(text), maxTextSize)
+	for end < len(text) && end > maxTextSize-utf8.UTFMax && !utf8.RuneStart(text[end]) {
+		end-- // not in the middle of a character
+	}
+	return utils.CopyString(text[:end])
 }
 
 // copyAttributes copies keys and string values, the only accepted values that can alias.
