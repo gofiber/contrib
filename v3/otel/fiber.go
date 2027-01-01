@@ -1,6 +1,7 @@
 package otel
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"reflect"
@@ -180,6 +181,8 @@ type request struct {
 	start  time.Time
 	phase  requestPhase
 	method string
+	// refusal is what refusalStatus returned.
+	refusal int
 
 	requestSize       int64
 	responseSize      int64
@@ -206,14 +209,17 @@ type request struct {
 	customMetricAttrs []attribute.KeyValue
 }
 
-// handlingErrorKey is the c.Locals key set while the request's error handler runs.
-type handlingErrorKey struct{}
+// handlingErrorKey is the key of the user value that marks a request while m records it and is the one to
+// handle its error.
+type handlingErrorKey struct{ m *middleware }
 
 func (m *middleware) handle(c fiber.Ctx) error {
-	// The error handler restarted routing: it gets that chain's error itself, and the request is recorded once.
-	if c.Locals(handlingErrorKey{}) != nil {
+	// Routing was restarted. The pass under way records the request, and the error of this chain goes to
+	// whoever restarted it.
+	if c.RequestCtx().UserValue(handlingErrorKey{m}) != nil {
 		return c.Next()
 	}
+	c.RequestCtx().SetUserValue(handlingErrorKey{m}, true)
 
 	// Don't execute middleware if Next returns true
 	if m.Next != nil && m.Next(c) {
@@ -230,7 +236,7 @@ func (m *middleware) handle(c fiber.Ctx) error {
 	fiber.StoreInContext(c, tracerKey, m.tracer)
 
 	// What is recorded of the request is read now: after a timeout, its handler goes on using it.
-	r := request{start: time.Now(), method: c.Method()}
+	r := request{start: time.Now(), method: c.Method(), refusal: refusal}
 	// Handlers get a context canceled when the request ends; outer middleware gets its own back.
 	r.parent = c.Context()
 	base, cancel := context.WithCancel(r.parent)
@@ -287,17 +293,21 @@ func (m *middleware) handle(c fiber.Ctx) error {
 	}
 
 	// serve the request to the next middleware
-	chainErr := c.Next()
-	r.chainErr = chainErr
-	if chainErr != nil {
+	err := c.Next()
+	r.chainErr = err
+	if err != nil {
 		// Not RecordError: it keeps the error's own text, which may alias this request's buffers.
 		if r.span.IsRecording() {
-			r.span.AddEvent(semconv.ExceptionEventName, oteltrace.WithAttributes(exceptionAttributes(chainErr)...))
+			r.span.AddEvent(semconv.ExceptionEventName, oteltrace.WithAttributes(exceptionAttributes(err)...))
 		}
 		// Run the error handler now, as Fiber's logger does, so the recorded status is the one sent.
 		// For a refusal Fiber runs it, and the headers a run here set would go out with that answer.
-		if refusal == 0 {
-			handleError(c, chainErr)
+		if refusal == 0 && timedOutResponse(c) == nil {
+			err = c.App().ErrorHandler(c, err)
+			// The chain it restarted may have timed out: then the response is in use there.
+			if err != nil && timedOutResponse(c) == nil {
+				_ = c.SendStatus(fiber.StatusInternalServerError) //nolint:errcheck // mirrors Fiber's own fallback
+			}
 		}
 	}
 	r.phase = phaseCallbacks
@@ -310,7 +320,6 @@ func (m *middleware) handle(c fiber.Ctx) error {
 	if refusal != 0 && r.timedOut == nil {
 		// Fiber drops what the chain wrote and runs the error handler for the refusal next.
 		r.status, r.responseSizeKnown = refusal, false
-		c.Locals(handlingErrorKey{}, true)
 	}
 
 	// No callback gets c after a timeout: even reading a header writes to the request its handler uses.
@@ -367,32 +376,10 @@ func (m *middleware) handle(c fiber.Ctx) error {
 
 	// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
 	if r.timedOut != nil {
-		if chainErr == nil {
-			// It was in an app run on c.RequestCtx(), which answers its own errors.
-			return fiber.NewError(r.status)
-		}
-		return chainErr
+		// An app run on c.RequestCtx() answers its own errors, and the error handler may keep that of a restart.
+		return cmp.Or[error](err, fiber.NewError(r.status))
 	}
 	return nil
-}
-
-// handleError hands chainErr to the application's error handler, with the request marked meanwhile:
-// a handler that restarts routing gets the restarted chain's error itself.
-func handleError(c fiber.Ctx, chainErr error) {
-	// After a timeout c and its locals belong to the handler still running; App.ErrorHandler skips it as well.
-	if timedOutResponse(c) != nil {
-		return
-	}
-
-	c.Locals(handlingErrorKey{}, true)
-	err := c.App().ErrorHandler(c, chainErr)
-	if timedOutResponse(c) != nil {
-		return // the restarted chain timed out
-	}
-	c.Locals(handlingErrorKey{}, nil)
-	if err != nil {
-		_ = c.SendStatus(fiber.StatusInternalServerError) //nolint:errcheck // mirrors Fiber's own fallback
-	}
 }
 
 // withoutCaller keeps only the extracted baggage: the global tracer ignores WithNewRoot until an
@@ -413,7 +400,8 @@ var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorrep
 // refusalStatus returns 0, or the status Fiber gave a request the server refused while reading it.
 // Fiber runs the Use chain for such a request all the same, with the routes skipped, discards the
 // error and the body the chain produced, and sends its own answer with the headers the chain left.
-// Call it before the chain runs: the chain may overwrite the status.
+// Call it before the chain runs: the chain may overwrite the status. Middleware in front may have
+// done so already, which cannot be told, as Fiber keeps the status nowhere else.
 func refusalStatus(c fiber.Ctx) (status int) {
 	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
 		if key != nil && reflect.TypeOf(key).PkgPath() == replayPackage {
@@ -508,12 +496,16 @@ func (m *middleware) end(c fiber.Ctx, r *request) {
 	}
 
 	ctx := r.ctx
-	// A timed-out handler keeps the context it was given.
+	// A timed-out handler keeps the context it was given, and its user values to itself.
 	if r.timedOut == nil {
 		if r.phase != phaseDone {
 			ctx = c.Context()
 		}
 		c.SetContext(r.parent)
+		// After a refusal Fiber runs the error handler next, and that may restart routing.
+		if r.refusal == 0 {
+			c.RequestCtx().SetUserValue(handlingErrorKey{m}, nil)
+		}
 	}
 	// A body stream is written after return and may watch ctx.Done(), so its context is
 	// left uncanceled - unless the parent is cancelable, where that would leak.

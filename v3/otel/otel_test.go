@@ -457,24 +457,72 @@ func TestErrorHandlerRestartsRouting(t *testing.T) {
 	}
 }
 
-// Only the error handler's own restart belongs to the request: one by middleware in front is traced again.
-func TestRestartAfterHandledErrorIsTraced(t *testing.T) {
+// Each instance records the request once, and the handler that restarted routing gets the error, as would a cache
+// in between. What Next skipped stays skipped.
+func TestHandlerRestartsRouting(t *testing.T) {
 	t.Parallel()
 
-	sr := tracetest.NewSpanRecorder()
-	app := fiber.New()
-	app.Use(func(c fiber.Ctx) error {
-		if err := c.Next(); err != nil || c.Path() == "/again" {
-			return err
-		}
-		c.Path("/again")
-		return c.RestartRouting()
-	}, New(WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr)))))
+	for path, recorded := range map[string]int{"/traced": 1, "/skipped": 0} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
 
-	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/missing", nil))
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
-	assert.Len(t, sr.Ended(), 2)
+			app := fiber.New()
+			recorders := []*tracetest.SpanRecorder{tracetest.NewSpanRecorder(), tracetest.NewSpanRecorder()}
+			for _, sr := range recorders {
+				app.Use(New(
+					WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))),
+					WithNext(func(c fiber.Ctx) bool { return c.Path() == "/skipped" }),
+				))
+			}
+			app.Get(path, func(c fiber.Ctx) error {
+				c.Path("/missing")
+				err := c.RestartRouting()
+				assert.ErrorIs(t, err, fiber.ErrNotFound)
+				return err
+			})
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, path, nil))
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+			for _, sr := range recorders {
+				assert.Len(t, sr.Ended(), recorded)
+			}
+		})
+	}
+}
+
+// A restart by middleware in front comes after the request was recorded, so it is traced again.
+func TestRestartInFrontIsTracedAgain(t *testing.T) {
+	t.Parallel()
+
+	for name, errorHandler := range map[string]fiber.ErrorHandler{
+		"error handled": fiber.DefaultErrorHandler,
+		"error handler panicked": func(c fiber.Ctx, err error) error {
+			if c.Path() == "/missing" {
+				panic(err)
+			}
+			return fiber.DefaultErrorHandler(c, err)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			sr := tracetest.NewSpanRecorder()
+			app := fiber.New(fiber.Config{ErrorHandler: errorHandler})
+			app.Use(func(c fiber.Ctx) error {
+				if err := c.Next(); c.Path() == "/again" {
+					return err
+				}
+				c.Path("/again")
+				return c.RestartRouting()
+			}, recoverer.New(), New(WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr)))))
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/missing", nil))
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+			assert.Len(t, sr.Ended(), 2)
+		})
+	}
 }
 
 // Fiber runs the Use chain for a request it refused to read, and then the error handler, once, for the refusal.
@@ -482,7 +530,7 @@ func TestRefusedRequestIsLeftToFiber(t *testing.T) {
 	t.Parallel()
 
 	fails := func(fiber.Ctx) error { return fiber.ErrForbidden }
-	answers := func(c fiber.Ctx) error { return c.SendStatus(http.StatusServiceUnavailable) }
+	answers := func(c fiber.Ctx) error { return c.SendStatus(http.StatusNoContent) }
 	for name, tc := range map[string]struct {
 		next             fiber.Handler
 		transferEncoding []string
@@ -490,7 +538,7 @@ func TestRefusedRequestIsLeftToFiber(t *testing.T) {
 	}{
 		"chain fails":   {next: fails, refusal: fiber.ErrRequestEntityTooLarge},
 		"chain answers": {next: answers, refusal: fiber.ErrRequestEntityTooLarge},
-		"not recorded":  {next: fails, transferEncoding: []string{"gzip", "chunked"}, refusal: fiber.ErrNotImplemented},
+		"not recorded":  {next: answers, transferEncoding: []string{"gzip", "chunked"}, refusal: fiber.ErrNotImplemented},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -679,12 +727,15 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 	for name, tc := range map[string]struct {
 		// byHand puts the handler in an app run on c.RequestCtx(): timeout.New then abandons that app's Ctx.
 		byHand, underLongerTimeout, panics bool
-		target                             string // "/missing" gets to the handler by a restart of the error handler
-		recorded                           attribute.KeyValue
+		// "/missing" gets to the handler by a restart of the error handler, which may keep the chain's error.
+		target   string
+		keepsErr bool
+		recorded attribute.KeyValue
 	}{
 		"same app":                               {target: "/", recorded: unavailable},
 		"same app, then a panic":                 {target: "/", panics: true, recorded: panicErrorType},
 		"restarted chain":                        {target: "/missing", recorded: unavailable},
+		"restarted chain, error kept":            {target: "/missing", keepsErr: true, recorded: unavailable},
 		"app run by hand":                        {target: "/", byHand: true, recorded: unavailable},
 		"app run by hand under a longer timeout": {target: "/", byHand: true, underLongerTimeout: true, recorded: unavailable},
 	} {
@@ -715,14 +766,19 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 
 			// What the handler finds on its request after the client got its answer.
 			var header string
-			var handlingError any
+			var marked bool
 			var contextErr error
 			answered, done := make(chan struct{}), make(chan struct{})
 			handler := timeout.New(func(c fiber.Ctx) error {
 				defer close(done)
 				c.Request().Header.SetProtocol("HTTP/1.0")
 				<-answered
-				header, handlingError, contextErr = c.Response().Header.String(), c.Locals(handlingErrorKey{}), c.Context().Err()
+				header, contextErr = c.Response().Header.String(), c.Context().Err()
+				c.RequestCtx().VisitUserValuesAll(func(key, value any) {
+					if _, ok := key.(handlingErrorKey); ok {
+						marked = value != nil
+					}
+				})
 				return nil
 			}, timeout.Config{Timeout: 10 * time.Millisecond})
 			if tc.byHand {
@@ -736,7 +792,10 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 
 			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
 				c.Path("/")
-				return c.RestartRouting()
+				if err := c.RestartRouting(); !tc.keepsErr {
+					return err
+				}
+				return nil
 			}})
 			var returned error
 			app.Use(func(c fiber.Ctx) error {
@@ -753,10 +812,12 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 			<-done
-			assert.Error(t, returned, "middleware before us is not kept off the handler's response")
+			var timeoutErr *fiber.Error
+			require.ErrorAs(t, returned, &timeoutErr, "middleware before us is not kept off the handler's response")
+			assert.Equal(t, http.StatusServiceUnavailable, timeoutErr.Code)
 			assert.Contains(t, header, "200 OK")
 			assert.NotContains(t, header, "X-Trace-Id")
-			assert.Equal(t, tc.target == "/missing", handlingError != nil, "the handler's locals were written to")
+			assert.True(t, marked, "the handler's locals were written to")
 			assert.ErrorIs(t, contextErr, context.DeadlineExceeded)
 			assert.Zero(t, calls.Load(), "callbacks that got c")
 

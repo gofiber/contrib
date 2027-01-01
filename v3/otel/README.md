@@ -265,9 +265,10 @@ routes.
 A request fasthttp rejects before routing - a body over `BodyLimit`, oversized
 headers, a read timeout - is answered by Fiber's server error handler, which
 runs the `Use` chain first. This middleware records such a request with no route
-and with the status of the rejection. It does not run the error handler for an
-error of that chain, as Fiber runs it for the rejection. A rejection with a 5xx,
-for a reset connection or an unknown transfer coding, is not recorded.
+and with the status of the rejection. It leaves the error handler to Fiber,
+which runs it for the rejection afterwards, so another status set there is not
+recorded. A rejection with a 5xx, for a reset connection or an unknown transfer
+coding, is not recorded at all.
 
 ### Body sizes
 
@@ -318,10 +319,11 @@ until it ends.
 
 The trace context is injected into the response headers too, by the
 `WithPropagators` propagators unless `WithResponsePropagators` names others.
-Baggage and `tracestate` are left out, because a shared cache would serve one
-client's to the others; only a propagator named for responses sends baggage. To
-expose the trace ID under a header of your own, for instance so a support
-request can quote it:
+Baggage, `tracestate` and anything else a propagator keeps in the context, such
+as B3's debug flag, are left out, because a shared cache would serve one
+client's to the others. Only a propagator named for responses sends these, and
+`tracestate` is never sent. To expose the trace ID under a header of your own,
+for instance so a support request can quote it:
 
 ```go
 app.Use(fiberotel.New(
@@ -337,8 +339,11 @@ The middleware runs the application's error handler on an error returned by
 the handler chain, so that the recorded status is the one the client
 receives, and returns `nil`. It picks the handler Fiber would: a mounted
 sub-app's own `ErrorHandler` for its routes, and a 500 when the error handler
-itself fails. An error handler that calls `c.RestartRouting()` gets the error of
-the restarted chain itself, and the request is still recorded once.
+itself fails.
+
+When the error handler or a handler after this middleware calls
+`c.RestartRouting()`, it gets the error of the restarted chain, and the request
+is recorded once, or not at all if `WithNext` skipped it.
 
 A request Fiber's `timeout` middleware answered is recorded with the response
 that middleware sent, a 503 by default. `c` stays with the handler, which may

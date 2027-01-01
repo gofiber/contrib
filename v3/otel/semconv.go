@@ -442,7 +442,8 @@ func routePattern(c fiber.Ctx) string {
 		return ""
 	}
 
-	// A registered route always carries a handler; the synthetic one does not.
+	// A registered route always carries a handler; the synthetic one does not. After a timeout the handler may
+	// be routing on, and this is the route it moved on to: a pointer to data that does not change.
 	route := c.Route()
 	if route == nil || len(route.Handlers) == 0 {
 		return ""
