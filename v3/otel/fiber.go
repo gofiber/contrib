@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/hex"
+	"errors"
 	"reflect"
 	"sync/atomic"
 	"time"
@@ -304,8 +305,13 @@ func (m *middleware) handle(c fiber.Ctx) error {
 		// For a refusal Fiber runs it, and the headers a run here set would go out with that answer.
 		if refusal == 0 && timedOutResponse(c) == nil {
 			err = c.App().ErrorHandler(c, err)
-			// The chain it restarted may have timed out: then the response is in use there.
-			if err != nil && timedOutResponse(c) == nil {
+			if timedOut := timedOutResponse(c); timedOut != nil {
+				// The chain it restarted has timed out, so the response is in use there. Middleware before
+				// us gets that error, not another one the error handler may return.
+				if fiberErr, ok := errors.AsType[*fiber.Error](err); !ok || fiberErr == nil || fiberErr.Code != timedOut.StatusCode() {
+					err = nil
+				}
+			} else if err != nil {
 				_ = c.SendStatus(fiber.StatusInternalServerError) //nolint:errcheck // mirrors Fiber's own fallback
 			}
 		}
@@ -455,8 +461,8 @@ func (m *middleware) setTraceHeaders(c fiber.Ctx, ctx context.Context, r *reques
 		}
 	}
 
-	// A shared cache serves the headers it stored to other clients. So tracestate is never sent, and
-	// only propagators chosen for responses are given the baggage and whatever else ctx holds.
+	// A shared cache serves the headers it stored to other clients. So no propagator is given the span's
+	// tracestate, and only one chosen for responses the baggage and whatever else ctx holds.
 	spanContext := oteltrace.SpanContextFromContext(ctx).WithTraceState(oteltrace.TraceState{})
 	propagators := m.ResponsePropagators
 	if propagators == nil {

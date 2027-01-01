@@ -186,22 +186,25 @@ func Test_LoggerProvider_SeveritiesAndErrors(t *testing.T) {
 func Test_LongErrorTextIsCut(t *testing.T) {
 	t.Parallel()
 
-	lp := &recordingLoggerProvider{}
-	app, sr := newTracedApp(t, fiber.Config{}, WithLoggerProvider(lp))
 	kept := strings.Repeat("a", 4095)
-	app.Get("/fail", func(fiber.Ctx) error {
-		return errors.New(kept + "é and more") // the limit falls inside the two-byte rune
-	})
-	_, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/fail", nil))
-	require.NoError(t, err)
+	for text, want := range map[string]string{
+		kept + "é and more":           kept,                            // the limit falls inside the two-byte rune
+		strings.Repeat("\xffa", 4096): strings.Repeat("\uFFFDa", 1024), // mending makes it longer
+	} {
+		lp := &recordingLoggerProvider{}
+		app, sr := newTracedApp(t, fiber.Config{}, WithLoggerProvider(lp))
+		app.Get("/fail", func(fiber.Ctx) error { return errors.New(text) })
+		_, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/fail", nil))
+		require.NoError(t, err)
 
-	spans := sr.Ended()
-	require.Len(t, spans, 1)
-	require.Len(t, spans[0].Events(), 1)
-	require.Contains(t, spans[0].Events()[0].Attributes, attribute.String("exception.message", kept+"\uFFFD"))
-	recs := lp.records()
-	require.Len(t, recs, 1)
-	require.Equal(t, kept+"\uFFFD", recs[0].attrs["exception.message"].AsString())
+		spans := sr.Ended()
+		require.Len(t, spans, 1)
+		require.Len(t, spans[0].Events(), 1)
+		require.Contains(t, spans[0].Events()[0].Attributes, attribute.String("exception.message", want))
+		recs := lp.records()
+		require.Len(t, recs, 1)
+		require.Equal(t, want, recs[0].attrs["exception.message"].AsString())
+	}
 }
 
 func Test_LoggerProvider_PanicEmitsErrorRecord(t *testing.T) {

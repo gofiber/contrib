@@ -265,14 +265,23 @@ const maxExceptionMessage = 4096
 
 // exceptionAttributes is RecordError's event for err, its message cut, validated and copied off request buffers.
 func exceptionAttributes(err error) []attribute.KeyValue {
-	message := err.Error()
-	// Cut before it is copied, or the rest would be kept too; validString mends a rune cut in two.
-	message = message[:min(len(message), maxExceptionMessage)]
+	// Cut before it is copied, or the rest would be kept too, and again as validString can make it longer.
+	message := cutMessage(validString(cutMessage(err.Error())))
 
 	return []attribute.KeyValue{
 		semconv.ExceptionType(exceptionType(err)),
-		semconv.ExceptionMessage(utils.CopyString(validString(message))),
+		semconv.ExceptionMessage(utils.CopyString(message)),
 	}
+}
+
+// cutMessage cuts message to maxExceptionMessage, or a little shorter rather than in the middle of a rune.
+func cutMessage(message string) string {
+	end := min(len(message), maxExceptionMessage)
+	for end < len(message) && end > maxExceptionMessage-utf8.UTFMax && !utf8.RuneStart(message[end]) {
+		end--
+	}
+
+	return message[:end]
 }
 
 // exceptionType names err's type as the SDK's RecordError does.

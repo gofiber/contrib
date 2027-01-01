@@ -727,15 +727,16 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 	for name, tc := range map[string]struct {
 		// byHand puts the handler in an app run on c.RequestCtx(): timeout.New then abandons that app's Ctx.
 		byHand, underLongerTimeout, panics bool
-		// "/missing" gets to the handler by a restart of the error handler, which may keep the chain's error.
+		// "/missing" gets to the handler by a restart of the error handler, which may return another error than the chain.
 		target   string
-		keepsErr bool
+		returns  func(chainErr error) error
 		recorded attribute.KeyValue
 	}{
 		"same app":                               {target: "/", recorded: unavailable},
 		"same app, then a panic":                 {target: "/", panics: true, recorded: panicErrorType},
 		"restarted chain":                        {target: "/missing", recorded: unavailable},
-		"restarted chain, error kept":            {target: "/missing", keepsErr: true, recorded: unavailable},
+		"restarted chain, error kept":            {target: "/missing", returns: func(error) error { return nil }, recorded: unavailable},
+		"restarted chain, other error":           {target: "/missing", returns: func(error) error { return fiber.ErrNotFound }, recorded: unavailable},
 		"app run by hand":                        {target: "/", byHand: true, recorded: unavailable},
 		"app run by hand under a longer timeout": {target: "/", byHand: true, underLongerTimeout: true, recorded: unavailable},
 	} {
@@ -792,10 +793,11 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 
 			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
 				c.Path("/")
-				if err := c.RestartRouting(); !tc.keepsErr {
-					return err
+				err := c.RestartRouting()
+				if tc.returns != nil {
+					return tc.returns(err)
 				}
-				return nil
+				return err
 			}})
 			var returned error
 			app.Use(func(c fiber.Ctx) error {
