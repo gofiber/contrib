@@ -480,16 +480,33 @@ func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
 		localsSnap[k] = v
 	})
 
+	// These answer as Fiber's getters do: an empty value counts as missing,
+	// "*" and "+" are the first wildcard and plus parameter, and parameter
+	// names are compared as the app is configured.
 	newLookupFunc := func(m map[string]string) func(string, ...string) string {
 		return func(key string, def ...string) string {
-			if v, ok := m[key]; ok {
+			if v := m[key]; v != "" || len(def) == 0 {
 				return v
 			}
-			if len(def) > 0 {
-				return def[0]
-			}
-			return ""
+			return def[0]
 		}
+	}
+	foldParams := !c.App().Config().CaseSensitive
+	param := newLookupFunc(paramsSnap)
+	kws.Params = func(key string, def ...string) string {
+		if key == "*" || key == "+" {
+			key += "1"
+		}
+		if _, ok := paramsSnap[key]; !ok && foldParams {
+			// Names that differ only in case all hold the value of the first.
+			for name := range paramsSnap {
+				if utils.EqualFold(name, key) {
+					key = name
+					break
+				}
+			}
+		}
+		return param(key, def...)
 	}
 	kws.Locals = func(key any) any {
 		// fasthttp stores []byte keys as strings; a slice cannot key a map.
@@ -498,7 +515,6 @@ func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
 		}
 		return localsSnap[key]
 	}
-	kws.Params = newLookupFunc(paramsSnap)
 	kws.Query = newLookupFunc(queriesSnap)
 	kws.Cookies = newLookupFunc(cookiesSnap)
 	kws.pollCallback = callback

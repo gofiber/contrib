@@ -341,6 +341,55 @@ func TestPollingOpenResolvesRepeatedNamesLikeFiber(t *testing.T) {
 	require.Equal(t, seen["blank"], kws.Cookies("blank"))
 }
 
+// Middleware checks a value it got from Fiber, so listeners must get the same.
+func TestPollingGettersAnswerLikeFiber(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	type get = func(key string, defaultValue ...string) string
+	type getters struct{ params, query, cookies get }
+	for _, tc := range []struct {
+		name, route, target string
+		caseSensitive       bool
+		read                func(getters) []string
+		want                []string
+	}{
+		{name: "wildcard and case", route: "/:roomID/*", target: "/lobby/a/b?x=1", read: func(g getters) []string {
+			return []string{g.params("*"), g.params("*1"), g.params("roomid"), g.params("*2", "none")}
+		}, want: []string{"a/b", "a/b", "lobby", "none"}},
+		{name: "plus", route: "/+", target: "/a/b?x=1", read: func(g getters) []string {
+			return []string{g.params("+")}
+		}, want: []string{"a/b"}},
+		{name: "case sensitive", route: "/:roomID", target: "/lobby?x=1", caseSensitive: true, read: func(g getters) []string {
+			return []string{g.params("roomID"), g.params("roomid", "none")}
+		}, want: []string{"lobby", "none"}},
+		{name: "empty values", route: "/:room?", target: "/?q=&q=later", read: func(g getters) []string {
+			return []string{g.params("room", "P"), g.query("q", "Q"), g.cookies("c", "C"), g.query("q")}
+		}, want: []string{"P", "Q", "C", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seen []string
+			app := fiber.New(fiber.Config{CaseSensitive: tc.caseSensitive})
+			app.Get(tc.route, func(c fiber.Ctx) error {
+				seen = tc.read(getters{c.Params, c.Query, c.Cookies})
+				for i := range seen {
+					seen[i] = utils.CopyString(seen[i])
+				}
+				return c.Next()
+			}, New(func(*Websocket) {}))
+			req, err := http.NewRequest(http.MethodGet, tc.target+"&EIO=4&transport=polling", nil)
+			require.NoError(t, err)
+			req.Header.Set(fiber.HeaderCookie, "c=; c=later")
+			kws := pollOpenSession(t, app, req)
+
+			require.Equal(t, tc.want, seen)
+			require.Equal(t, tc.want, tc.read(getters{kws.Params, kws.Query, kws.Cookies}))
+		})
+	}
+}
+
 // TestPollingOpenHandshake verifies the GET-with-no-sid path returns a
 // well-formed OPEN packet with the configured timing fields and an
 // empty upgrades array (polling-to-WS upgrade is not yet implemented).
