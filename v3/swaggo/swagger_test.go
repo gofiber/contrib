@@ -401,6 +401,7 @@ func Test_Swagger_Escaped_Last_Segment(t *testing.T) {
 		"/uploads/mallory/..%2f..%2fswag%2f%2findex.html": fiber.StatusNotFound,
 		"/swag%2Findex.html":                              fiber.StatusNotFound,
 		"/swag/index%2Ehtml":                              fiber.StatusNotFound,
+		"/swag/%FF/swagger-ui.css":                        fiber.StatusNotFound,
 		"/swag/index.html":                                fiber.StatusOK,
 		"/swag/swagger-ui-bundle.js":                      fiber.StatusOK,
 		"/swag/..%2Fswag/index.html":                      fiber.StatusOK,

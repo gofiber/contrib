@@ -85,7 +85,8 @@ func New(config ...Config) fiber.Handler {
 
 			file, err := swaggerFiles.FS.Open(filePath)
 			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) {
+				// A name that is not valid UTF-8 is reported as invalid.
+				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid) {
 					return fiber.ErrNotFound
 				}
 				return err
