@@ -1,6 +1,7 @@
 package jwtware_test
 
 import (
+	"context"
 	"encoding/hex"
 	"io"
 	"net/http"
@@ -1192,4 +1193,58 @@ func TestRejectionLeavesTimedOutResponseAlone(t *testing.T) {
 
 	close(answered)
 	require.Empty(t, <-seen)
+}
+
+// TestTimeoutInAppRunByHand covers an app run with Handler() on the same
+// RequestCtx: a timeout in it abandons its own Ctx, not the one jwt has, while
+// the handler goes on with the response and the context of both.
+func TestTimeoutInAppRunByHand(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		target, authorization string
+		status                int
+	}{
+		"token in the URL":        {target: "/?token=" + hamac[0].Token, status: fiber.StatusOK},
+		"token in a header":       {target: "/", authorization: "Bearer " + hamac[0].Token, status: fiber.StatusOK},
+		"resumed after a refusal": {target: "/", status: fiber.StatusUnauthorized},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			wrote := make(chan struct{})
+			answered := make(chan struct{})
+			seen := make(chan []any, 1)
+
+			inner := fiber.New()
+			inner.Get("/", timeout.New(func(c fiber.Ctx) error {
+				c.Status(test.status).Set(fiber.HeaderCacheControl, "public")
+				close(wrote)
+				<-answered
+				seen <- []any{c.GetRespHeader(fiber.HeaderCacheControl), c.GetRespHeader(fiber.HeaderWWWAuthenticate), c.Context().Err()}
+				return nil
+			}, timeout.Config{Timeout: 20 * time.Millisecond}))
+
+			app := fiber.New(fiber.Config{PassLocalsToContext: true})
+			app.Use(jwtware.New(jwtware.Config{
+				SigningKey:   jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
+				Extractor:    extractors.Chain(extractors.FromAuthHeader("Bearer"), extractors.FromQuery("token")),
+				ErrorHandler: func(c fiber.Ctx, _ error) error { return c.Next() },
+			}))
+			app.Use(func(c fiber.Ctx) error {
+				inner.Handler()(c.RequestCtx())
+				<-wrote
+				return nil
+			})
+
+			req := httptest.NewRequest(http.MethodGet, test.target, nil)
+			req.Header.Set(fiber.HeaderAuthorization, test.authorization)
+			resp, err := app.Test(req)
+			require.NoError(t, err)
+			require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+
+			close(answered)
+			require.Equal(t, []any{"public", "", context.DeadlineExceeded}, <-seen)
+		})
+	}
 }

@@ -109,10 +109,7 @@ func New(config ...Config) fiber.Handler {
 		// Store user information from token into context.
 		fiber.StoreInContext(c, tokenKey, token)
 
-		if urlCarriesCredential(c, urlKeys) {
-			return keepPrivate(c, successHandler)
-		}
-		return successHandler(c)
+		return keepPrivate(c, urlKeys, successHandler)
 	}
 }
 
@@ -211,8 +208,8 @@ func walkExtractor(e *extractors.Extractor, visit func(*extractors.Extractor) bo
 	return walk(e)
 }
 
-// keepPrivate keeps the response to a request whose URL carries a token out of
-// shared caches, as RFC 6750 Section 2.3 asks of a resource server.
+// keepPrivate runs next and keeps the response to a request whose URL carries a
+// token out of shared caches, as RFC 6750 Section 2.3 asks of a resource server.
 //
 // The directive goes on twice. Once before the handler runs, because a cache
 // registered after this middleware reads the response and decides whether to
@@ -228,12 +225,15 @@ func walkExtractor(e *extractors.Extractor, visit func(*extractors.Extractor) bo
 // middleware would not help: it would then answer before any of this runs, so a
 // hit would skip authentication altogether. The README says to keep the cache
 // inside and key it on whatever identifies the user.
-func keepPrivate(c fiber.Ctx, next fiber.Handler) error {
-	setPrivate(c)
+func keepPrivate(c fiber.Ctx, urlKeys []urlParam, next fiber.Handler) error {
+	inURL := urlCarriesCredential(c, urlKeys)
+	if inURL {
+		setPrivate(c)
+	}
 
 	err := next(c)
 
-	if timedOut(c) {
+	if timedOut(c) || !inURL {
 		return err
 	}
 
@@ -248,10 +248,16 @@ func keepPrivate(c fiber.Ctx, next fiber.Handler) error {
 	return err
 }
 
-// timedOut reports whether timeout.New answered with a response of its own; c's is still the handler's.
+// timedOut reports whether a timeout answered the request with a response of its
+// own; c's is still the handler's. In an app run by hand with Handler() a timeout
+// abandons only the Ctx of that app, so c is abandoned here: Fiber would take the
+// context away from the handler when it releases c.
 func timedOut(c fiber.Ctx) bool {
-	// IsAbandoned goes first: its atomic load orders the read after the timeout middleware's write.
-	return c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil
+	if c.RequestCtx().LastTimeoutErrorResponse() == nil {
+		return false
+	}
+	c.Abandon()
+	return true
 }
 
 // setPrivate merges the directive into whatever policy the response carries.
