@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -655,6 +656,8 @@ func defaultErrorHandler(_ fiber.Ctx, mwErr MiddlewareError) error {
 }
 
 func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*types.Interruption, error) {
+	st, exposed := tx.(plugintypes.TransactionState)
+
 	client, cport := splitRemoteAddr(req.RemoteAddr)
 	// An address without a port, such as that of a unix socket, leaves both unset, as in Coraza's connector.
 	server, port, _ := net.SplitHostPort(c.LocalAddr().String())
@@ -670,7 +673,7 @@ func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*type
 		}
 	}
 	// Coraza keeps the quotes around a cookie value, which handlers do not get: show the rules both.
-	if st, ok := tx.(plugintypes.TransactionState); ok {
+	if exposed {
 		cookies := st.Variables().RequestCookies()
 		for _, cookie := range cookies.FindAll() {
 			if v := cookie.Value(); len(v) > 1 && v[0] == '"' && v[len(v)-1] == '"' {
@@ -700,20 +703,18 @@ func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*type
 
 		// No cut at BodyLimit: a re-serialized form can be longer than what was received.
 		body := io.Reader(req.Body)
-		var st plugintypes.TransactionState
 		wantBody := 0
 		contentType := req.Header.Get(fiber.HeaderContentType)
 		if c.IsMultipart() || corazaReadsMultipart(contentType) {
-			form, err := multipartFormBody(c, contentType, body)
+			if !exposed {
+				return nil, fmt.Errorf("%w: transaction does not expose its variables", errMultipartForm)
+			}
+			form, err := multipartFormBody(c, st.Variables(), contentType, body)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", errMultipartForm, err)
 			}
 			body = form
 			wantBody = form.Len()
-			var ok bool
-			if st, ok = tx.(plugintypes.TransactionState); !ok {
-				return nil, fmt.Errorf("%w: transaction does not expose its body processor", errMultipartForm)
-			}
 			// A forced RAW or URLENCODED processor inspects bytes: give it the form handlers parse,
 			// first so raw bytes cannot spend the argument limit, then the body raw readers get.
 			if !strings.EqualFold(st.Variables().RequestBodyProcessor().Get(), "MULTIPART") {
@@ -740,7 +741,51 @@ func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*type
 		}
 	}
 
-	return tx.ProcessRequestBody()
+	it, err := tx.ProcessRequestBody()
+	if it != nil || err != nil || !exposed {
+		return it, err
+	}
+	return nil, checkPartsRead(c, tx, st)
+}
+
+// checkPartsRead returns an error if Coraza stopped reading a multipart body early, or read one of the files
+// handlers get as a field or under another name: rules on FILES were not shown it.
+func checkPartsRead(c fiber.Ctx, tx types.Transaction, st plugintypes.TransactionState) error {
+	vars := st.Variables()
+	// ProcessPartial can cut a body inside a part, and its rest goes uninspected anyway.
+	if !strings.EqualFold(vars.RequestBodyProcessor().Get(), "MULTIPART") || vars.InboundDataError().Get() == "1" {
+		return nil
+	}
+
+	files, missed := 0, false
+	if form, err := c.MultipartForm(); err == nil { // parsed already, unless the type is another one
+		for name, parts := range form.File {
+			files += len(parts)
+			seen := vars.Files().Get(name)
+			for _, fh := range parts {
+				missed = missed || !slices.Contains(seen, fh.Filename)
+			}
+		}
+	}
+	var err error
+	switch failed := vars.RequestBodyProcessorError().Get() == "1"; {
+	case failed && files > 0:
+		// multipartFormBody checked the parts, so this is a file Coraza could not store.
+		err = errors.New(vars.RequestBodyProcessorErrorMsg().Get())
+	case failed:
+		err = fmt.Errorf("%w: %s", errMultipartForm, vars.RequestBodyProcessorErrorMsg().Get())
+	case missed || len(vars.FilesNames().FindAll()) < files:
+		err = fmt.Errorf("%w: form has a file Coraza reads differently", errMultipartForm)
+	default:
+		return nil
+	}
+
+	// Interrupt leaves DetectionOnly unblocked.
+	st.Interrupt(&types.Interruption{Action: "deny", Status: http.StatusBadRequest})
+	if !tx.IsInterrupted() {
+		return nil
+	}
+	return err
 }
 
 // decodeRequestBody undoes the Content-Encoding in place so Coraza and all readers see the same
@@ -829,8 +874,9 @@ func hasControl(s string) bool {
 }
 
 // multipartFormBody writes the form the handlers read under the boundary Coraza
-// reads, so Coraza inspects exactly the parts the handlers see.
-func multipartFormBody(c fiber.Ctx, contentType string, body io.Reader) (*bytes.Buffer, error) {
+// reads, so Coraza inspects exactly the parts the handlers see. It adds to vars
+// each filename that handlers read without its directories.
+func multipartFormBody(c fiber.Ctx, vars plugintypes.TransactionVariables, contentType string, body io.Reader) (*bytes.Buffer, error) {
 	// First, so ReadForm's part and header limits bound the walk below, and so the check,
 	// Coraza and the handlers use the same boundary.
 	form, err := c.MultipartForm()
@@ -865,14 +911,26 @@ func multipartFormBody(c fiber.Ctx, contentType string, body io.Reader) (*bytes.
 		if hasControl(name) {
 			return nil, errors.New("form has a field name with control characters")
 		}
-		// Handlers read a filename without trailing separators; Coraza's FILES keeps them.
 		for _, fh := range files {
+			for key := range fh.Header {
+				if strings.Contains(key, " ") { // Coraza would stop reading there
+					return nil, errors.New("form has a part header name with a space")
+				}
+			}
 			_, params, err := mime.ParseMediaType(fh.Header.Get(fiber.HeaderContentDisposition))
 			if err != nil {
 				return nil, err
 			}
-			if !strings.HasSuffix(params["filename"], fh.Filename) {
+			// Handlers read a filename without trailing separators and without directories; Coraza's FILES
+			// keeps both.
+			sent := params["filename"]
+			if !strings.HasSuffix(sent, fh.Filename) {
 				return nil, errors.New("form has a filename handlers read shortened")
+			}
+			if sent != fh.Filename {
+				vars.Files().Add(name, fh.Filename)
+				vars.FilesSizes().Add(name, strconv.FormatInt(fh.Size, 10)) // paired with FILES in the audit log
+				vars.MultipartFilename().Add(name, fh.Filename)
 			}
 		}
 	}

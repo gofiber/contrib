@@ -853,7 +853,9 @@ func TestEngineMiddlewareRefusesMultipartFormsHandlersCouldReadDifferently(t *te
 SecRequestBodyAccess On
 SecRule ARGS_POST "@contains ../" "id:1001,phase:2,deny,status:403"
 SecRule ARGS_NAMES "@rx [\r\n]" "id:1002,phase:2,deny,status:403"
-SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"`
+SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"
+SecRule FILES "@streq .env" "id:1004,phase:2,deny,status:403"
+SecRule MULTIPART_FILENAME "@streq .netrc" "id:1005,phase:2,deny,status:403"`
 
 	engine, err := newTestEngineWithRules(t, uploadRules)
 	if err != nil {
@@ -917,6 +919,9 @@ SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"`
 	// The writer doubles each backslash, so this 8 MB header grows past the 10 MB a part header may have.
 	grownName := withPart(`Content-Disposition: form-data; name="` + strings.Repeat(`\a`, 4<<20) + `"`)
 	shortenedFilename := named + "--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shell.php/\"\r\n\r\n<?php ?>\r\n--A--\r\n"
+	file := func(header string) string {
+		return named + "--A\r\nContent-Disposition: form-data; name=\"folder\"; " + header + "\r\n\r\npictures\r\n--A--\r\n"
+	}
 
 	for _, tc := range []struct {
 		name, contentType, body string
@@ -937,6 +942,14 @@ SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"`
 		{"field name the writer grows past the header limit", "multipart/form-data; boundary=A", grownName, false, http.StatusBadRequest},
 		{"filename handlers read shortened", "multipart/form-data; boundary=A", shortenedFilename, false, http.StatusBadRequest},
 		{"pre-parsed filename handlers read shortened", "multipart/form-data; boundary=A", shortenedFilename, true, http.StatusBadRequest},
+		{"denied filename behind a directory", "multipart/form-data; boundary=A", file(`filename="dir/.env"`), false, http.StatusForbidden},
+		{"denied MULTIPART_FILENAME behind a directory", "multipart/form-data; boundary=A", file(`filename="a.txt"; filename*=utf-8''dir%2F.netrc`), true, http.StatusForbidden},
+		{"filename* without filename", "multipart/form-data; boundary=A", file("filename*=utf-8''shell.php"), false, http.StatusBadRequest},
+		{"filename* without filename next to a file of that name", "multipart/form-data; boundary=A", strings.Replace(file(`filename="cat.png"`), "--A--", "--A\r\nContent-Disposition: form-data; name=\"folder\"; filename*=utf-8''cat.png\r\n\r\nx\r\n--A--", 1), true, http.StatusBadRequest},
+		{"filename* only handlers unescape", "multipart/form-data; boundary=A", file(`filename="cat.png"; filename*="utf-8''a\=b"`), false, http.StatusBadRequest},
+		{"space in a file part header name", "multipart/form-data; boundary=A", file("filename=\"shell.php\"\r\nX Note: a"), false, http.StatusBadRequest},
+		{"space in a part header name of multipart/mixed", "multipart/mixed; boundary=A", file("filename=\"shell.php\"\r\nX Note: a"), false, http.StatusBadRequest},
+		{"control: multipart/mixed", "multipart/mixed; boundary=A", file(`filename="cat.png"`), false, http.StatusOK},
 		{"control: filename with a directory", "multipart/form-data; boundary=A", named + "--A\r\nContent-Disposition: form-data; name=\"folder\"; filename=\"dir/sub/cat.png\"\r\n\r\npictures\r\n--A--\r\n", false, http.StatusOK},
 		{"base64 field part", "multipart/form-data; boundary=A", named + "--A\r\nContent-Disposition: form-data; name=\"folder\"\r\nContent-Transfer-Encoding: base64\r\n\r\nLi4vLi4vZXRj\r\n--A--\r\n", false, http.StatusBadRequest},
 		{"base64 field part after 8bit", "multipart/form-data; boundary=A", named + "--A\r\nContent-Disposition: form-data; name=\"folder\"\r\nContent-Transfer-Encoding: 8bit\r\nContent-Transfer-Encoding: base64\r\n\r\nLi4vLi4vZXRj\r\n--A--\r\n", false, http.StatusBadRequest},
@@ -1033,6 +1046,30 @@ SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"`
 			t.Fatalf("expected the handler to read the form, got %d with body %q", resp.StatusCode, got)
 		}
 	})
+}
+
+func TestEngineMiddlewareRefusesUploadsCorazaFailsToRead(t *testing.T) {
+	for mode, want := range map[string]int{"On": http.StatusInternalServerError, "DetectionOnly": http.StatusOK} {
+		uploads := filepath.Join(t.TempDir(), "uploads")
+		if err := os.Mkdir(uploads, 0o700); err != nil {
+			t.Fatalf("failed to create the upload directory: %v", err)
+		}
+		engine, err := newTestEngineWithRules(t, "SecRuleEngine "+mode+"\nSecRequestBodyAccess On\nSecUploadDir "+uploads)
+		if err != nil {
+			t.Fatalf("failed to create engine: %v", err)
+		}
+		if err := os.Remove(uploads); err != nil {
+			t.Fatalf("failed to remove the upload directory: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(benchBodyMultipart))
+		req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=A")
+		resp := performRequest(t, newInstanceApp(engine, MiddlewareConfig{}), req)
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("%s: expected status %d, got %d", mode, want, resp.StatusCode)
+		}
+	}
 }
 
 func TestEngineMiddlewareGivesForcedURLENCODEDTheFormArgumentsFirst(t *testing.T) {
