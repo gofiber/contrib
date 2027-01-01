@@ -141,7 +141,7 @@ func newHandler(cfg *Config) fiber.Handler {
 var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
 
 // refused reports whether the server refused this request while reading it. Fiber runs the Use
-// chain once more for such a request, with the routes skipped, discards the error and the body
+// chain for such a request all the same, with the routes skipped, discards the error and the body
 // the chain produced, and sends its own answer with the headers the chain left.
 func refused(c fiber.Ctx) (marked bool) {
 	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
