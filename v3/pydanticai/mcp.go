@@ -1,14 +1,12 @@
 package pydanticai
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -20,7 +18,6 @@ import (
 
 	ai "github.com/Kludex/pydantic-ai-go/ai"
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/utils/v2"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -170,65 +167,79 @@ func MCP[Deps, Output any](agent *ai.Agent[Deps, Output], config ...MCPConfig[De
 			return err
 		}
 		// With StreamRequestBody the body is still on the connection and the BodyLimit of the
-		// app does not apply, while the adaptor reads all of it before the SDK checks its
-		// limit: read what the SDK accepts, and no more. The size is checked first, also for
-		// a buffered body that a larger BodyLimit let in, so a large batch gets 413 too.
-		if _, err = limits.read(c); err != nil {
+		// app does not apply: read what the SDK accepts, and no more. The size is checked
+		// first, also for a buffered body that a larger BodyLimit let in, so a large batch
+		// gets 413 too.
+		body, err := limits.read(c)
+		if err != nil {
 			return err
 		}
 		// A request that a middleware gave up on, also while its body arrived, is never
-		// answered, so run nothing.
-		if err = context.Cause(c.Context()); err != nil {
+		// answered, so run nothing. The tool looks again once the SDK decoded the message.
+		request := c.Context()
+		if err = context.Cause(request); err != nil {
 			return newError(err)
 		}
-
-		shutdown := shutdownSignal(c, cfg.CancelOnShutdown)
-
-		// Tools get the values of the request context, not its cancellation or the pooled
-		// RequestCtx: fasthttp closes it on shutdown, which the SDK takes for a client
-		// that left. CancelOnShutdown stops runs instead.
-		values := context.WithoutCancel(c.Context())
+		// The protocol versions that allow a batch (2025-03-26 and before, also a request
+		// without Mcp-Protocol-Version) would start all of its calls at once, behind the one
+		// request that a limiter in front of the route counts.
+		if bytes.HasPrefix(bytes.TrimLeft(body, " \t\r\n"), []byte("[")) {
+			return fiber.NewError(fiber.StatusBadRequest, "JSON-RPC batching is not supported")
+		}
 
 		server := mcpsdk.NewServer(implementation, serverOptions)
-		mcpsdk.AddTool(server, tool, mcpTool(agent, cfg, deps, options, shutdown))
-		handler := mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return server }, httpOptions)
-		return adaptor.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if rejectBatch(w, r) {
-				return
-			}
-			handler.ServeHTTP(w, r.WithContext(values))
-		}))(c)
+		mcpsdk.AddTool(server, tool, mcpTool(request, agent, cfg, deps, options, shutdownSignal(c, cfg.CancelOnShutdown)))
+		return serveMCP(c, mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return server }, httpOptions), body)
 	}
 }
 
-// rejectBatch answers a JSON-RPC batch, a body that is an array, with 400. The
-// protocol versions that allow a batch (2025-03-26 and before, also a request
-// without Mcp-Protocol-Version) would start all of its calls at once, behind the
-// one request that a limiter in front of the route counts. It reports whether it
-// answered. It consumes only the whitespace before the first byte, which JSON
-// ignores. The handler has checked the size of the body before.
-func rejectBatch(w http.ResponseWriter, r *http.Request) bool {
-	// Buffered: a body of blank space would otherwise cost one Read per byte.
-	buffered := bufio.NewReaderSize(r.Body, 512)
-	r.Body = struct {
-		io.Reader
-		io.Closer
-	}{buffered, r.Body}
-	for {
-		first, err := buffered.ReadByte()
-		if err != nil { // empty or blank: the handler of the SDK answers it
-			return false
-		}
-		switch first {
-		case ' ', '\t', '\n', '\r':
-			continue
-		case '[':
-			http.Error(w, "JSON-RPC batching is not supported", http.StatusBadRequest)
-			return true
-		}
-		_ = buffered.UnreadByte()
-		return false
+// serveMCP answers c with the response of handler to the message in body. Not through
+// the adaptor of Fiber: for as long as handler runs, that one writes the routed path
+// over the request line, and what Deps read from c can point into it. The SDK does not
+// look at the URL.
+func serveMCP(c fiber.Ctx, handler http.Handler, body []byte) (err error) {
+	defer recoverPanic(func(error) { err = errPanicked })
+
+	// Tools get the values of the request context, not its cancellation or the pooled
+	// RequestCtx: fasthttp closes it on shutdown, which the SDK takes for a client that
+	// left. CancelOnShutdown stops runs instead. As under net/http, the context ends when
+	// handler returns: goroutines of the SDK wait for that.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(c.Context()))
+	defer cancel()
+
+	request, err := http.NewRequestWithContext(ctx, c.Method(), "/", bytes.NewReader(body))
+	if err != nil {
+		return err
 	}
+	request.Host = string(c.RequestCtx().Host())
+	for name, value := range c.Request().Header.All() {
+		request.Header.Add(string(name), string(value))
+	}
+	response := &mcpResponse{header: make(http.Header)}
+	handler.ServeHTTP(response, request)
+	for name, values := range response.header {
+		for _, value := range values {
+			c.Response().Header.Add(name, value)
+		}
+	}
+	return c.Status(cmp.Or(response.status, fiber.StatusOK)).Send(response.body.Bytes())
+}
+
+// mcpResponse holds the response of the SDK until it is complete.
+type mcpResponse struct {
+	header http.Header
+	body   bytes.Buffer
+	status int
+}
+
+func (r *mcpResponse) Header() http.Header { return r.header }
+
+// WriteHeader keeps the first status, as net/http does.
+func (r *mcpResponse) WriteHeader(status int) { r.status = cmp.Or(r.status, status) }
+
+func (r *mcpResponse) Write(p []byte) (int, error) {
+	r.WriteHeader(fiber.StatusOK)
+	return r.body.Write(p)
 }
 
 // mcpOrigins returns the allowed origins as browsers send them (lower case, no
@@ -275,8 +286,10 @@ func mcpOriginAllowed(allowed []string, origin string) bool {
 }
 
 // mcpTool returns the handler of the tool, which recovers its own panics: nothing
-// else does on this goroutine.
+// else does on this goroutine. It starts no run once request, the context of the
+// request, has ended.
 func mcpTool[Deps, Output any](
+	request context.Context,
 	agent *ai.Agent[Deps, Output], cfg MCPConfig[Deps], deps Deps, options []ai.RunOption, shutdown <-chan struct{},
 ) mcpsdk.ToolHandlerFor[mcpAskInput, any] {
 	return func(ctx context.Context, _ *mcpsdk.CallToolRequest, in mcpAskInput) (result *mcpsdk.CallToolResult, out any, err error) {
@@ -286,6 +299,9 @@ func mcpTool[Deps, Output any](
 
 		if utils.TrimSpace(in.Question) == "" {
 			return nil, nil, errors.New("the question must not be empty")
+		}
+		if cause := context.Cause(request); cause != nil {
+			return nil, nil, cfg.failure(cause)
 		}
 		run, runErr := runSupervised(ctx, agent, in.Question, options, supervision[Deps]{
 			Deps:     deps,
