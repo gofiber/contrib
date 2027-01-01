@@ -1032,6 +1032,7 @@ func TestCachedSnapshotLimitsWaitForHangingStore(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(time.Minute) // Lets a refresh end that a failed test leaves behind.
 		u := newSnapshotUptime(newSnapshotStore())
 		store := &contextStore{Store: u.store}
 		u.store = store
@@ -1041,13 +1042,14 @@ func TestCachedSnapshotLimitsWaitForHangingStore(t *testing.T) {
 		store.hangs.Store(true)
 		time.Sleep(u.snapshotTTL)
 		started := time.Now()
-		ask := func(ctx context.Context, answeredAfter time.Duration, storage string) {
+		ask := func(ctx context.Context, answeredAfter time.Duration, storage string) Snapshot {
 			t.Helper()
 			stale, err := u.cachedSnapshot(ctx)
 			requireNoError(t, err)
 			requireEqual(t, first.GeneratedAt, stale.GeneratedAt)
 			requireEqual(t, answeredAfter, time.Since(started))
 			requireEqual(t, storage, stale.Storage.Status)
+			return stale
 		}
 		short, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -1065,7 +1067,9 @@ func TestCachedSnapshotLimitsWaitForHangingStore(t *testing.T) {
 		for range snapshotMaxWaiting {
 			requireEqual(t, snapshotRefreshWait, <-answers)
 		}
-		ask(context.Background(), snapshotRefreshWait, "degraded")
+		time.Sleep(time.Second)
+		late := ask(context.Background(), snapshotRefreshWait+time.Second, "degraded")
+		requireEqual(t, snapshotRefreshWait, late.Storage.LastErrorAt.Sub(started))
 
 		// The refresh ends by itself, so a store that works again is used again.
 		store.hangs.Store(false)
@@ -1073,6 +1077,39 @@ func TestCachedSnapshotLimitsWaitForHangingStore(t *testing.T) {
 		next, err := u.cachedSnapshot(context.Background())
 		requireNoError(t, err)
 		requireEqual(t, true, next.GeneratedAt.After(first.GeneratedAt))
+	})
+}
+
+// The application may close its store as soon as the shutdown is over.
+func TestCloseEndsSnapshotRefresh(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(time.Minute) // Lets a refresh end that a failed test leaves behind.
+		store := &contextStore{Store: newSnapshotStore()}
+		u, err := newWithStore(normalizedTestConfig(t, Config{ServiceID: "worker", SampleInterval: time.Hour}), store, time.Now())
+		requireNoError(t, err)
+		first, err := u.cachedSnapshot(context.Background())
+		requireNoError(t, err)
+
+		store.hangs.Store(true)
+		time.Sleep(u.snapshotTTL)
+		ended, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = u.cachedSnapshot(ended) // Leaves the refresh behind.
+		requireNoError(t, err)
+		synctest.Wait()
+		started := time.Now()
+		requireNoError(t, u.close())
+		requireEqual(t, 2, store.returned.Load())
+		requireEqual(t, true, time.Since(started) < time.Second)
+
+		// Requests that are still open get the last snapshot.
+		last, err := u.cachedSnapshot(context.Background())
+		requireNoError(t, err)
+		requireEqual(t, first.GeneratedAt, last.GeneratedAt)
+		requireEqual(t, "ok", last.Storage.Status)
+		requireEqual(t, 2, store.calls.Load())
 	})
 }
 
@@ -2198,6 +2235,7 @@ func newSnapshotUptimeWithConfig(store *snapshotStore, config Config) *runtime {
 	return &runtime{
 		config: cfg,
 		store:  store,
+		ctx:    context.Background(),
 	}
 }
 
@@ -2238,12 +2276,16 @@ func (s *slowListStore) ListServices(ctx context.Context) ([]storage.Service, er
 // contextStore fails when the context of a call has ended, as a Redis client does.
 type contextStore struct {
 	storage.Store
-	hangs atomic.Bool
+	hangs           atomic.Bool
+	calls, returned atomic.Int32
 }
 
 func (s *contextStore) ListServices(ctx context.Context) ([]storage.Service, error) {
+	s.calls.Add(1)
+	defer s.returned.Add(1)
 	if s.hangs.Load() {
 		<-ctx.Done()
+		time.Sleep(time.Millisecond)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

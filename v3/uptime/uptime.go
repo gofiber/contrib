@@ -62,6 +62,7 @@ type runtime struct {
 	snapshotErr      error
 	snapshotRefresh  context.Context // the refresh in flight; ends when requests stop waiting for it
 	snapshotWaiting  int
+	refreshes        sync.WaitGroup // lets close wait for the refresh in flight
 }
 
 type recordTarget struct {
@@ -346,7 +347,10 @@ func (u *runtime) close() error {
 	var err error
 	u.closeOnce.Do(func() {
 		if u.cancel != nil {
-			u.cancel()
+			u.snapshotMu.Lock()
+			u.cancel() // Under the lock, so that no refresh starts after it.
+			u.snapshotMu.Unlock()
+			u.refreshes.Wait()
 			if u.done != nil {
 				<-u.done
 			}

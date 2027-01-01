@@ -130,8 +130,9 @@ func (u *runtime) cachedSnapshot(ctx context.Context) (Snapshot, error) {
 	u.snapshotMu.Lock()
 	defer u.snapshotMu.Unlock()
 
-	late := false
-	if time.Since(u.snapshotCachedAt) >= u.snapshotTTL {
+	var lateSince time.Time
+	// Once the shutdown has begun, the last snapshot has to do.
+	if time.Since(u.snapshotCachedAt) >= u.snapshotTTL && u.ctx.Err() == nil {
 		refresh := u.snapshotRefresh
 		if refresh == nil {
 			refresh = u.startSnapshotRefresh()
@@ -147,29 +148,31 @@ func (u *runtime) cachedSnapshot(ctx context.Context) (Snapshot, error) {
 			u.snapshotWaiting--
 		}
 		// Only the store makes a refresh late, never a request that could not wait.
-		late = u.snapshotRefresh == refresh && refresh.Err() != nil
+		if u.snapshotRefresh == refresh && refresh.Err() != nil {
+			lateSince, _ = refresh.Deadline()
+		}
 	}
 
 	if !u.snapshotHasCache {
 		return Snapshot{}, cmp.Or(u.snapshotErr, errSnapshotPending)
 	}
 	snapshot := cloneSnapshot(u.snapshotCache)
-	if late {
-		markSnapshotRefreshError(&snapshot, errSnapshotPending, time.Now())
+	if !lateSince.IsZero() {
+		markSnapshotRefreshError(&snapshot, errSnapshotPending, lateSince)
 	}
 	return snapshot, nil
 }
 
-// startSnapshotRefresh runs one refresh on a context of its own, because its
-// outcome is shared by requests that outlive the one that starts it. The context
-// it returns ends with the refresh, or earlier when requests have waited long
-// enough. The caller holds snapshotMu.
+// startSnapshotRefresh runs one refresh apart from the request that starts it,
+// because requests that outlive that one share its outcome. The context it returns
+// ends with the refresh, or earlier when requests have waited long enough. The
+// caller holds snapshotMu and has checked that the shutdown has not begun.
 func (u *runtime) startSnapshotRefresh() context.Context {
 	waiting, release := context.WithTimeout(context.Background(), snapshotRefreshWait)
 	u.snapshotRefresh = waiting
-	go func() {
+	u.refreshes.Go(func() {
 		defer release()
-		ctx, cancel := context.WithTimeout(context.Background(), snapshotRefreshTimeout)
+		ctx, cancel := context.WithTimeout(u.ctx, snapshotRefreshTimeout)
 		defer cancel()
 
 		snapshot, err := Snapshot{}, errors.New("status refresh did not return normally")
@@ -180,10 +183,13 @@ func (u *runtime) startSnapshotRefresh() context.Context {
 			u.snapshotMu.Lock()
 			defer u.snapshotMu.Unlock()
 			u.snapshotRefresh = nil
-			u.holdSnapshot(snapshot, err)
+			// A failure during the shutdown says nothing about the store.
+			if err == nil || u.ctx.Err() == nil {
+				u.holdSnapshot(snapshot, err)
+			}
 		}()
 		snapshot, err = u.buildStatus(ctx, time.Now())
-	}()
+	})
 	return waiting
 }
 

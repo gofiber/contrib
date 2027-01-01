@@ -307,9 +307,10 @@ app.Use(uptime.New(uptime.Config{
 }))
 ```
 
-Custom stores must be ready before calling `uptime.New` and safe for concurrent
-use. The caller owns their lifecycle and should close underlying resources
-after the Fiber application has shut down; uptime does not close custom stores.
+Custom stores must be ready before calling `uptime.New`, safe for concurrent
+use, and return from a call when its context ends. The caller owns their
+lifecycle and should close underlying resources after the Fiber application has
+shut down; uptime does not close custom stores.
 `Store` and `Storage` are mutually exclusive, and `StorageKeyPrefix` applies
 only to the built-in Redis `Store` path. Redis remains the built-in storage
 integration.
