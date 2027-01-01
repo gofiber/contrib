@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1086,6 +1087,30 @@ func Test_ParsedMultipartForm(t *testing.T) {
 			assert.Equal(t, "value", logs[FieldResBody])
 		})
 	}
+}
+
+// Looking for the body must not cost a copy of the form either. Not parallel: it reads the allocations of the whole process.
+func Test_ParsedMultipartForm_NotCopied(t *testing.T) {
+	const size = 1 << 20
+	form := "--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\n" + strings.Repeat("A", size) + "\r\n--b--\r\n"
+	logger := zerolog.New(io.Discard)
+	var before, after runtime.MemStats
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Use(func(c fiber.Ctx) error {
+		defer runtime.ReadMemStats(&after)
+		return c.Next()
+	}, New(Config{Logger: &logger, Fields: []string{FieldBytesReceived, FieldBody}}))
+	app.Post("/", func(c fiber.Ctx) error {
+		_, err := c.Request().MultipartForm()
+		runtime.ReadMemStats(&before)
+		return err
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form))
+	req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=b")
+	_, err := app.Test(req)
+	assert.NoError(t, err)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(size))
 }
 
 func Test_StreamedResponse_NotBuffered(t *testing.T) {
