@@ -101,15 +101,20 @@ func (h *HCaptcha) Validate(c fiber.Ctx) error {
 			statusCode = fiber.StatusForbidden
 		}
 		// A body or a redirect is ValidateFunc's own answer.
-		if c.Written() || statusCode/100 == 3 {
+		if c.Written() || statusCode/100 == 3 && c.GetRespHeader(fiber.HeaderLocation) != "" {
 			c.Status(statusCode)
 			return nil
 		}
-		if _, ok := errors.AsType[*fiber.Error](validationErr); ok && !statusSet {
-			return validationErr
+		refusal := fiber.NewError(statusCode)
+		if fiberErr, ok := errors.AsType[*fiber.Error](validationErr); ok {
+			if !statusSet {
+				return validationErr
+			}
+			// The text of any other error may be internal.
+			refusal.Message = fiberErr.Message
 		}
-		// %.0w adds the status for errors.As and leaves the text as it is.
-		return fmt.Errorf("%.0w%w", fiber.NewError(statusCode), validationErr)
+		// %.0w adds the refusal for errors.As and leaves the text as it is.
+		return fmt.Errorf("%.0w%w", refusal, validationErr)
 	}
 
 	return c.Next()

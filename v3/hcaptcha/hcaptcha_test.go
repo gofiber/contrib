@@ -310,7 +310,9 @@ func TestHCaptchaErrorResponses(t *testing.T) {
 			{"no ValidateFunc", nil, 403, `{"error":"unable to check that you are not a robot","internal":false}`},
 			{"error", func(bool, fiber.Ctx) error { return errInternal }, 403, `{"error":"Forbidden","internal":true}`},
 			{"fiber error", func(bool, fiber.Ctx) error { return fiber.NewError(503, "try later") }, 503, `{"error":"try later","internal":false}`},
-			{"fiber error and status", func(_ bool, c fiber.Ctx) error { c.Status(422); return fiber.ErrGone }, 422, `{"error":"Unprocessable Entity","internal":false}`},
+			{"error and status", func(_ bool, c fiber.Ctx) error { c.Status(422); return errInternal }, 422, `{"error":"Unprocessable Entity","internal":true}`},
+			{"fiber error and status", func(_ bool, c fiber.Ctx) error { c.Status(422); return fiber.NewError(503, "try later") }, 422, `{"error":"try later","internal":false}`},
+			{"3xx without a destination", func(_ bool, c fiber.Ctx) error { c.Status(300); return errInternal }, 300, `{"error":"Multiple Choices","internal":true}`},
 			{"own body", func(_ bool, c fiber.Ctx) error { return errors.Join(c.SendString("own body"), errInternal) }, 403, "own body"},
 			{"redirect", func(_ bool, c fiber.Ctx) error { return errors.Join(c.Redirect().To("/form"), errInternal) }, 303, ""},
 		} {
