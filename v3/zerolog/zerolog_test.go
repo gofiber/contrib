@@ -1303,6 +1303,88 @@ func Test_Logger_TimedOutHandler_Request(t *testing.T) {
 	}
 }
 
+// The entry shows the request as it came in and the response the client got, and the handler keeps its context.
+func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
+	t.Parallel()
+
+	// In an app run on c.RequestCtx(), timeout.New abandons the Ctx of that app, not the logger's.
+	for name, byHand := range map[string]bool{"same app": false, "app run by hand": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+			answered := make(chan struct{})
+			contextErr := make(chan error, 1)
+
+			handler := timeout.New(func(c fiber.Ctx) error {
+				c.Method(fiber.MethodPut)
+				c.Path("/late")
+				c.Request().SetRequestURI("/late?b=2")
+				c.Request().SetHost("late.example")
+				c.Request().Header.SetProtocol("HTTP/1.0")
+				c.Request().Header.SetContentLength(9)
+				<-answered
+				contextErr <- c.Context().Err()
+				return nil
+			}, timeout.Config{Timeout: 10 * time.Millisecond})
+			if byHand {
+				inner := fiber.New()
+				inner.Post("/upload", handler)
+				handler = func(c fiber.Ctx) error {
+					inner.Handler()(c.RequestCtx())
+					return nil
+				}
+			}
+
+			var returned error
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.SetContext(context.WithValue(c.Context(), ctxValueKey{}, "set"))
+				returned = c.Next()
+				return returned
+			})
+			app.Use(New(Config{Logger: &logger, Fields: []string{
+				FieldStatus, FieldError, FieldMethod, FieldPath, FieldURL, FieldHost, FieldProtocol, FieldBytesReceived,
+			}}))
+			app.Post("/upload", handler)
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodPost, "/upload?a=1", strings.NewReader("body")))
+			close(answered)
+			assert.NoError(t, err)
+			assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+			assert.Error(t, returned)
+			assert.ErrorIs(t, <-contextErr, context.DeadlineExceeded)
+			assert.JSONEq(t, `{"level":"error","message":"Server error","status":503,"error":"Service Unavailable","method":"POST",
+				"path":"/upload","url":"/upload?a=1","host":"example.com","protocol":"HTTP/1.1","bytesReceived":4}`, buf.String())
+		})
+	}
+}
+
+// go test -race: behind a timeout.New, fasthttp may be sending the response while its headers are read.
+// Not parallel, as other tests would put the two in order.
+func Test_Logger_BehindTimeout_ResHeaders(t *testing.T) {
+	logged := make(chan struct{})
+	logger := zerolog.New(io.Discard).Hook(zerolog.HookFunc(func(*zerolog.Event, zerolog.Level, string) { close(logged) }))
+
+	app := fiber.New(fiber.Config{ServerHeader: "Fiber"})
+	app.Use(timeout.New(New(Config{Logger: &logger, Fields: []string{FieldResHeaders}}), timeout.Config{
+		Timeout:   10 * time.Millisecond,
+		OnTimeout: func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusServiceUnavailable) },
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		for c.RequestCtx().LastTimeoutErrorResponse() == nil { // not ordered with the sending, as Done() would be
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	})
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.NoError(t, err)
+	assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+	<-logged
+}
+
 // Not parallel, and measured against GetRespHeaders so an upgrade does not break it.
 func Test_Res_Headers_Allocs(t *testing.T) {
 	app := fiber.New()

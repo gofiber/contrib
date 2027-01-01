@@ -22,8 +22,10 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		start := time.Now()
-		// What hooks get if timeout.New answered: its handler may still be setting the context then.
+		// What the entry of a request that times out shows of it is read now: its handler goes on using c.
 		reqCtx := c.Context()
+		received := copyRequestLine(c, cfg.Fields)
+		announced := c.Request().Header.ContentLength()
 
 		// Handle request, store err for logging
 		chainErr := c.Next()
@@ -35,9 +37,15 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		response := sentResponse(c)
-		// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
+		timedOut := response != c.Response()
+		status := response.StatusCode()
 		var result error
-		if response != c.Response() {
+		if timedOut {
+			if chainErr == nil {
+				// It was in an app run on c.RequestCtx(), which answers its own errors.
+				chainErr = fiber.NewError(status)
+			}
+			// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
 			result = chainErr
 		}
 
@@ -47,8 +55,6 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		latency := time.Since(start)
-
-		status := response.StatusCode()
 
 		index := 0
 		switch {
@@ -77,9 +83,9 @@ func New(config ...Config) fiber.Handler {
 		}
 		message := cfg.Messages[messageIndex]
 
-		logger := cfg.logger(c, response, latency, chainErr)
+		logger := cfg.logger(c, response, received, announced, latency, chainErr)
 		ctx := reqCtx
-		if response == c.Response() {
+		if !timedOut {
 			ctx = logContext{Context: c.Context(), c: c}
 		}
 
@@ -118,14 +124,21 @@ func (l logContext) Value(key any) any {
 	return l.c.Value(key)
 }
 
-// sentResponse is what the client gets: timeout.New parks its own while the handler keeps c's.
+// sentResponse is what the client gets: a timeout has a response of its own, while the request and the response
+// on c stay with the handler, which may still be using them.
 func sentResponse(c fiber.Ctx) *fasthttp.Response {
-	// IsAbandoned goes first: its atomic load orders the read after the timeout middleware's write.
-	if c.IsAbandoned() {
-		if resp := c.RequestCtx().LastTimeoutErrorResponse(); resp != nil {
-			return resp
-		}
+	// An atomic load: a timeout.New in front may be storing the response right now.
+	parked := c.RequestCtx().LastTimeoutErrorResponse()
+	if parked == nil {
+		return c.Response()
 	}
 
-	return c.Response()
+	// A timeout.New in an app run on c.RequestCtx() abandons that app's Ctx only. Fiber would
+	// release this one, and with it clear the context the handler still uses.
+	c.Abandon()
+
+	// Reading the headers can write to them, and behind a timeout.New fasthttp may be sending this response.
+	sent := new(fasthttp.Response)
+	parked.CopyTo(sent)
+	return sent
 }

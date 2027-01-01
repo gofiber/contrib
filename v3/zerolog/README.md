@@ -62,10 +62,12 @@ the response the client received, so `requestId` is empty for the default
 timeout response, which carries no `X-Request-ID`. Its handler may still be
 using the request, so, as in Fiber's logger, the entry leaves out `referer`,
 `ips`, `ua`, `queryParams`, `body` and `reqHeaders`, behind a trusted proxy
-also `ip` and `host`, and `bytesReceived` is only the announced
-`Content-Length`. `Skip`, `SkipField`, `SkipHeader`, `RedactHeader` and
-`GetLogger` still receive `c`, whose request and response a timed-out handler
-may still be using, so they should read neither. As Fiber's
+also `ip` and `host`. `method`, `path`, `url`, `protocol`, `host` and
+`bytesReceived`, which is only the announced `Content-Length`, are those the
+request arrived with. `Skip`, `SkipField`, `SkipHeader`, `RedactHeader` and
+`GetLogger` still receive `c`, but must not use its request, response or locals
+once `c.IsAbandoned()` is true: the handler may be changing them, and even `c.Get`
+writes to the request. As Fiber's
 logger does, the logger returns the timeout error for such a request, so middleware
 registered before it, such as `cache`, leaves that response alone. An
 error-handling middleware registered before it receives that error too, so it
