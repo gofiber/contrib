@@ -4,13 +4,25 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strings"
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/log"
+	"github.com/gofiber/utils/v2"
 	"github.com/nicksnyder/go-i18n/v2/i18n"
 	"golang.org/x/text/language"
 )
+
+// maxLanguages is how many entries of a language list count. Browsers normally send fewer, and matching slows down with
+// each one.
+const maxLanguages = 32
+
+// localizerKey is what a request keeps a localizer under: the translator and the language list it was picked for.
+type localizerKey struct {
+	cfg  *Config
+	lang string
+}
 
 // I18n exposes thread-safe localization helpers backed by a shared bundle
 // and localizer map. Use New to construct an instance during application start
@@ -40,6 +52,7 @@ func prepareConfig(config ...*Config) *Config {
 	cfg.bundle = bundle
 
 	cfg.loadMessages()
+	cfg.matcher = language.NewMatcher(bundle.LanguageTags())
 	cfg.initLocalizerMap()
 
 	return &cfg
@@ -77,6 +90,39 @@ func (c *Config) initLocalizerMap() {
 		localizerMap.Store(lang, i18n.NewLocalizer(c.bundle, lang))
 	}
 	c.localizerMap = localizerMap
+}
+
+// requestLocalizer matches lang once and keeps the localizer in the request for its next message. It is not stored in
+// localizerMap: the client chooses the value.
+func (c *Config) requestLocalizer(ctx fiber.Ctx, lang string) *i18n.Localizer {
+	if ctx == nil || ctx.RequestCtx() == nil {
+		return c.matchLocalizer(lang)
+	}
+	// Value may run while another goroutine of the handler stores its localizer, Locals may not.
+	if localizer, ok := ctx.RequestCtx().Value(localizerKey{c, lang}).(*i18n.Localizer); ok {
+		return localizer
+	}
+	localizer := c.matchLocalizer(lang)
+	ctx.RequestCtx().SetUserValue(localizerKey{c, utils.CopyString(lang)}, localizer)
+	return localizer
+}
+
+// matchLocalizer returns the localizer for the best match of a browser's list such as "zh-CN,zh;q=0.9,en;q=0.8".
+func (c *Config) matchLocalizer(lang string) *i18n.Localizer {
+	tags, _, _ := language.ParseAcceptLanguage(firstLanguages(lang)) // a malformed list has no tags
+	_, index, _ := c.matcher.Match(append(tags, c.DefaultLanguage)...)
+	// A localizer matches its languages anew for every message, so this one gets the best match only.
+	return i18n.NewLocalizer(c.bundle, c.bundle.LanguageTags()[index].String())
+}
+
+// firstLanguages cuts a language list after maxLanguages entries. Blank ones do not count: a cache may leave them out
+// of its key, so they must make no difference here.
+func firstLanguages(list string) string {
+	rest := list
+	for range maxLanguages {
+		_, rest, _ = strings.Cut(strings.TrimLeft(rest, ", \t"), ",")
+	}
+	return strings.TrimSuffix(list, rest)
 }
 
 /*
@@ -123,9 +169,7 @@ func (i *I18n) Localize(ctx fiber.Ctx, params any) (string, error) {
 	localizer, _ := appCfg.localizerMap.Load(lang)
 
 	if localizer == nil {
-		// Browsers send a list such as "zh-CN,zh;q=0.9,en;q=0.8". NewLocalizer parses it and picks the best match.
-		// It is not stored in localizerMap: the client chooses the value.
-		localizer = i18n.NewLocalizer(appCfg.bundle, lang, appCfg.DefaultLanguage.String())
+		localizer = appCfg.requestLocalizer(ctx, lang)
 	}
 
 	var localizeConfig *i18n.LocalizeConfig
