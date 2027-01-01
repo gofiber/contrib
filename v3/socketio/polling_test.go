@@ -2828,6 +2828,23 @@ func TestPollingSidStaysAtItsEndpoint(t *testing.T) {
 	}
 }
 
+// Fiber runs the Use chain for a request it refused to read and then answers it
+// itself, so nobody would use the session it opens.
+func TestPollingSkipsRefusedRequest(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	app := fiber.New(fiber.Config{BodyLimit: 1})
+	app.Use(New(func(*Websocket) {}))
+	req, err := http.NewRequest(http.MethodGet, "/?EIO=4&transport=polling", strings.NewReader("too large"))
+	require.NoError(t, err)
+	_, err = app.Test(req)
+	require.Error(t, err) // the refusal, which Test reports instead of the answer
+	require.Empty(t, pool.all())
+}
+
 // A Next or a middleware that lets only upgrades through keeps a route for
 // WebSocket, so a request with the upgrade headers must not be served as polling.
 func TestPollingRefusesUpgradeRequests(t *testing.T) {
