@@ -341,11 +341,13 @@ func TestWebsocketSetUUIDAfterDisconnectStaysOutOfPool(t *testing.T) {
 
 	kws := createWS()
 	require.NoError(t, kws.SetUUID("name"))
+	require.True(t, kws.hold()) // a listener that still runs, so the end is reported later
 	kws.disconnected(nil)
 
 	// The former UUID is free again and now belongs to another connection.
 	successor := createWS()
 	require.NoError(t, successor.SetUUID("name"))
+	kws.release()
 
 	require.ErrorIs(t, kws.SetUUID("late"), ErrorInvalidConnection)
 	_, err := pool.get("late")
@@ -2146,7 +2148,8 @@ func TestDisconnectIsReportedOutsideThePool(t *testing.T) {
 	pool.Lock() // stops the first failure once it has marked the connection as dead
 	go kws.disconnected(errors.New("read failed"))
 	<-kws.done
-	kws.disconnected(errors.New("write failed"))
+	go kws.disconnected(errors.New("write failed"))
+	time.Sleep(20 * time.Millisecond) // for the second to get as far as it can
 	pool.Unlock()
 	require.False(t, <-inPool)
 }
@@ -2164,7 +2167,7 @@ func TestCloseAllLeavesLaterUpgradesAlone(t *testing.T) {
 				default:
 					kws := &Websocket{UUID: uuid.New().String(), asked: time.Now()}
 					p.set(kws)
-					p.delete(kws.UUID)
+					p.delete(kws)
 				}
 			}
 		})
@@ -2872,7 +2875,7 @@ func TestPoolSnapshotIsCachedUntilMembershipChanges(t *testing.T) {
 	require.NotSame(t, &first[0], &third[0])
 	require.Len(t, first, 2, "an earlier snapshot is never modified")
 
-	pool.delete(c.GetUUID())
+	pool.delete(c)
 	afterDelete := pool.snapshot()
 	require.Len(t, afterDelete, 2)
 	require.NotSame(t, &third[0], &afterDelete[0])
@@ -3112,7 +3115,7 @@ func BenchmarkPoolSnapshotChurn(b *testing.B) {
 		case 0:
 			pool.set(extra)
 		case 10:
-			pool.delete(extra.UUID)
+			pool.delete(extra)
 		}
 		i++
 		if len(pool.snapshot()) < 128 {

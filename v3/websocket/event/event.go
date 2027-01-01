@@ -281,8 +281,7 @@ type Websocket struct {
 	// closeCause is set before a close frame of ours goes out, to what led to it.
 	closeCause atomic.Pointer[error]
 	// holds counts the New callback and the listeners that began while the
-	// connection was alive and still run, and end until the connection has left
-	// the pool. The end is reported after them.
+	// connection was alive and still run. The end is reported after them.
 	holds int
 	// grace reports the end when a listener takes longer than listenerGrace.
 	grace *time.Timer
@@ -417,12 +416,16 @@ func (p *safePool) get(key string) (ws, error) {
 	return ret, nil
 }
 
-func (p *safePool) delete(key string) {
+// delete takes conn out of the pool, unless it has left it before. Another
+// connection may have its UUID by then.
+func (p *safePool) delete(conn ws) {
 	p.Lock()
-	p.members.Delete(p.conn[key])
-	delete(p.conn, key)
-	p.snap = nil
-	p.Unlock()
+	defer p.Unlock()
+	if key := conn.GetUUID(); p.conn[key] == conn {
+		p.members.Delete(conn)
+		delete(p.conn, key)
+		p.snap = nil
+	}
 }
 
 type safeListeners struct {
@@ -1186,15 +1189,11 @@ func (kws *Websocket) end(err error) bool {
 	if ended {
 		kws.isAlive, kws.endErr = false, err
 		kws.telling.Add(1)
-		kws.holds++ // until it has left the pool, or a listener that calls CloseAll could wait for itself
 	}
 	kws.mu.Unlock()
 	if ended {
 		close(kws.done)
-		pool.delete(kws.GetUUID())
-		kws.mu.Lock()
-		kws.holds--
-		kws.mu.Unlock()
+		pool.delete(kws)
 	}
 	return ended
 }
@@ -1220,6 +1219,8 @@ func (kws *Websocket) tell() {
 		return
 	}
 	defer kws.telling.Done()
+	// If end has not got that far, a listener that calls CloseAll would wait for itself.
+	pool.delete(kws)
 	kws.mu.Lock()
 	err := kws.endErr
 	if kws.grace != nil {
