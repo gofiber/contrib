@@ -278,8 +278,11 @@ type Websocket struct {
 	isAlive bool
 	// endErr is what ended the connection.
 	endErr error
+	// closeCause is set before a close frame of ours goes out, to what led to it.
+	closeCause atomic.Pointer[error]
 	// holds counts the New callback and the listeners that began while the
-	// connection was alive and still run. The end is reported after them.
+	// connection was alive and still run, and end until the connection has left
+	// the pool. The end is reported after them.
 	holds int
 	// grace reports the end when a listener takes longer than listenerGrace.
 	grace *time.Timer
@@ -374,9 +377,9 @@ func (p *safePool) each(f func(conn ws)) {
 // upgrade by now is turned away by set.
 func (p *safePool) closeAll(code int, reason string) []ws {
 	p.Lock()
+	defer p.Unlock()
 	p.closed = &closedAll{at: time.Now(), code: code, reason: utils.CopyString(reason)}
-	p.Unlock()
-	return p.snapshot()
+	return p.list()
 }
 
 // snapshot returns the live connections. The slice is shared until membership
@@ -389,16 +392,19 @@ func (p *safePool) snapshot() []ws {
 		return s
 	}
 	p.Lock()
+	defer p.Unlock()
+	return p.list()
+}
+
+// list is snapshot for a caller that holds the lock.
+func (p *safePool) list() []ws {
 	if p.snap == nil {
-		s = make([]ws, 0, len(p.conn))
+		p.snap = make([]ws, 0, len(p.conn))
 		for _, kws := range p.conn {
-			s = append(s, kws)
+			p.snap = append(p.snap, kws)
 		}
-		p.snap = s
 	}
-	s = p.snap
-	p.Unlock()
-	return s
+	return p.snap
 }
 
 func (p *safePool) get(key string) (ws, error) {
@@ -513,7 +519,7 @@ func NewWithConfig(callback func(kws *Websocket), eventCfg Config, wsConfig ...w
 		// Other connections reach kws through the pool only once it is accepted.
 		kws.pending.Store(true)
 		if closed := pool.set(kws); closed != nil {
-			kws.writeClose(closed.code, closed.reason)
+			kws.writeClose(closed.code, closed.reason, nil)
 			kws.closeConn()
 			return
 		}
@@ -834,7 +840,7 @@ func (kws *Websocket) shut(code int, reason string) bool {
 	kws.closeOnce.Do(func() {
 		if first = kws.IsAlive(); first {
 			kws.closing.Store(true)
-			kws.writeClose(code, reason)
+			kws.writeClose(code, reason, nil)
 		}
 	})
 	if first {
@@ -845,8 +851,9 @@ func (kws *Websocket) shut(code int, reason string) bool {
 
 // writeClose sends an RFC 6455 compliant close control frame using
 // WriteControl with a write deadline so shutdown cannot block on a slow
-// peer.
-func (kws *Websocket) writeClose(code int, reason string) {
+// peer. Reads and writes can fail because of the frame, so cause is noted first.
+func (kws *Websocket) writeClose(code int, reason string, cause error) {
+	kws.closeCause.Store(&cause)
 	conn := kws.conn()
 	if conn == nil {
 		return
@@ -935,7 +942,7 @@ func (kws *Websocket) pong(ctx context.Context) {
 			}
 			deadline := time.Now().Add(kws.settings.writeTimeout)
 			if err := conn.WriteControl(PingMessage, nil, deadline); err != nil {
-				kws.disconnected(err)
+				kws.disconnected(kws.cause(err))
 				return
 			}
 		case <-ctx.Done():
@@ -1134,7 +1141,7 @@ func (kws *Websocket) read(ctx context.Context) {
 				kws.disconnected(nil)
 				return
 			}
-			kws.disconnected(err)
+			kws.disconnected(kws.cause(err))
 			return
 		}
 		// Keep reading until Close is done, so the peer's own close still ends it.
@@ -1149,7 +1156,7 @@ func (kws *Websocket) read(ctx context.Context) {
 
 		// RFC 6455 section 8.1. The library leaves the check to its caller.
 		if mType == TextMessage && !utf8.Valid(msg) {
-			kws.writeClose(websocket.CloseInvalidFramePayloadData, "invalid UTF-8")
+			kws.writeClose(websocket.CloseInvalidFramePayloadData, "invalid UTF-8", errInvalidUTF8)
 			kws.disconnected(errInvalidUTF8)
 			return
 		}
@@ -1179,11 +1186,15 @@ func (kws *Websocket) end(err error) bool {
 	if ended {
 		kws.isAlive, kws.endErr = false, err
 		kws.telling.Add(1)
+		kws.holds++ // until it has left the pool, or a listener that calls CloseAll could wait for itself
 	}
 	kws.mu.Unlock()
 	if ended {
 		close(kws.done)
 		pool.delete(kws.GetUUID())
+		kws.mu.Lock()
+		kws.holds--
+		kws.mu.Unlock()
 	}
 	return ended
 }
@@ -1262,8 +1273,17 @@ func (kws *Websocket) release() {
 // accepted the report waits for that however long it takes, so the listeners
 // see all that the New callback and EventConnect have set up.
 func (kws *Websocket) sendFailed(err error) {
-	kws.end(err)
+	kws.end(kws.cause(err))
 	kws.settle(!kws.isPending())
+}
+
+// cause returns why the connection ends once a read or write has failed with err:
+// if a close frame of ours went out before, for the same reason as that one.
+func (kws *Websocket) cause(err error) error {
+	if sent := kws.closeCause.Load(); sent != nil {
+		return *sent
+	}
+	return err
 }
 
 func (kws *Websocket) finishAccept() {
@@ -1429,7 +1449,7 @@ func (kws *Websocket) invokeCallback(event string, cb EventCallback, p *EventPay
 			// The listener may have panicked before it could refuse the connection.
 			// Claim the cause first: queued writes fail once the close frame is out.
 			if event == EventConnect && kws.isPending() && kws.disconnected(ErrorCallbackPanic) {
-				kws.writeClose(websocket.CloseInternalServerErr, "internal error")
+				kws.writeClose(websocket.CloseInternalServerErr, "internal error", ErrorCallbackPanic)
 			}
 		}
 	}()

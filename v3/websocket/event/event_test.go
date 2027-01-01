@@ -519,9 +519,12 @@ func TestCloseAllCoversUpgradesUnderWay(t *testing.T) {
 			require.ErrorIs(t, err, io.EOF)
 			require.Empty(t, ran)
 
-			dial("") // asks afterwards, and is served
+			late := dial("") // asks afterwards, and is served
 			require.Equal(t, "callback", <-ran)
 			require.Equal(t, EventConnect, <-ran)
+			require.NoError(t, late.Close())
+			require.Equal(t, EventDisconnect, <-ran) // not after the next case has begun to listen
+			require.Equal(t, EventError, <-ran)
 		})
 	}
 }
@@ -2129,6 +2132,53 @@ func TestNoListenerWaitsForItselfForEver(t *testing.T) {
 	}
 }
 
+// An EventDisconnect listener that calls CloseAll would wait for itself if its connection was still in the pool.
+func TestDisconnectIsReportedOutsideThePool(t *testing.T) {
+	resetState()
+	kws := createWS()
+	pool.set(kws)
+	inPool := make(chan bool, 1)
+	kws.On(EventDisconnect, func(*EventPayload) {
+		_, ok := pool.members.Load(kws)
+		inPool <- ok
+	})
+
+	pool.Lock() // stops the first failure once it has marked the connection as dead
+	go kws.disconnected(errors.New("read failed"))
+	<-kws.done
+	kws.disconnected(errors.New("write failed"))
+	pool.Unlock()
+	require.False(t, <-inPool)
+}
+
+func TestCloseAllLeavesLaterUpgradesAlone(t *testing.T) {
+	p := safePool{conn: make(map[string]ws)}
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					kws := &Websocket{UUID: uuid.New().String(), asked: time.Now()}
+					p.set(kws)
+					p.delete(kws.UUID)
+				}
+			}
+		})
+	}
+	for range 5000 {
+		conns := p.closeAll(websocket.CloseGoingAway, "")
+		for _, conn := range conns {
+			require.True(t, conn.(*Websocket).asked.Before(p.closed.at))
+		}
+	}
+	close(done)
+	wg.Wait()
+}
+
 func TestCloseStopsPeerEventsBeforeTheCloseFrameIsOut(t *testing.T) {
 	closers := map[string]func(*Websocket){
 		"Close":    func(kws *Websocket) { kws.Close() },
@@ -2685,6 +2735,34 @@ func TestTextThatIsNotUTF8EndsTheConnection(t *testing.T) {
 		require.Equal(t, event, p.Name)
 		require.ErrorContains(t, p.Error, "not valid UTF-8")
 	}
+}
+
+// Writes fail once a close frame of ours is out, and the peer may hang up. Neither is why the connection ends.
+func TestAFailureAfterTheCloseFrameIsNotTheCause(t *testing.T) {
+	causes := make(chan error, 1)
+	for name, fail := range map[string]func(kws *Websocket, peer *websocket.Conn){
+		"write": func(kws *Websocket, _ *websocket.Conn) { kws.Emit([]byte("late")) },
+		"read":  func(_ *Websocket, peer *websocket.Conn) { _ = peer.Close() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			accepted := make(chan *Websocket, 1)
+			On(EventConnect, func(p *EventPayload) { accepted <- p.Kws })
+			On(EventDisconnect, func(p *EventPayload) { causes <- p.Error })
+			peer := serve(t, New(func(*Websocket) {}))("")
+			On(EventClose, func(p *EventPayload) {
+				fail(p.Kws, peer)
+				assert.Eventually(t, func() bool { return !p.Kws.IsAlive() }, 5*time.Second, time.Millisecond)
+			})
+			(<-accepted).Close()
+			require.NoError(t, <-causes)
+		})
+	}
+
+	kws := createWS()
+	kws.writeClose(websocket.CloseInvalidFramePayloadData, "invalid UTF-8", errInvalidUTF8)
+	kws.sendFailed(websocket.ErrCloseSent)
+	require.ErrorIs(t, <-causes, errInvalidUTF8)
 }
 
 func BenchmarkFireEventNoListeners(b *testing.B) {
