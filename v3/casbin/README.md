@@ -47,6 +47,7 @@ casbin.New(config ...casbin.Config) *casbin.Middleware
 | Lookup        | `func(fiber.Ctx) string`  | Look up for current subject              | `""`                                                              |
 | Unauthorized  | `func(fiber.Ctx) error`   | Response body for unauthorized responses | `Unauthorized`                                                      |
 | Forbidden     | `func(fiber.Ctx) error`   | Response body for forbidden responses    | `Forbidden`                                                         |
+| AllowAmbiguousSlashes | `bool`            | Keep `RoutePermission` from reading `%2F`, `%5C`, `\` and `//` in the path as separators | `false`            |
 
 The default `Unauthorized` handler sends `WWW-Authenticate: Bearer realm="Restricted"` with the 401, unless the response already has a challenge. If your app uses another authentication scheme or a custom `Unauthorized` handler, send your own `WWW-Authenticate` challenge.
 
@@ -100,7 +101,18 @@ func main() {
 
 ## RoutePermission
 
-Unless `fiber.Config.CaseSensitive` and `StrictRouting` are set, the router matches routes on the lower-cased path without trailing slashes, while route params are cut from the path without trailing slashes in the client's letter case. `RoutePermission` enforces the request path and each of these forms that differs from it, so write path objects lower-case and without trailing slashes. Unless `DisableHeadAutoRegister` is set, the router answers `HEAD` with the handlers of `GET` routes, so a `HEAD` request needs `GET` allowed as well, even on a route with its own `HEAD` handler. Subjects that only send `HEAD`, such as health checks, need the `GET` rule too, or set `DisableHeadAutoRegister`.
+`RoutePermission` enforces the path as sent and every other spelling of it that the router or a handler may work with, and the policy has to allow all of them:
+
+- without trailing slashes, unless `fiber.Config.StrictRouting` is set and the route itself ends in a slash
+- in lower case, as a whole and in the constant parts of the route alone, unless `CaseSensitive` is set
+- with only those bytes escaped that a path cannot hold raw
+- with `%2F`, `%5C`, backslashes and `//` read as separators, as they are in a file name
+
+So write path objects lower-case, without trailing slashes and without other escapes, such as `/r&d` and `/%c3%bcber`. A path is forbidden without asking the policy if such a separator leads to a `..` segment or if it has too many spellings. With `UnescapePath`, so is a path with a line feed, and a `?` also has to be allowed as `=` and as `@`, because `keyMatch5` stops reading there.
+
+If params are ids that can hold an escaped slash, such as `group%2Fapp`, and nothing uses them as file names, set `AllowAmbiguousSlashes`. A wildcard that starts inside a segment, such as `/dl-*`, matches both `/dl-x` and `/dl-/x`, so a handler that uses it as a file name has to check the value itself.
+
+Unless `DisableHeadAutoRegister` is set, the router answers `HEAD` with the handlers of `GET` routes, so a `HEAD` request needs `GET` allowed as well, even on a route with its own `HEAD` handler. Subjects that only send `HEAD`, such as health checks, need the `GET` rule too, or set `DisableHeadAutoRegister`.
 
 ```go
 package main

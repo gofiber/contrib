@@ -40,6 +40,13 @@ type Config struct {
 	// Forbidden defines the response body for forbidden responses.
 	// Optional. Default: func(c fiber.Ctx) error { return c.SendStatus(403) }
 	Forbidden fiber.Handler
+
+	// AllowAmbiguousSlashes makes RoutePermission leave "%2F", "%5C", "\" and "//"
+	// in the path as they are. By default it also enforces the path with all of them
+	// read as separators, as a handler does that uses a route param as a file name.
+	// Set it only if the params are opaque ids to every handler and upstream.
+	// Optional. Default: false
+	AllowAmbiguousSlashes bool
 }
 
 var ConfigDefault = Config{

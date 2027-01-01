@@ -5,7 +5,6 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
-	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
 // Middleware holds the enforce and role-lookup functions resolved at
@@ -14,6 +13,8 @@ type Middleware struct {
 	lookup       func(fiber.Ctx) string
 	unauthorized fiber.Handler
 	forbidden    fiber.Handler
+
+	allowAmbiguousSlashes bool
 
 	// enforce and getRolesForUser are set by New to call the enforcer without
 	// exposing the concrete Casbin type to the request handlers.
@@ -35,6 +36,8 @@ func New(config ...Config) *Middleware {
 		forbidden:       cfg.Forbidden,
 		enforce:         cfg.Enforcer.Enforce,
 		getRolesForUser: cfg.Enforcer.GetRolesForUser,
+
+		allowAmbiguousSlashes: cfg.AllowAmbiguousSlashes,
 	}
 }
 
@@ -83,8 +86,8 @@ func (m *Middleware) RequiresPermissions(permissions []string, opts ...Option) f
 // RoutePermission tries to find the current subject and determine if the
 // subject has the required permissions according to predefined Casbin policies.
 // This method uses http Path and Method as object and action. When the router
-// works with other spellings of the path, all of them have to be allowed, and
-// so does GET for a HEAD request.
+// or a handler may work with other spellings of the path, all of them have to be
+// allowed, and so does GET for a HEAD request.
 func (m *Middleware) RoutePermission() fiber.Handler {
 	return func(c fiber.Ctx) error {
 		sub := m.lookup(c)
@@ -98,7 +101,12 @@ func (m *Middleware) RoutePermission() fiber.Handler {
 			methods = append(methods, fiber.MethodGet)
 		}
 
-		for _, path := range routePaths(c) {
+		paths, ok := routePaths(c, m.allowAmbiguousSlashes)
+		if !ok {
+			return m.forbidden(c)
+		}
+
+		for _, path := range paths {
 			for _, method := range methods {
 				if ok, err := m.enforce(sub, path, method); err != nil {
 					return c.SendStatus(fiber.StatusInternalServerError)
@@ -110,34 +118,6 @@ func (m *Middleware) RoutePermission() fiber.Handler {
 
 		return c.Next()
 	}
-}
-
-// routePaths returns c.Path() and, where they differ, its slash-trimmed form,
-// which route params are cut from, and that case-folded, which routes match on.
-func routePaths(c fiber.Ctx) []string {
-	// The enforcer may keep the path, so it must not view the pooled path buffer.
-	path := utils.CopyString(c.Path())
-	cfg := c.App().Config()
-	paths := []string{path}
-
-	trimmed := path
-	if !cfg.StrictRouting && len(trimmed) > 1 {
-		trimmed = utils.TrimRight(trimmed, '/')
-		// Slashes alone are the root, as in the router.
-		if trimmed == "" {
-			trimmed = "/"
-		}
-	}
-	if trimmed != path {
-		paths = append(paths, trimmed)
-	}
-
-	if !cfg.CaseSensitive {
-		if routed := utilsstrings.ToLower(trimmed); routed != trimmed {
-			paths = append(paths, routed)
-		}
-	}
-	return paths
 }
 
 // RequiresRoles tries to find the current subject and determine if the

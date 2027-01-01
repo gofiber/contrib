@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -494,7 +495,7 @@ func Test_RoutePermission_RouterSpelling(t *testing.T) {
 		{desc: "another parameter that folds to the allowed one", url: "/doc/ABC", method: "PUT", statusCode: 403},
 		{desc: "another parameter that folds to the allowed one, with a trailing slash", url: "/doc/ABC/", method: "PUT", statusCode: 403},
 		{desc: "case sensitive router", config: fiber.Config{CaseSensitive: true}, url: "/ADMIN", method: "GET", statusCode: 404},
-		{desc: "strict router", config: fiber.Config{StrictRouting: true}, url: "/blog/", method: "DELETE", statusCode: 404},
+		{desc: "strict router", config: fiber.Config{StrictRouting: true}, url: "/blog/", method: "DELETE", statusCode: 403},
 	}
 
 	m, err := model.NewModelFromString(restModel)
@@ -645,6 +646,130 @@ func (e *retainingEnforcer) Enforce(rvals ...any) (bool, error) {
 func (e *retainingEnforcer) GetRolesForUser(name string, _ ...string) ([]string, error) {
 	e.subjects = append(e.subjects, name)
 	return []string{"admin"}, nil
+}
+
+func Test_RoutePermission_EnforcedPaths(t *testing.T) {
+	strict := fiber.Config{StrictRouting: true}
+
+	testCases := []struct {
+		desc   string
+		config fiber.Config
+		opaque bool // AllowAmbiguousSlashes
+		use    string
+		route  string
+		path   string
+		want   []string // nil if the request is forbidden without asking the enforcer
+	}{
+		{desc: "plain path", route: "/docs/:id", path: "/docs/q3plan", want: []string{"/docs/q3plan"}},
+		{desc: "constant part in upper case", route: "/docs/:id", path: "/DOCS/Q3Plan", want: []string{"/DOCS/Q3Plan", "/docs/Q3Plan", "/docs/q3plan"}},
+		{desc: "constant part in the segment of a param", route: "/export/:name.json", path: "/export/ABC.JSON", want: []string{"/export/ABC.JSON", "/export/ABC.json", "/export/abc.json"}},
+		{desc: "param that holds a slash", route: "/export/:name.:ext", path: "/Export/A/B.Csv", want: []string{"/Export/A/B.Csv", "/export/A/B.Csv", "/export/a/b.csv"}},
+		{desc: "constant part behind a wildcard", route: "/f/*/raw/:id", path: "/f/A/RAW/B/RAW/C", want: []string{"/f/A/RAW/B/RAW/C", "/f/A/RAW/B/raw/C", "/f/a/raw/b/raw/c"}},
+		{desc: "optional param left out", route: "/orgs/:org/tickets/:id?", path: "/orgs/HR/TICKETS", want: []string{"/orgs/HR/TICKETS", "/orgs/HR/tickets", "/orgs/hr/tickets"}},
+		{desc: "handler on a prefix", use: "/files", path: "/FILES/Plan.txt", want: []string{"/FILES/Plan.txt", "/files/Plan.txt", "/files/plan.txt"}},
+		{desc: "middleware of the route", use: "/apiV1", route: "/apiV1/getUser/:id", path: "/apiV1/getUser/Bob", want: []string{"/apiV1/getUser/Bob", "/apiv1/getuser/Bob", "/apiv1/getuser/bob"}},
+		{desc: "case-sensitive router", config: fiber.Config{CaseSensitive: true}, route: "/docs/:id", path: "/docs/Q3Plan", want: []string{"/docs/Q3Plan"}},
+
+		{desc: "escape of a byte that needs none", route: "/u/:mail", path: "/u/jo%40example.com", want: []string{"/u/jo%40example.com", "/u/jo@example.com"}},
+		{desc: "escape of a byte that needs one", route: "/files/:name", path: "/files/a%20b.csv", want: []string{"/files/a%20b.csv"}},
+		{desc: "raw byte that needs an escape", route: "/files/:name", path: "/files/\u00fc.csv", want: []string{"/files/\u00fc.csv", "/files/%C3%BC.csv", "/files/%c3%bc.csv"}},
+		{desc: "escaped slash", route: "/files/:name", path: "/files/.%2Fa.csv", want: []string{"/files/.%2Fa.csv", "/files/.%2fa.csv", "/files/a.csv"}},
+		{desc: "escaped slash in two params", route: "/p/:id/:name", path: "/p/1%5C2/%5Ca", want: []string{"/p/1%5C2/%5Ca", "/p/1%5c2/%5ca", "/p/1%5C2/a", "/p/1%5c2/a", "/p/1/2/%5Ca", "/p/1/2/%5ca", "/p/1/2/a"}},
+		{desc: "escaped slash behind a constant part", route: "/@:user", path: "/@%2Fbob", want: []string{"/@%2Fbob", "/@%2fbob", "/@/bob", "/@bob"}},
+		{desc: "escaped slash at the end", route: "/files/:name", path: "/files/a%2F.", want: []string{"/files/a%2F.", "/files/a%2f.", "/files/a%2F./", "/files/a%2f./", "/files/a", "/files/a/"}},
+		{desc: "empty segment", route: "/files/*", path: "/files//a/b.csv", want: []string{"/files//a/b.csv", "/files/a/b.csv"}},
+		{desc: "dot segment behind an escaped slash", route: "/files/*", path: "/files/a/..%2Fb.csv"},
+		{desc: "ambiguous slashes allowed", opaque: true, route: "/p/:id", path: "/p/..%2F1%40a%2F", want: []string{"/p/..%2F1%40a%2F", "/p/..%2f1%40a%2f", "/p/..%2F1@a%2F", "/p/..%2f1@a%2f"}},
+
+		{desc: "strict router, optional param", config: strict, route: "/tickets/:id?", path: "/tickets/", want: []string{"/tickets/", "/tickets"}},
+		{desc: "strict router, handler on a prefix", config: strict, use: "/tickets", path: "/tickets/", want: []string{"/tickets/", "/tickets"}},
+		{desc: "strict router, route with a slash", config: strict, use: "/tickets", route: "/tickets/:id/", path: "/tickets/A1/", want: []string{"/tickets/A1/", "/tickets/a1/"}},
+
+		{desc: "decoded question mark", config: fiber.Config{UnescapePath: true}, route: "/:lang/staff", path: "/en%3F/staff", want: []string{"/en?/staff", "/en=/staff", "/en@/staff"}},
+		{desc: "too many spellings", route: "/:a/:b/:c/:d/:e", path: "/1%2F/2%2F/3%2F/4%2F/5%2F"},
+	}
+
+	for _, tC := range testCases {
+		t.Run(tC.desc, func(t *testing.T) {
+			enf := &retainingEnforcer{}
+			authz := New(Config{Enforcer: enf, Lookup: subjectBob, AllowAmbiguousSlashes: tC.opaque})
+
+			app := fiber.New(tC.config)
+			app.Use(authz.RoutePermission())
+			if tC.use != "" {
+				app.Use(tC.use, func(c fiber.Ctx) error { return c.Next() })
+			}
+			if tC.route != "" {
+				app.Get(tC.route, func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+			}
+
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.SetRequestURI(tC.path)
+			app.Handler()(fctx)
+
+			if code := fctx.Response.StatusCode(); (code == fiber.StatusForbidden) != (tC.want == nil) {
+				t.Errorf("StatusCode: got %v", code)
+			}
+			slices.Sort(enf.objects)
+			slices.Sort(tC.want)
+			if !slices.Equal(enf.objects, tC.want) {
+				t.Errorf("enforced paths: got %q - expected %q", enf.objects, tC.want)
+			}
+		})
+	}
+}
+
+// A path the policy denies stays denied when it is spelled another way that the same handler serves.
+func Test_RoutePermission_DeniedInAnySpelling(t *testing.T) {
+	testCases := []struct {
+		desc     string
+		config   fiber.Config
+		matcher  string
+		policy   string
+		route    string
+		denied   string
+		spelling string
+	}{
+		{"line feed", fiber.Config{UnescapePath: true}, "keyMatch2", "p,bob,*,allow\np,bob,/admin/*,deny", "/admin/:page", "/admin/users", "/admin/users%0A"},
+		{"question mark", fiber.Config{UnescapePath: true}, "keyMatch5", "p,bob,/{lang},allow", "/:lang/staff", "/en/staff", "/en%3F/staff"},
+		{"escaped slash", fiber.Config{}, "keyMatch2", "p,bob,/files/*,allow\np,bob,/files/a.csv,deny", "/files/:name", "/files/a.csv", "/files/%2Fa.csv"},
+		{"constant part in upper case", fiber.Config{}, "keyMatch2", "p,bob,/*,allow\np,bob,/docs/Q3Plan,deny", "/docs/:id", "/docs/Q3Plan", "/DOCS/Q3Plan"},
+		{"trailing slash on a strict router", fiber.Config{StrictRouting: true}, "keyMatch2", "p,bob,/*,allow\np,bob,/tickets,deny", "/tickets/:id?", "/tickets", "/tickets/"},
+	}
+
+	for _, tC := range testCases {
+		t.Run(tC.desc, func(t *testing.T) {
+			m, err := model.NewModelFromString(`
+			[request_definition]
+			r = sub, obj, act
+			[policy_definition]
+			p = sub, obj, eft
+			[policy_effect]
+			e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+			[matchers]
+			m = r.sub == p.sub && ` + tC.matcher + `(r.obj, p.obj)`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			enf, err := casbin.NewEnforcer(m, newMockAdapter(tC.policy))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			app := fiber.New(tC.config)
+			app.Use(New(Config{Enforcer: enf, Lookup: subjectBob}).RoutePermission())
+			app.Get(tC.route, func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+			for _, path := range []string{tC.denied, tC.spelling} {
+				fctx := &fasthttp.RequestCtx{}
+				fctx.Request.SetRequestURI(path)
+				app.Handler()(fctx)
+				if code := fctx.Response.StatusCode(); code != fiber.StatusForbidden {
+					t.Errorf("%s: StatusCode: got %v - expected %v", path, code, fiber.StatusForbidden)
+				}
+			}
+		})
+	}
 }
 
 func Test_EnforcerGetsCopiesOfRequestStrings(t *testing.T) {
