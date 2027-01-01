@@ -241,9 +241,9 @@ var (
 	// is dropped when no frame arrives within PingInterval + PingTimeout.
 	// Read once per connection at handshake time.
 	PingTimeout = 20 * time.Second
-	// HandshakeTimeout caps how long the server waits for the client SIO
-	// CONNECT packet ("40") after sending the EIO OPEN packet. Set to
-	// zero to disable.
+	// HandshakeTimeout caps the handshake: sending the EIO OPEN packet,
+	// waiting for the client SIO CONNECT packet ("40") and answering it.
+	// Set to zero to disable.
 	HandshakeTimeout = 10 * time.Second
 	// CloseTimeout bounds the closing handshake. After Websocket.Close
 	// (or a client SIO DISCONNECT) the server sends its Close frame and
@@ -590,6 +590,9 @@ type Websocket struct {
 	// the closing handshake and an in-flight write all share what is left
 	// of it. Zero when CloseTimeout is zero: nothing waits.
 	closeDeadline atomic.Int64
+	// closeTimer closes the socket when that budget is spent, whatever the
+	// read loop is in. Set by the first disconnected, stopped by finishRun.
+	closeTimer *time.Timer
 	// mu guards UUID, attributes and handshakeAuth.
 	mu sync.RWMutex
 	// Conn is the underlying Fiber WebSocket connection. Treat it as
@@ -1107,6 +1110,15 @@ func (kws *Websocket) handshake() error {
 		conn.SetReadLimit(MaxPayload)
 	}
 
+	// One deadline for the whole handshake, so dead clients do not pin a
+	// goroutine forever. It is set for writes too, since a TLS conn answers a
+	// key update while it reads.
+	deadline := time.Time{}
+	if HandshakeTimeout > 0 {
+		deadline = time.Now().Add(HandshakeTimeout)
+	}
+	_ = conn.SetWriteDeadline(deadline)
+
 	// 1. Send EIO OPEN
 	frame, err := buildEIOOpenFrame(kws.eioSID)
 	if err != nil {
@@ -1116,12 +1128,7 @@ func (kws *Websocket) handshake() error {
 		return fmt.Errorf("socketio: write EIO OPEN: %w", err)
 	}
 
-	// 2. Wait for client SIO CONNECT, with a deadline so dead clients do not
-	//    pin a goroutine forever.
-	deadline := time.Time{}
-	if HandshakeTimeout > 0 {
-		deadline = time.Now().Add(HandshakeTimeout)
-	}
+	// 2. Wait for client SIO CONNECT
 	_ = conn.SetReadDeadline(deadline)
 	kws.refuseDuringShutdown()
 	mType, msg, err := conn.ReadMessage()
@@ -1170,6 +1177,9 @@ func (kws *Websocket) handshake() error {
 	if err := conn.WriteMessage(TextMessage, buildSIOConnectAckSID(kws.getNamespace(), kws.UUID)); err != nil {
 		return fmt.Errorf("socketio: write SIO CONNECT: %w", err)
 	}
+	// The library sets its deadline on the socket with each write, where the last one left it.
+	_ = conn.SetWriteDeadline(time.Time{})
+	_ = conn.NetConn().SetWriteDeadline(time.Time{})
 	return nil
 }
 
@@ -2264,6 +2274,7 @@ func (kws *Websocket) finishRun() {
 			if kws.cancelCtx != nil {
 				kws.cancelCtx()
 			}
+			kws.closeTimer.Stop()
 			kws.closeConn()
 			kws.waitSendDone(0)
 		} else if kws.cancelCtx != nil {
@@ -2303,21 +2314,28 @@ func (kws *Websocket) waitSendDone(d time.Duration) {
 // net.Conn. The deadline is always a moment ahead rather than in the past
 // because a conn that implements deadlines with a timer fires a deadline
 // that was reset, not one that was stopped.
+//
+// A read may be stuck in a write, of frames that were held back during a burst
+// or of the answer to a TLS key update. No read deadline ends that, so the
+// socket is closed under it once the budget is spent.
 func (kws *Websocket) armTeardownDeadline(graceful bool) {
 	deadline := time.Now().Add(time.Millisecond)
+	budget := deadline
+	if d := kws.closeDeadline.Load(); d > deadline.UnixNano() {
+		budget = time.Unix(0, d)
+	}
 	if graceful {
-		if d := kws.closeDeadline.Load(); d > deadline.UnixNano() {
-			deadline = time.Unix(0, d)
-		}
+		deadline = budget
 	}
 	kws.teardownDeadline.Store(deadline.UnixNano())
 	_ = kws.Conn.SetReadDeadline(deadline)
+	kws.closeTimer = time.AfterFunc(time.Until(budget), kws.closeConn)
 }
 
 // closeConn closes the underlying socket, which returns a blocked
-// ReadMessage or WriteMessage; closing twice is harmless. Only finishRun
-// (and the Shutdown deadline) call it, once the send goroutine is out of its
-// write or its grace period has elapsed.
+// ReadMessage or WriteMessage; closing twice is harmless. Only finishRun,
+// closeTimer and the Shutdown deadline call it, once the send goroutine is out
+// of its write or its grace period has elapsed.
 func (kws *Websocket) closeConn() {
 	if c := kws.Conn; c != nil {
 		_ = c.Close()

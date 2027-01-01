@@ -643,6 +643,102 @@ func TestSocketIOStalledPeerDoesNotWedgeTeardown(t *testing.T) {
 	require.Less(t, time.Since(start), 5*time.Second, "stalled write held the tear-down")
 }
 
+// replyingConn writes before each read once EIO OPEN is out, as a TLS conn does
+// to answer a key update. The reply is an empty Pong frame, which clients skip.
+type replyingConn struct {
+	net.Conn
+	open atomic.Bool
+}
+
+func (c *replyingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if bytes.Contains(p, []byte(`"sid"`)) {
+		c.open.Store(true)
+	}
+	return n, err
+}
+
+func (c *replyingConn) Read(p []byte) (int, error) {
+	if c.open.Load() {
+		if _, err := c.Conn.Write([]byte{0x8A, 0}); err != nil {
+			return 0, err
+		}
+	}
+	return c.Conn.Read(p)
+}
+
+// No read deadline ends a read that is stuck in such a write.
+func TestSocketIOStalledReadReleasesSocket(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		reads        int // messages the client reads before it stops
+		closeTimeout time.Duration
+	}{
+		{"CONNECT", 1, 100 * time.Millisecond},
+		{"session", 2, 100 * time.Millisecond},
+		{"session without CloseTimeout", 2, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resetSIOGlobals(t)
+			prevHandshake, prevInterval, prevTimeout, prevClose := HandshakeTimeout, PingInterval, PingTimeout, CloseTimeout
+			HandshakeTimeout, PingInterval, PingTimeout, CloseTimeout = 100*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond, tt.closeTimeout
+			t.Cleanup(func() {
+				HandshakeTimeout, PingInterval, PingTimeout, CloseTimeout = prevHandshake, prevInterval, prevTimeout, prevClose
+			})
+			disconnected := make(chan *Websocket, 1)
+			On(EventDisconnect, func(p *EventPayload) { disconnected <- p.Kws })
+
+			app := fiber.New()
+			app.Get("/", New(func(*Websocket) {}))
+			_ = app.Handler()            // ServeConn skips the start-up that builds the routes
+			server, client := net.Pipe() // unbuffered, so a write waits for its reader
+			defer client.Close()
+			go func() { _ = app.Server().ServeConn(&replyingConn{Conn: server}) }()
+
+			dialer := &websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) { return client, nil }}
+			conn, _, err := dialer.Dial("ws://localhost/", nil)
+			require.NoError(t, err)
+			go func() { _ = conn.WriteMessage(websocket.TextMessage, []byte("40")) }()
+			for range tt.reads {
+				_, _, err = conn.ReadMessage()
+				require.NoError(t, err)
+			}
+			waitClosed(t, await(t, disconnected), 3*time.Second)
+		})
+	}
+}
+
+// The handshake's deadline must not stay on the connection, neither for the
+// next write nor for one that a read causes before it.
+func TestSocketIOSessionOutlivesHandshakeTimeout(t *testing.T) {
+	resetSIOGlobals(t)
+	prev := HandshakeTimeout
+	HandshakeTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { HandshakeTimeout = prev })
+
+	direct := make(chan error, 1)
+	app := fiber.New()
+	app.Get("/", New(func(kws *Websocket) {
+		time.Sleep(2 * HandshakeTimeout)
+		_, err := kws.Conn.NetConn().Write([]byte{0x8A, 0}) // an empty Pong frame
+		direct <- err
+		kws.EmitEvent("late", nil)
+	}))
+	ln, err := net.Listen("tcp", "127.0.0.1:0") // the in-memory one ignores the deadline of a write that fits
+	require.NoError(t, err)
+	go func() { _ = app.Listener(ln) }()
+	defer func() { _ = app.ShutdownWithTimeout(5 * time.Second) }()
+
+	conn, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, sioHandshake(t, conn))
+	require.NoError(t, await(t, direct))
+	_, msg, err := conn.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, `42["late"]`, string(msg))
+}
+
 // TestSocketIOWriteTimeoutIsNotAHeartbeatTimeout verifies that a write to a
 // peer that stopped reading is reported as what it is, although the timeout
 // also ends the read in progress.
