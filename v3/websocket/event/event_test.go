@@ -1536,6 +1536,67 @@ func TestCloseStopsDispatch(t *testing.T) {
 	}
 }
 
+func requireReturns(t *testing.T, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call did not return")
+	}
+}
+
+// EventClose listeners can lead back to the close that runs them.
+func TestCloseFromCloseListeners(t *testing.T) {
+	closeAll := func(*Websocket) { _ = CloseAll(context.Background(), websocket.CloseGoingAway, "bye") }
+	var other atomic.Pointer[Websocket]
+	for name, tc := range map[string]struct{ outer, inner func(*Websocket) }{
+		"Close in Close":       {(*Websocket).Close, (*Websocket).Close},
+		"Close in CloseAll":    {closeAll, (*Websocket).Close},
+		"CloseAll in Close":    {(*Websocket).Close, closeAll},
+		"CloseAll in CloseAll": {closeAll, closeAll},
+		"failed EmitTo":        {(*Websocket).Close, func(kws *Websocket) { _ = kws.EmitTo("gone", nil) }},
+		"two connections":      {(*Websocket).Close, func(*Websocket) { other.Load().Close() }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			accepted := make(chan *Websocket, 2)
+			dial := serve(t, New(func(kws *Websocket) { accepted <- kws }))
+			conns := []*websocket.Conn{dial(""), dial("")}
+			kws := <-accepted
+			other.Store(<-accepted)
+
+			var closes, disconnects atomic.Int32
+			On(EventClose, func(p *EventPayload) {
+				if p.Kws == other.Load() {
+					kws.Close()
+				} else {
+					tc.inner(p.Kws)
+				}
+				assert.False(t, kws.IsAlive(), "alive after Close")
+			})
+			On(EventClose, func(*EventPayload) { closes.Add(1) })
+			On(EventDisconnect, func(*EventPayload) { disconnects.Add(1) })
+			On(EventError, func(p *EventPayload) { p.Kws.Close() })
+
+			requireReturns(t, func() {
+				tc.outer(kws)
+				other.Load().Close()
+			})
+			require.EqualValues(t, 2, closes.Load())
+			require.EqualValues(t, 2, disconnects.Load())
+			for _, conn := range conns {
+				_, err := io.ReadAll(conn.NetConn())
+				require.NoError(t, err, "the socket stays open")
+			}
+		})
+	}
+}
+
 func TestConnectSkipsConnectionDeadAtDispatch(t *testing.T) {
 	resetState()
 

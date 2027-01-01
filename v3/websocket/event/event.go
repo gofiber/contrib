@@ -725,17 +725,29 @@ const closeFrameMaxReason = 123
 
 // Close actively closes the current connection from the server. Messages,
 // pings and pongs from the peer stop reaching listeners as soon as it starts.
+// Any listener may call it. The connection is dead when it returns, also when
+// another Close or CloseAll is still running its EventClose listeners.
 func (kws *Websocket) Close() {
 	if !kws.IsAlive() {
 		return
 	}
+	kws.shut(websocket.CloseNormalClosure, "Connection closed")
+}
 
+// shut ends the connection with a close frame. Only the first call sends it and
+// fires EventClose, and not within closeOnce: the listeners may lead back here.
+func (kws *Websocket) shut(code int, reason string) {
+	first := false
 	kws.closeOnce.Do(func() {
-		kws.closing.Store(true)
-		kws.writeClose(websocket.CloseNormalClosure, "Connection closed")
-		kws.fireEvent(EventClose, nil, nil)
-		kws.disconnected(nil)
+		if first = kws.IsAlive(); first {
+			kws.closing.Store(true)
+			kws.writeClose(code, reason)
+		}
 	})
+	if first {
+		kws.fireEvent(EventClose, nil, nil)
+	}
+	kws.disconnected(nil)
 }
 
 // writeClose sends an RFC 6455 compliant close control frame using
@@ -1310,12 +1322,7 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 		wg.Add(1)
 		go func(kws *Websocket) {
 			defer wg.Done()
-			kws.closeOnce.Do(func() {
-				kws.closing.Store(true)
-				kws.writeClose(code, reason)
-				kws.fireEvent(EventClose, nil, nil)
-				kws.disconnected(nil)
-			})
+			kws.shut(code, reason)
 		}(kws)
 	}
 
