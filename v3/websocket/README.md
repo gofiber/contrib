@@ -213,8 +213,9 @@ cannot be assumed to still own it.
 A handler that returns normally leaves the socket open, so it may hand the
 connection to another goroutine before returning and keep writing after. Whoever
 holds the `*websocket.Conn` last closes it: one that is only dropped stays open until
-the garbage collector finds it. After a failed read or write, other than by a deadline,
-no `Close` is needed: the connection closes once the handler has returned. The
+the garbage collector finds it. Once a read or write has failed on the connection, other
+than by a deadline, no `Close` is needed: it closes when the handler has returned. After a
+close frame of your own, do call `Close`: later writes only return `ErrCloseSent`. The
 `*websocket.Conn` is allocated for that upgrade alone and never reused,
 so `Locals`, `Params`, `Query`, `Cookies`, `Headers` and `IP` keep answering with
 that connection's own data for as long as anything holds it. Locals keys and values of
@@ -227,8 +228,9 @@ through `Locals`: the connection outlives the request.
 
 `Params`, `Query`, `Cookies` and `Headers` answer as `c.Params`, `c.Query`, `c.Cookies`
 and `c.Get` do, so the handler sees the value middleware in front of the upgrade checked.
-`Headers("Cookie")` is the first `Cookie` line as sent, while `Cookies` reads all of them:
-hand a value over through `Locals` rather than check it with one and use the other.
+`Headers("Cookie")` is the first `Cookie` line as sent, or all of them in one if something
+in front of the upgrade has read a cookie, while `Cookies` always reads all of them: hand a
+value over through `Locals` rather than check it with one and use the other.
 
 ```go
 app := fiber.New()
