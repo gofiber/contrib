@@ -151,6 +151,7 @@ may cause Coraza to evaluate rules against attacker-controlled client IP values.
 ## Notes
 
 - Request headers and request bodies are inspected.
+- A cookie value sent in quotes is in `REQUEST_COOKIES` twice: as sent, and without the quotes as `c.Cookies` returns it.
 - `SERVER_ADDR` and `SERVER_PORT` hold the local address of the connection: behind a proxy the one the proxy connected to, and on a unix socket an empty value and `0`.
 - Request body size follows the Fiber app `BodyLimit`; a body Fiber accepted is handed to Coraza as a whole, where `SecRequestBodyLimit` and `SecRequestBodyLimitAction` apply. A streamed body (`StreamRequestBody`) beyond `BodyLimit` is refused through `ErrorHandler` with code `waf_request_convert_failed` and status `413`. A request Fiber cannot convert because it is malformed, such as one with a stray `%` in its path, is refused with the same code and status `400`.
 - When the request body is inspected, a body with a `Content-Encoding` (`gzip`, `deflate`, `br` or `zstd`) is decoded first. The decoded body replaces the encoded one and `Content-Encoding` is removed from the Fiber request, so handlers read what the WAF inspected; rules still see the header as received. A body that cannot be decoded, or that has more than one coding, is refused through `ErrorHandler` with code `waf_request_body_decode_failed` and status `415`, or `413` when it decodes beyond `BodyLimit` or to an `application/x-www-form-urlencoded` form with more than 10,000 arguments.

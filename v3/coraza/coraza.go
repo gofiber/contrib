@@ -669,6 +669,15 @@ func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*type
 			tx.AddRequestHeader(k, v)
 		}
 	}
+	// Coraza keeps the quotes around a cookie value, which handlers do not get: show the rules both.
+	if st, ok := tx.(plugintypes.TransactionState); ok {
+		cookies := st.Variables().RequestCookies()
+		for _, cookie := range cookies.FindAll() {
+			if v := cookie.Value(); len(v) > 1 && v[0] == '"' && v[len(v)-1] == '"' {
+				cookies.Add(cookie.Key(), v[1:len(v)-1])
+			}
+		}
+	}
 
 	if req.Host != "" {
 		tx.AddRequestHeader("Host", req.Host)

@@ -702,6 +702,34 @@ func TestEngineMiddlewareAnswersMalformedRequestWithBadRequest(t *testing.T) {
 	}
 }
 
+func TestEngineMiddlewareInspectsQuotedCookiesAsHandlersReadThem(t *testing.T) {
+	engine, err := newTestEngineWithRules(t, `SecRuleEngine On
+SecRule REQUEST_COOKIES:plan "@rx ^\s*trial" "id:1001,phase:1,deny,status:403"`)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+	app := fiber.New()
+	app.Use(engine.Middleware())
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.Cookies("plan")) })
+
+	for cookie, want := range map[string]int{
+		`plan=trial`:                http.StatusForbidden,
+		`a=1; plan="trial"`:         http.StatusForbidden,
+		`plan="trial "; b="2"`:      http.StatusForbidden,
+		`plan=basic; plan=" trial"`: http.StatusForbidden,
+		`plan="basic "`:             http.StatusOK,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set(fiber.HeaderCookie, cookie)
+		resp := performRequest(t, app, req)
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("%s: expected status %d, got %d with body %q", cookie, want, resp.StatusCode, got)
+		}
+	}
+}
+
 func TestEngineMiddlewareSetsServerAddrAndPort(t *testing.T) {
 	engine, err := newTestEngineWithRules(t, `SecRuleEngine On
 SecRule SERVER_ADDR "@ipMatch fe80::1" "id:1001,phase:1,deny,status:403,chain"
