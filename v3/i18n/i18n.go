@@ -6,6 +6,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/log"
@@ -109,24 +110,33 @@ func (c *Config) requestLocalizer(ctx fiber.Ctx, lang string) *i18n.Localizer {
 
 // matchLocalizer returns the localizer for the best match of a browser's list such as "zh-CN,zh;q=0.9,en;q=0.8".
 func (c *Config) matchLocalizer(lang string) *i18n.Localizer {
-	tags, _, err := language.ParseAcceptLanguage(firstLanguages(lang))
-	if err != nil {
-		// A blank may stand for a comma, as it does for nginx when it compares two lists for its cache.
-		tags, _, _ = language.ParseAcceptLanguage(firstLanguages(strings.Join(strings.Fields(lang), ",")))
-	}
+	tags, _, _ := language.ParseAcceptLanguage(languageList(lang))
 	_, index, _ := c.matcher.Match(append(tags, c.DefaultLanguage)...)
 	// A localizer matches its languages anew for every message, so this one gets the best match only.
 	return i18n.NewLocalizer(c.bundle, c.bundle.LanguageTags()[index].String())
 }
 
-// firstLanguages cuts a language list after maxLanguages entries. Blank ones do not count: a cache may leave them out
-// of its key, so they must make no difference here.
-func firstLanguages(list string) string {
-	rest := list
-	for range maxLanguages {
-		_, rest, _ = strings.Cut(strings.TrimLeft(rest, ", \t"), ",")
+// languageList returns the first maxLanguages entries of a list with one comma between them. Blanks and commas make no
+// other difference, as nginx ignores them when it compares two lists for its cache: a blank ends an entry like a comma,
+// and neither does in a quality such as "; q = 0.9".
+func languageList(list string) string {
+	var entries strings.Builder
+	var count int
+	var last byte
+	for part := range strings.FieldsFuncSeq(list, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+		first := part[0]
+		if inQuality := first == ';' || first == '=' || last == '=' || last == ';' && first == 'q'; !inQuality {
+			if count++; count > maxLanguages {
+				break
+			}
+			if count > 1 {
+				entries.WriteByte(',')
+			}
+		}
+		entries.WriteString(part)
+		last = part[len(part)-1]
 	}
-	return strings.TrimSuffix(list, rest)
+	return entries.String()
 }
 
 /*
