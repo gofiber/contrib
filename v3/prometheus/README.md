@@ -62,7 +62,7 @@ prometheus.New(config ...prometheus.Config) fiber.Handler
 | SkipURIs | `[]string` | Route patterns excluded from instrumentation, e.g. `/user/:id`. A trailing `*` matches by prefix; a leading `/` is added when missing. A skipped route's error propagates normally. | `nil` |
 | SkipStatusCodes | `[]int` | Response status codes excluded from metrics. Codes are three digits; anything else panics. | `nil` |
 | SkipStatusClasses | `[]string` | Status classes excluded from metrics, `"1xx"` through `"5xx"` or `"unknown"`. Anything else panics. | `nil` |
-| DynamicLabels | `map[string]func(fiber.Ctx) string` | Extra labels computed per request. Names follow the same rules as `Labels`. A panicking function drops the sample. | `nil` |
+| DynamicLabels | `map[string]func(fiber.Ctx) string` | Extra labels computed per request. Names follow the same rules as `Labels`. A panicking function drops the sample. A request that timed out has empty values. | `nil` |
 | Next | `func(fiber.Ctx) bool` | Skips the middleware when it returns true, including for `MetricsPath`. A panicking function is read as true. | `nil` |
 
 ## Default Config
@@ -234,7 +234,9 @@ app.Use(fiberprometheus.New(fiberprometheus.Config{
 ### Extra labels per request
 
 `DynamicLabels` adds labels whose values are computed once per recorded
-request, after the handler chain has returned.
+request, after the handler chain has returned. A request that timed out is the
+exception: its handler may still be using `c`, so the functions are not called
+and its values stay empty.
 
 Every distinct value creates a new series, so a value taken straight from the
 request is a denial-of-service vector: a client that varies a header freely
@@ -443,8 +445,8 @@ returns). That middleware answers through fasthttp's
 `RequestCtx.TimeoutErrorWithCode`, which parks the response and installs it only
 after the whole chain has unwound, so the live response still reads `200` at the
 point metrics are taken; the middleware reads the parked one instead. Its handler
-may still be changing the context, so such a request is recorded without an
-exemplar.
+may still be using the request, which is therefore recorded without an exemplar
+and with empty `DynamicLabels` values.
 As Fiber's logger does, the middleware returns the timeout error for such a
 request, so middleware mounted before it, such as `cache`, leaves that response
 alone; an error-handling middleware mounted before it should check

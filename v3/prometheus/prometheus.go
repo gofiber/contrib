@@ -941,11 +941,15 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	// after the chain unwinds - so ctx.Response() still holds the default 200 the
 	// timed-out handler left.
 	resp := ctx.Response()
-	// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
 	var result error
-	if timedOut := ctx.RequestCtx().LastTimeoutErrorResponse(); timedOut != nil {
-		resp = timedOut
-		result = chainErr
+	timedOut := timedOutResponse(ctx)
+	if timedOut != nil {
+		// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
+		resp, result = timedOut, chainErr
+		if result == nil {
+			// It was in an app run on ctx.RequestCtx(), which answers its own errors.
+			result = fiber.NewError(resp.StatusCode())
+		}
 	}
 
 	status := resp.StatusCode()
@@ -958,7 +962,7 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 		return result
 	}
 
-	s := m.resolveSeries(ctx, routePath, method, status, class)
+	s := m.resolveSeries(ctx, routePath, method, status, class, timedOut != nil)
 	if s == nil {
 		return result
 	}
@@ -1024,9 +1028,23 @@ func (m *middleware) inFlightGauge(app *fiber.App, method string) prometheus.Gau
 	return m.inFlightGauges.insert(key, gauge)
 }
 
+// timedOutResponse returns what fasthttp sends for a request a timeout gave up on, or nil.
+// The request and the response on ctx then stay with the handler, which may still be using them.
+func timedOutResponse(ctx fiber.Ctx) *fasthttp.Response {
+	// An atomic load: a timeout.New in front may be storing the response right now.
+	response := ctx.RequestCtx().LastTimeoutErrorResponse()
+	if response != nil {
+		// A timeout.New in an app run on ctx.RequestCtx() abandons that app's Ctx only. Fiber would
+		// release this one, and with it clear the context the handler still uses.
+		ctx.Abandon()
+	}
+
+	return response
+}
+
 // resolveSeries returns the series for this request's label set, or nil when a
-// label function panicked.
-func (m *middleware) resolveSeries(ctx fiber.Ctx, routePath, method string, status int, class string) *series {
+// label function panicked. The dynamic values of a timed-out request stay empty.
+func (m *middleware) resolveSeries(ctx fiber.Ctx, routePath, method string, status int, class string, timedOut bool) *series {
 	// The dynamic values may alias the request buffer; they are only detached
 	// when the set is new.
 	var stack [8]string
@@ -1036,7 +1054,8 @@ func (m *middleware) resolveSeries(ctx fiber.Ctx, routePath, method string, stat
 	} else {
 		dynamic = make([]string, n)
 	}
-	if !m.resolveDynamicValues(ctx, dynamic) {
+	// A timed-out handler may still be using the request, and even c.Get writes to it.
+	if !timedOut && !m.resolveDynamicValues(ctx, dynamic) {
 		return nil
 	}
 

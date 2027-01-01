@@ -179,7 +179,8 @@ type Config struct {
 	// DynamicLabels adds labels computed per request, after the handler chain has
 	// returned. Names follow the Labels rules. Every distinct value is a new series,
 	// so map untrusted input first. Repeats of a recorded label set are matched
-	// against it without allocating; see the README. Optional. Default: none.
+	// against it without allocating; see the README. The functions are not called for
+	// a request that timed out, whose values stay empty. Optional. Default: none.
 	DynamicLabels map[string]func(fiber.Ctx) string
 
 	// Next skips the middleware when it returns true, including for MetricsPath, and

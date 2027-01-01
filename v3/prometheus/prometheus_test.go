@@ -4833,6 +4833,53 @@ func TestFiberTimeoutLeavesTheRequestToItsHandler(t *testing.T) {
 	}
 }
 
+// TestTimedOutRequestIsLeftToItsHandler covers a handler that is still using its request:
+// even a header lookup writes to it. In an app run by hand, timeout.New abandons only the
+// Ctx of that app.
+func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
+	for name, byHand := range map[string]bool{"same app": false, "app run by hand": true} {
+		t.Run(name, func(t *testing.T) {
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			handler := timeout.New(func(c fiber.Ctx) error {
+				c.Status(fiber.StatusOK)
+				<-release
+				return nil
+			}, timeout.Config{Timeout: 10 * time.Millisecond})
+			if byHand {
+				inner := fiber.New()
+				inner.Get("/slow", handler)
+				handler = func(c fiber.Ctx) error {
+					inner.Handler()(c.RequestCtx())
+					return nil
+				}
+			}
+
+			app := fiber.New()
+			var returned *fiber.Error
+			var abandoned bool
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				errors.As(err, &returned)
+				abandoned = c.IsAbandoned()
+				return err
+			}, New(Config{DynamicLabels: map[string]func(fiber.Ctx) string{
+				"tenant": func(fiber.Ctx) string { return "called" },
+			}}))
+			app.Get("/slow", handler)
+
+			get(t, app, "/slow")
+			if returned == nil || returned.Code != fiber.StatusServiceUnavailable || !abandoned {
+				t.Fatalf("expected middleware in front to see the timeout, got error %v, abandoned %v", returned, abandoned)
+			}
+			want := `http_requests_total{method="GET",path="/slow",status_code="503",tenant=""} 1`
+			if metrics := getMetrics(t, app, ""); !strings.Contains(metrics, want) {
+				t.Fatalf("expected %s, got %q", want, metrics)
+			}
+		})
+	}
+}
+
 func TestFiberTimeoutReturnsTheTimeoutError(t *testing.T) {
 	for name, cfg := range map[string]Config{
 		"recorded":     {},
