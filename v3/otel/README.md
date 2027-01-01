@@ -321,9 +321,9 @@ The trace context is injected into the response headers too, by the
 `WithPropagators` propagators unless `WithResponsePropagators` names others.
 Baggage, `tracestate` and anything else a propagator keeps in the context, such
 as B3's debug flag, are left out, because a shared cache would serve one
-client's to the others. Only a propagator named for responses sends these, and
-`tracestate` is never sent. To expose the trace ID under a header of your own,
-for instance so a support request can quote it:
+client's to the others. Only a propagator named for responses gets these, and none
+gets the `tracestate` of the span. To expose the trace ID under a header of your
+own, for instance so a support request can quote it:
 
 ```go
 app.Use(fiberotel.New(
