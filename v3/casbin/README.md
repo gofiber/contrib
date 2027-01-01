@@ -49,6 +49,8 @@ casbin.New(config ...casbin.Config) *casbin.Middleware
 | Forbidden     | `func(fiber.Ctx) error`   | Response body for forbidden responses    | `Forbidden`                                                         |
 | AllowAmbiguousSlashes | `bool`            | Keep `RoutePermission` from reading `%2F`, `%5C`, `\` and `//` in the path as separators | `false`            |
 
+A `Config` without an `Enforcer` always gets one of its own, never the one set in `ConfigDefault`.
+
 The default `Unauthorized` handler sends `WWW-Authenticate: Bearer realm="Restricted"` with the 401, unless the response already has a challenge. If your app uses another authentication scheme or a custom `Unauthorized` handler, send your own `WWW-Authenticate` challenge.
 
 Custom `Unauthorized` and `Forbidden` handlers run with the 401 or 403 already set and may replace it. One that lets the request through with `c.Next()` has to reset it.
