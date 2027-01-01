@@ -15,11 +15,13 @@ import (
 const (
 	// maxPaths is the most spellings of its path a request is evaluated with. One that has more is refused.
 	maxPaths = 16
-	// padding is put behind a path, as optional params at its end can be missing along with the slash in front.
-	padding = "////////"
+	// maxParams is the most params a route of Fiber can have.
+	maxParams = 30
 )
 
 var (
+	// padding is put behind a path, as optional params at its end can be missing along with the slash in front.
+	padding = strings.Repeat("/", maxParams)
 	// plainPath matches a path that the router and every handler read as it is, apart from its letter case. A dot
 	// needs another byte of the name behind it, as a param could be a dot segment otherwise.
 	plainPath = regexp.MustCompile(`^(?:/|(?:/(?:\.?[\w~!$&'()*+,;=:@-])+)+)$`)

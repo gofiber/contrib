@@ -171,10 +171,11 @@ func evaluate(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any, m
 	return true, nil
 }
 
-// routerInputs returns input and a copy of it for each other reading of the request, at most six times maxPaths:
+// routerInputs returns input and a copy of it for each other reading of the request, at most sixteen times maxPaths:
 // with every spelling of the path, if input carries c.Path(), with GET for HEAD, which the router answers with GET
-// handlers unless DisableHeadAutoRegister, and with the host and cookies as Fiber reads them. It reports false if the
-// policy cannot judge the path.
+// handlers unless DisableHeadAutoRegister, and with the hosts and cookies as Fiber reads them, one by one and together,
+// as the policy may expect one as it is read and another as it was sent. It reports false if the policy cannot judge
+// the path.
 func routerInputs(c fiber.Ctx, input map[string]any, method string, allowAmbiguousSlashes bool) ([]map[string]any, bool) {
 	inputs := []map[string]any{input}
 	if input["path"] == c.Path() {
@@ -191,18 +192,11 @@ func routerInputs(c fiber.Ctx, input map[string]any, method string, allowAmbiguo
 			inputs = append(inputs, with(in, map[string]any{"method": fiber.MethodGet}))
 		}
 	}
-	served := []map[string]any{servedValues(c, input, true)}
-	if !utils.EqualFold(c.Host(), c.Get(fiber.HeaderHost)) {
-		// A trusted proxy has forwarded another host, and the policy may ask for the one in the Host header as well.
-		served = append(served, servedValues(c, input, false))
-	}
-	sent := inputs
-	for _, values := range served {
-		if len(values) == 0 {
-			continue
-		}
-		for _, in := range sent {
-			inputs = append(inputs, with(in, values))
+	for _, header := range []string{fiber.HeaderHost, fiber.HeaderXForwardedHost, fiber.HeaderCookie} {
+		for _, in := range inputs {
+			if values := servedValues(c, in, header); len(values) > 0 {
+				inputs = append(inputs, with(in, values))
+			}
 		}
 	}
 	return inputs, true
@@ -215,18 +209,25 @@ func with(input, values map[string]any) map[string]any {
 	return input
 }
 
-// servedValues returns the values of input that hold the host or the cookies as they were sent, with the host Domain
-// routes match on and the cookies as handlers read them. Unless hostHeader is set, those of the Host header are left out.
-func servedValues(c fiber.Ctx, input map[string]any, hostHeader bool) map[string]any {
-	host := utils.CopyString(servedHost(c))
-	sent := []any{c.Host(), c.Hostname()}
-	if hostHeader {
-		sent = append(sent, c.Get(fiber.HeaderHost))
-	}
+// servedValues returns the values of input that come from the header and that Fiber reads another way than they were
+// sent: with the host Domain routes match on, or the cookies as handlers read them.
+func servedValues(c fiber.Ctx, input map[string]any, header string) map[string]any {
+	host, sent := utils.CopyString(servedHost(c)), c.Get(fiber.HeaderHost)
 	served := make(map[string]any)
 	for key, value := range input {
+		source := ""
+		switch value {
+		case "":
+		case sent:
+			source = fiber.HeaderHost
+		case c.Host(), c.Hostname():
+			source = fiber.HeaderXForwardedHost
+			if c.Host() == sent {
+				source = fiber.HeaderHost
+			}
+		}
 		// A host can have the name of the method.
-		if key != "method" && value != "" && value != host && slices.Contains(sent, value) {
+		if source == header && key != "method" && value != host {
 			served[key] = host
 		}
 	}
@@ -236,16 +237,20 @@ func servedValues(c fiber.Ctx, input map[string]any, hostHeader bool) map[string
 		if !ok {
 			continue // as InputCreationMethod made it
 		}
-		read := value
+		source, read := "", value
 		switch {
-		case hostHeader && utils.EqualFold(name, fiber.HeaderHost),
-			// From any peer: one that is not trusted is routed by Host, whatever X-Forwarded-Host it sends.
-			utils.EqualFold(name, fiber.HeaderXForwardedHost) && c.App().Config().TrustProxy:
-			read = host
+		case utils.EqualFold(name, fiber.HeaderHost):
+			source, read = fiber.HeaderHost, host
+		// From any peer: one that is not trusted is routed by Host, whatever X-Forwarded-Host it sends.
+		case utils.EqualFold(name, fiber.HeaderXForwardedHost) && c.App().Config().TrustProxy:
+			source, read = fiber.HeaderXForwardedHost, host
+			if value == sent {
+				source = fiber.HeaderHost // the proxy passes it on, and a policy may compare the two
+			}
 		case utils.EqualFold(name, fiber.HeaderCookie):
-			read = readCookies(c)
+			source, read = fiber.HeaderCookie, readCookies(c)
 		}
-		if read != value {
+		if source == header && read != value {
 			headers = with(headers, map[string]any{name: read})
 			served["headers"] = headers
 		}

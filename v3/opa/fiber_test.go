@@ -413,6 +413,7 @@ func TestOpaRequestPathIsEvaluatedInEverySpelling(t *testing.T) {
 		{desc: "param that holds a slash", route: "/export/:name.:ext", path: "/Export/A/B.Csv", want: []string{"/Export/A/B.Csv", "/export/A/B.Csv", "/export/a/b.csv"}},
 		{desc: "constant part behind a wildcard", route: "/f/*/raw/:id", path: "/f/A/RAW/B/RAW/C", want: []string{"/f/A/RAW/B/RAW/C", "/f/A/RAW/B/raw/C", "/f/a/raw/b/raw/c"}},
 		{desc: "optional param left out", route: "/orgs/:org/tickets/:id?", path: "/orgs/HR/TICKETS", want: []string{"/orgs/HR/TICKETS", "/orgs/HR/tickets", "/orgs/hr/tickets"}},
+		{desc: "as many of them as a route can have", route: "/orgs/:org/tickets" + strings.Repeat("/:id?", 29), path: "/orgs/HR/TICKETS", want: []string{"/orgs/HR/TICKETS", "/orgs/HR/tickets", "/orgs/hr/tickets"}},
 		{desc: "handler on a prefix", use: "/files", path: "/FILES/Plan.txt", want: []string{"/FILES/Plan.txt", "/files/Plan.txt", "/files/plan.txt"}},
 		{desc: "middleware of the route", use: "/apiV1", route: "/apiV1/getUser/:id", path: "/apiV1/getUser/Bob", want: []string{"/apiV1/getUser/Bob", "/apiv1/getuser/Bob", "/apiv1/getuser/bob"}},
 		{desc: "handler on a prefix in front of the route", use: "/apiV1", route: "/apiV1/:org/reports/:id", path: "/apiV1/hr/Reports/q3", want: []string{"/apiV1/hr/Reports/q3", "/apiv1/hr/Reports/q3", "/apiv1/hr/reports/q3"}},
@@ -554,6 +555,16 @@ hidden if {
 	input.headers["X-Forwarded-Host"] == "www.example.com"
 }
 
+hidden if [input.headers.Host, input.headers["X-Forwarded-Host"]] == ["GATEWAY", "gateway"]
+
+hidden if {
+	input.site != ""
+	some name in ["Host", "X-Forwarded-Host"]
+	trim_suffix(input.headers[name], ":80") != input.site
+}
+
+hidden if [input.headers.Host, input.headers.Cookie] in [["www.example.com:80", "role=guest"], ["www.example.com", "role=\"user\""]]
+
 hidden if input.method != upper(input.method)
 `
 	const www, admin = "www.example.com", "admin.example.com"
@@ -568,6 +579,7 @@ hidden if input.method != upper(input.method)
 		request    string
 		host       string
 		forwarded  string
+		cookie     string
 		statusCode int
 	}{
 		{desc: "allowed host spelled another way", include: []string{"Host"}, host: "WWW.example.com..:80", statusCode: 200},
@@ -580,6 +592,10 @@ hidden if input.method != upper(input.method)
 		{desc: "forwarded host from another peer", config: direct, include: []string{"X-Forwarded-Host"}, host: admin, forwarded: www, statusCode: 400},
 		{desc: "forwarded host without TrustProxy", include: []string{"X-Forwarded-Host"}, host: admin, forwarded: www, statusCode: 200},
 		{desc: "forwarded host next to the proxy's own", config: proxied, include: []string{"Host", "X-Forwarded-Host"}, host: "gateway", forwarded: "WWW.example.com", statusCode: 400},
+		{desc: "forwarded host in another letter case than the proxy's own", config: proxied, include: []string{"Host", "X-Forwarded-Host"}, host: "GATEWAY", forwarded: "GateWay", statusCode: 400},
+		{desc: "host that the proxy passes on", config: proxied, include: []string{"Host", "X-Forwarded-Host"}, site: fiber.Ctx.Hostname, host: "WWW.example.com:80", forwarded: "WWW.example.com:80", statusCode: 200},
+		{desc: "host as sent, cookie as read", include: []string{"Host", "Cookie"}, host: www + ":80", cookie: `role="guest"`, statusCode: 400},
+		{desc: "host as read, cookie as sent", include: []string{"Host", "Cookie"}, host: www + ":80", cookie: `role="user"`, statusCode: 400},
 		{desc: "host named like the method", include: []string{"Host"}, host: "GET", statusCode: 404},
 		{desc: "input with the header", site: func(c fiber.Ctx) string { return c.Get("Host") }, host: "Admin.example.com:80", statusCode: 400},
 		{desc: "input with c.Host", site: fiber.Ctx.Host, host: admin + ":80", statusCode: 400},
@@ -613,6 +629,9 @@ hidden if input.method != upper(input.method)
 		r.Host = tC.host
 		if tC.forwarded != "" {
 			r.Header.Set(fiber.HeaderXForwardedHost, tC.forwarded)
+		}
+		if tC.cookie != "" {
+			r.Header.Set(fiber.HeaderCookie, tC.cookie)
 		}
 		resp, err := app.Test(r, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
 
@@ -979,7 +998,7 @@ func TestOpaQueryNamesWithInvalidUTF8StayApart(t *testing.T) {
 	app := fiber.New()
 	app.Use(New(Config{
 		RegoQuery:          "data.example.authz.allow",
-		RegoPolicy:         bytes.NewBufferString("package example.authz\n\nallow if {value | value := input.query[_][_]} == {\"a\", \"b\"}\n"),
+		RegoPolicy:         bytes.NewBufferString("package example.authz\n\nallow if {\n\tcount(input.query) == 2\n\t{value | value := input.query[_][_]} == {\"a\", \"b\"}\n}\n"),
 		IncludeQueryString: true,
 	}))
 	app.Get("/", func(ctx fiber.Ctx) error {
