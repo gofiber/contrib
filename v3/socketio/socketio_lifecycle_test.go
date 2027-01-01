@@ -1114,6 +1114,16 @@ func TestSocketIOShutdownDuringUserCode(t *testing.T) {
 	}
 }
 
+// EventClose must not run into the New callback when the connection is lost between the steps of Shutdown.
+func TestSocketIOShutdownLeavesALostSessionToItsCallback(t *testing.T) {
+	kws := createWS()
+	kws.connected.Store(false)
+	kws.running.Store(userCode)
+	require.True(t, kws.beginsClose())
+	kws.lost(errors.New("gone"))
+	require.True(t, kws.holdClose())
+}
+
 // Shutdown has not seen a session that joins while it is running.
 func TestSocketIOShutdownRefusesLateSession(t *testing.T) {
 	forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {

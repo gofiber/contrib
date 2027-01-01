@@ -2772,6 +2772,12 @@ func (kws *Websocket) lost(err error) {
 	}
 }
 
+// holdClose leaves it to the New callback or EventConnect listener, if one is running, to close the
+// session once it has returned. If the connection was lost by now, that reports the end instead.
+func (kws *Websocket) holdClose() bool {
+	return kws.running.CompareAndSwap(userCode, heldClose) || kws.running.Load() == heldEnd
+}
+
 func (kws *Websocket) release() {
 	switch kws.running.Swap(idle) {
 	case heldEnd:
@@ -3038,7 +3044,7 @@ func Shutdown(ctx context.Context) error {
 		go func(k *Websocket) {
 			defer wg.Done()
 			// A no-op for a session that is already draining.
-			if k.beginsClose() && (k.connected.Load() || !k.running.CompareAndSwap(userCode, heldClose)) {
+			if k.beginsClose() && (k.connected.Load() || !k.holdClose()) {
 				k.close()
 			}
 			select {
