@@ -151,10 +151,7 @@ func (ch *challenge) apply(c fiber.Ctx, handlerErr, cause error, inherited chall
 	// reaches errors.As.
 	status := c.Response().StatusCode()
 	if handlerErr != nil {
-		// A typed-nil *fiber.Error satisfies errors.As without being something
-		// to dereference, and Fiber's own error handler tolerates one.
-		var fiberErr *fiber.Error
-		if errors.As(handlerErr, &fiberErr) && fiberErr != nil {
+		if fiberErr := asFiberError(handlerErr); fiberErr != nil {
 			status = fiberErr.Code
 		}
 	}
@@ -187,6 +184,15 @@ func (ch *challenge) apply(c fiber.Ctx, handlerErr, cause error, inherited chall
 	default:
 		// The error handler wrote this for this rejection. It is the answer.
 	}
+}
+
+// asFiberError returns the *fiber.Error that err is or wraps, and nil if there
+// is none. errors.As calls methods of err, which may panic if it holds a nil
+// pointer, and Fiber's own error handler tolerates one.
+func asFiberError(err error) (fiberErr *fiber.Error) {
+	defer func() { _ = recover() }()
+	errors.As(err, &fiberErr)
+	return fiberErr
 }
 
 // challengeHeaders is the pair of challenge headers as they stood before an

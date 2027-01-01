@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -1232,6 +1233,26 @@ func TestTypedNilErrorFromHandler(t *testing.T) {
 		resp := doGet(t, app, "Bearer not-a-jwt")
 		require.NotNil(t, resp)
 	})
+}
+
+// TestNilPointerFromHandler is the same with a type whose methods panic on nil.
+// Fiber answers any nil pointer with 500.
+func TestNilPointerFromHandler(t *testing.T) {
+	t.Parallel()
+
+	app := fiber.New()
+	app.Use(recoverer.New(), jwtware.New(jwtware.Config{
+		SigningKey: jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
+		ErrorHandler: func(_ fiber.Ctx, _ error) error {
+			var nilPointer *url.Error
+			return nilPointer
+		},
+	}))
+
+	resp := doGet(t, app, "Bearer not-a-jwt")
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, fiber.ErrInternalServerError.Message, string(body))
 }
 
 // TestTypedNilErrorReachesDefaultHandler is the same typed nil arriving at the
