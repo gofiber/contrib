@@ -75,9 +75,9 @@ type pollQueue struct {
 	frames [][]byte
 	closed bool
 	// terminal counts the trailing frames that end the session (SIO
-	// DISCONNECT and EIO CLOSE, queued by Close). They stay at the tail:
-	// enqueue drops ordinary frames once they are queued, and drain
-	// carries them whatever the byte cap.
+	// DISCONNECT, queued by Close). They stay at the tail: enqueue drops
+	// ordinary frames once they are queued, and drain carries them
+	// whatever the byte cap.
 	terminal int
 	// head is the session's eventHead, for the frames that lack it.
 	head []byte
@@ -144,10 +144,10 @@ func (q *pollQueue) enqueue(frame []byte) enqueueResult {
 }
 
 // enqueueTerminal appends the packets that end a session, SIO DISCONNECT
-// and EIO CLOSE, past PollQueueMaxFrames: they are two small fixed frames,
-// and a peer that drained a queue an EventClose listener filled must still
+// for Close, past PollQueueMaxFrames: they are small fixed frames, and a
+// peer that drained a queue an EventClose listener filled must still
 // learn the session is over rather than meet an unknown sid on its next
-// poll. Both land together, so one drain delivers both, and drain keeps
+// poll. They land together, so one drain delivers them all, and drain keeps
 // them inside its byte cap. A no-op once the queue is closed or they are
 // already queued.
 func (q *pollQueue) enqueueTerminal(frames ...[]byte) {

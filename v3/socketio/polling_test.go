@@ -720,8 +720,9 @@ func TestPollingConcurrentPostsRejected(t *testing.T) {
 }
 
 // TestPollingCloseDeliversDisconnect verifies that Close() on a polling
-// session enqueues SIO DISCONNECT + EIO CLOSE so an in-flight long-poll
-// receives them and subsequent GETs report unknown sid.
+// session answers an in-flight long-poll with SIO DISCONNECT and nothing
+// after it: socket.io-client acts on an EIO CLOSE before it looks at the
+// packets in front of it, and would report "transport close".
 func TestPollingCloseDeliversDisconnect(t *testing.T) {
 	resetSIOGlobals(t)
 
@@ -751,12 +752,7 @@ func TestPollingCloseDeliversDisconnect(t *testing.T) {
 
 	select {
 	case body := <-pollResult:
-		// Body should contain SIO DISCONNECT and/or EIO CLOSE.
-		joined := string(body)
-		require.Truef(t,
-			strings.Contains(joined, string([]byte{eioMessage, sioDisconnect})) ||
-				strings.Contains(joined, string([]byte{eioClose})),
-			"expected disconnect/close frames in drain, got %q", body)
+		require.Equal(t, "41", string(body))
 	case <-time.After(2 * time.Second):
 		t.Fatal("long-poll did not return after Close")
 	}
@@ -795,10 +791,10 @@ func TestPollQueueEnqueueTerminalBypassesCap(t *testing.T) {
 }
 
 // TestPollingCloseTerminalPacketsSurviveFullQueue verifies that Close on a
-// polling session still queues SIO DISCONNECT and EIO CLOSE when an
-// EventClose listener filled the queue to PollQueueMaxFrames: before, both
-// enqueues were rejected and their result ignored, so the peer drained the
-// farewell frames and then met an unknown sid instead of a disconnect.
+// polling session still queues SIO DISCONNECT when an EventClose listener
+// filled the queue to PollQueueMaxFrames: before, the enqueue was rejected
+// and its result ignored, so the peer drained the farewell frames and then
+// met an unknown sid instead of a disconnect.
 func TestPollingCloseTerminalPacketsSurviveFullQueue(t *testing.T) {
 	resetSIOGlobals(t)
 	prevCap := PollQueueMaxFrames
@@ -838,7 +834,7 @@ func TestPollingCloseTerminalPacketsSurviveFullQueue(t *testing.T) {
 	}
 
 	// No long-poll was in flight, so everything is still buffered: the
-	// listener's frames up to the cap, then the two terminal packets.
+	// listener's frames up to the cap, then the terminal packet.
 	q := kws.pollQ
 	q.mu.Lock()
 	frames := make([]string, 0, len(q.frames))
@@ -846,12 +842,11 @@ func TestPollingCloseTerminalPacketsSurviveFullQueue(t *testing.T) {
 		frames = append(frames, string(f))
 	}
 	q.mu.Unlock()
-	require.Len(t, frames, PollQueueMaxFrames+2)
+	require.Len(t, frames, PollQueueMaxFrames+1)
 	for _, f := range frames[:PollQueueMaxFrames] {
 		require.True(t, strings.HasPrefix(f, "42"), "farewell frame %q is not an event", f)
 	}
 	require.Equal(t, "41", frames[PollQueueMaxFrames])
-	require.Equal(t, "1", frames[PollQueueMaxFrames+1])
 }
 
 // TestPollQueueDrainReservesTerminalPackets pins the byte-cap rule once
@@ -902,7 +897,7 @@ func TestPollQueueDrainReservesTerminalPackets(t *testing.T) {
 // TestPollingCloseTerminalPacketsWithinBufferCap verifies that after Close
 // on a polling session whose EventClose listener queued more than a
 // long-poll can carry, the drain that ends the session still delivers
-// SIO DISCONNECT and EIO CLOSE within the cap.
+// SIO DISCONNECT within the cap.
 func TestPollingCloseTerminalPacketsWithinBufferCap(t *testing.T) {
 	resetSIOGlobals(t)
 
@@ -931,7 +926,7 @@ func TestPollingCloseTerminalPacketsWithinBufferCap(t *testing.T) {
 	defer cancel()
 	frames, closed := kws.pollQ.drain(ctx, 256)
 	require.True(t, closed)
-	require.Equal(t, [][]byte{[]byte("41"), []byte("1")}, frames)
+	require.Equal(t, [][]byte{[]byte("41")}, frames)
 }
 
 // TestPollQueueDrainSemantics covers the pollQueue primitive directly:

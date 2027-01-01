@@ -1848,17 +1848,15 @@ func (kws *Websocket) close() {
 
 	disconnect := buildSIODisconnect(kws.getNamespace())
 	if kws.pollQ != nil {
-		// Polling: queue SIO DISCONNECT and EIO CLOSE so the next
-		// drain (or any in-flight long-poll) delivers them. They are
-		// appended past PollQueueMaxFrames: an EventClose listener
-		// may have filled the queue, and the peer must still learn
-		// the session is over rather than meet an unknown sid. The
-		// queue is closed by disconnected() below, after which
-		// further enqueues are silent no-ops. There is no
-		// equivalent of the WebSocket Close control frame on
-		// polling - the EIO "1" packet is the protocol-level
-		// disconnect signal.
-		kws.pollQ.enqueueTerminal(disconnect, []byte{eioClose})
+		// Polling: queue SIO DISCONNECT so the next drain (or any
+		// in-flight long-poll) delivers it. It is appended past
+		// PollQueueMaxFrames: an EventClose listener may have filled
+		// the queue, and the peer must still learn the session is
+		// over rather than meet an unknown sid. The queue is closed
+		// by disconnected() below, after which further enqueues are
+		// silent no-ops. Without an EIO CLOSE beside it, which
+		// socket.io-client acts on first, as a lost transport.
+		kws.pollQ.enqueueTerminal(disconnect)
 	} else {
 		kws.beginClose(disconnect)
 	}
