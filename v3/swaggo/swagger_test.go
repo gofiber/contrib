@@ -443,6 +443,23 @@ func Test_Swagger_Scripts_Depend_On_Page_Location(t *testing.T) {
 	}
 }
 
+func Test_Swagger_Refused_Request_Not_Served(t *testing.T) {
+	var contentType string
+	app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+		contentType = c.GetRespHeader(fiber.HeaderContentType)
+		return fiber.DefaultErrorHandler(c, err)
+	}})
+	app.Use("/swag/*", New())
+
+	// For a request the server could not read, Test returns the read error and no response.
+	if _, err := app.Test(httptest.NewRequest(http.MethodPost, "/swag/index.html", strings.NewReader("too large"))); err == nil {
+		t.Fatal("the body over BodyLimit was not refused")
+	}
+	if contentType != fiber.MIMETextPlainCharsetUTF8 {
+		t.Fatalf("Content-Type: got %s - expected %s", contentType, fiber.MIMETextPlainCharsetUTF8)
+	}
+}
+
 // RFC 9110 Section 10.2.2: Location is a URI-reference, so its path holds only
 // the characters of RFC 3986 Section 3.3.
 func Test_Swagger_Redirect_Location_Is_URI_Reference(t *testing.T) {

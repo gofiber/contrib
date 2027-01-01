@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"reflect"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
@@ -39,6 +40,12 @@ func newHandler(cfg *Config) fiber.Handler {
 	}
 
 	return func(c fiber.Ctx) error {
+		// No route guarding the page ran for a refused request, and the headers set for the page
+		// would be sent with Fiber's answer to the refusal.
+		if refused(c) {
+			return c.Next()
+		}
+
 		p := utils.CopyString(c.Params("*"))
 
 		// The route's path is a pattern, so take the prefix from the request.
@@ -127,6 +134,20 @@ func newHandler(cfg *Config) fiber.Handler {
 			return c.Send(data)
 		}
 	}
+}
+
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refused reports whether the server refused this request while reading it. Fiber runs the Use
+// chain once more for such a request, with the routes skipped, discards the error and the body
+// the chain produced, and sends its own answer with the headers the chain left.
+func refused(c fiber.Ctx) (marked bool) {
+	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		marked = marked || (key != nil && reflect.TypeOf(key).PkgPath() == replayPackage)
+	})
+	return marked
 }
 
 func lastSegmentEscaped(rawPath []byte) bool {
