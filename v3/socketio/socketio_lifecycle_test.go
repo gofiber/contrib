@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1284,6 +1285,44 @@ func TestSocketIOBroadcastAcrossNamespaces(t *testing.T) {
 	require.Equal(t, `42/admin,["message","hi"]`, string(msg))
 }
 
+// A large broadcast reaches every client whole and under its own namespace.
+func TestBroadcastReachesEachNamespaceIntact(t *testing.T) {
+	resetSIOGlobals(t)
+	kwsCh := captureConnect(t)
+	_, c, stopPolling := newPollingTestServer(t, func(*Websocket) {})
+	defer stopPolling()
+	ln, stop := newSIOTestServer(t, func(*Websocket) {})
+	defer stop()
+
+	prefixes := []string{"", "/a,", "/b,", "/c,"}
+	conns, sids := make([]*websocket.Conn, len(prefixes)), make([]string, len(prefixes))
+	for i, prefix := range prefixes {
+		conns[i] = dialSIO(t, ln)
+		defer conns[i].Close()
+		sioHandshakeWithConnect(t, conns[i], prefix)
+		require.Eventually(t, awaitSession(t, kwsCh).isConnected, 2*time.Second, time.Millisecond)
+		sids[i], _, _ = pollOpen(t, c)
+		pollPost(t, c, sids[i], []byte("40"+prefix))
+		awaitSession(t, kwsCh)
+		pollGet(t, c, sids[i]) // the CONNECT ack
+	}
+
+	payload := `"` + strings.Repeat("x", 100<<10) + `"`
+	Broadcast([]byte(payload))
+	Broadcast([]byte(payload))
+	for i, prefix := range prefixes {
+		event := "42" + prefix + `["message",` + payload + "]"
+		for range 2 {
+			_ = conns[i].SetReadDeadline(time.Now().Add(3 * time.Second))
+			_, msg, err := sioReadSkipPings(conns[i])
+			require.NoError(t, err)
+			require.True(t, string(msg) == event, "websocket client in %q", prefix)
+		}
+		body, _ := pollGet(t, c, sids[i])
+		require.True(t, string(body) == event+"\x1e"+event, "polling client in %q", prefix)
+	}
+}
+
 // TestSocketIOEventCloseListenerEmitsBeforeDisconnect verifies that frames
 // emitted from an EventClose listener are delivered ahead of the SIO
 // DISCONNECT packet: the closing frames are queued after the listener ran.
@@ -1691,6 +1730,37 @@ func TestEmitBinaryQueuesCopyOfMessage(t *testing.T) {
 	require.Same(t, &listFirst.data[0], &listSecond.data[0], "a list copies the message once")
 }
 
+// Clients choose their namespace, so a fan-out must not copy the message once
+// for each, nor encode it once for each polling session.
+func TestFanOutSharesMessageAcrossNamespaces(t *testing.T) {
+	resetSIOGlobals(t)
+	t.Cleanup(pool.reset)
+	data := bytes.Repeat([]byte("x"), 1<<20)
+	uuids := make([]string, 64)
+	for i := range uuids {
+		kws := createWS()
+		kws.queue = make(chan message, 4)
+		if i%2 == 1 {
+			kws.pollQ = newPollQueue()
+		}
+		kws.bindNamespace(fmt.Appendf(nil, "/room%d", i), nil)
+		pool.set(kws)
+		uuids[i] = kws.UUID
+	}
+	for _, mType := range []int{TextMessage, BinaryMessage} {
+		for name, send := range map[string]func(){
+			"Broadcast":  func() { Broadcast(data, mType) },
+			"EmitToList": func() { EmitToList(uuids, data, mType) },
+		} {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			send()
+			runtime.ReadMemStats(&after)
+			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(4*len(data)), "%s, type %d", name, mType)
+		}
+	}
+}
+
 // Compared with a pool sharing one namespace rather than a fixed budget, so
 // the check holds on any machine and under -race.
 func TestBroadcastDistinctNamespacesStaysLinear(t *testing.T) {
@@ -1732,8 +1802,11 @@ func TestBroadcastDistinctNamespacesStaysLinear(t *testing.T) {
 		}
 	}
 	require.Less(t, distinct, 20*shared, "Broadcast cost must not grow with the namespaces already seen")
-	last := <-conns[n-1].queue
-	require.Equal(t, fmt.Sprintf(`42%s%08d,["message","m"]`, prefix, n-1), string(last.data))
+	last := string((<-conns[n-1].queue).data)
+	if isShared([]byte(last)) {
+		last = string(*conns[n-1].eventHead.Load()) + last
+	}
+	require.Equal(t, fmt.Sprintf(`42%s%08d,["message","m"]`, prefix, n-1), last)
 }
 
 func TestSocketIOLateConnectOversizeNamespaceNotEchoed(t *testing.T) {

@@ -602,11 +602,11 @@ type Websocket struct {
 	ctx context.Context
 	// cancelCtx cancels ctx when the connection is torn down.
 	cancelCtx context.CancelFunc
-	// namespace is the Socket.IO namespace this connection belongs to.
-	// nil means the root namespace. Captured during the handshake from
-	// the client's CONNECT packet so outbound events can mirror it;
-	// read lock-free on every emit.
-	namespace atomic.Pointer[[]byte]
+	// eventHead is "42/<ns>,", the start of this connection's events, with
+	// the Socket.IO namespace it belongs to. nil means the root namespace.
+	// Captured during the handshake from the client's CONNECT packet so
+	// outbound events can mirror it; read lock-free on every emit.
+	eventHead atomic.Pointer[[]byte]
 	// handshakeAuth is the raw JSON auth payload supplied by the client in
 	// its SIO CONNECT packet (e.g. `{"token":"..."}`). nil for clients that
 	// connect without an auth payload.
@@ -1180,8 +1180,11 @@ func (kws *Websocket) writeInvalidUTF8Close() {
 // to the transport.
 func (kws *Websocket) bindNamespace(namespace, auth []byte) {
 	if len(namespace) > 0 {
-		ns := utils.CopyBytes(namespace)
-		kws.namespace.Store(&ns)
+		head := appendSIOPrefix(nil, sioEvent, namespace)
+		kws.eventHead.Store(&head)
+		if kws.pollQ != nil {
+			kws.pollQ.head = head
+		}
 	}
 	if len(auth) > 0 {
 		kws.mu.Lock()
@@ -1351,17 +1354,21 @@ func frameType(mType []int) int {
 	return TextMessage
 }
 
-// broadcastFrames caches the encoded "message" event of one broadcast per
-// namespace, so a fan-out to N connections builds each frame once rather
-// than N times. The root namespace, by far the most common, has its own
-// slot so a root-only pool costs a single allocation: the frame itself.
-// Namespaces are client-chosen, so a list scan would make a broadcast quadratic.
+// broadcastFrames caches the encoded "message" event of one broadcast, so a
+// fan-out to N connections encodes the message once rather than N times. The
+// root namespace, by far the most common, and the first other one get a whole
+// frame. Namespaces are client-chosen, so further ones are not given a copy of
+// the message each: their connections queue the array of the root frame, and
+// their own eventHead goes in front of it when it is written, see isShared.
 type broadcastFrames struct {
-	root   []byte
-	frames map[string][]byte
-	raw    []byte // the copy shared by recipients of a non-text message
+	root      []byte
+	other     []byte // the frame of namespace
+	namespace []byte
+	raw       []byte // the copy shared by recipients of a non-text message
+	polling   []byte // and its encoding for polling sessions
 }
 
+// frame returns the whole frame for namespace, or nil if it gets none.
 func (b *broadcastFrames) frame(namespace, message []byte) []byte {
 	if len(namespace) == 0 {
 		if b.root == nil {
@@ -1369,15 +1376,19 @@ func (b *broadcastFrames) frame(namespace, message []byte) []byte {
 		}
 		return b.root
 	}
-	if f, ok := b.frames[string(namespace)]; ok {
-		return f
+	if b.other == nil {
+		b.other, b.namespace = buildSIOEvent(namespace, EventMessage, message), namespace
 	}
-	f := buildSIOEvent(namespace, EventMessage, message)
-	if b.frames == nil {
-		b.frames = make(map[string][]byte)
+	if bytes.Equal(namespace, b.namespace) {
+		return b.other
 	}
-	b.frames[string(namespace)] = f
-	return f
+	return nil
+}
+
+// isShared reports a queued frame that lacks the eventHead: it starts with the
+// array of an event, a whole one with its packet type.
+func isShared(frame []byte) bool {
+	return len(frame) > 0 && frame[0] == '['
 }
 
 func (b *broadcastFrames) verbatim(message []byte) []byte {
@@ -1385,6 +1396,13 @@ func (b *broadcastFrames) verbatim(message []byte) []byte {
 		b.raw = utils.CopyBytes(message)
 	}
 	return b.raw
+}
+
+func (b *broadcastFrames) pollingBinary(message []byte) []byte {
+	if b.polling == nil {
+		b.polling = encodePollingBinary(message)
+	}
+	return b.polling
 }
 
 func (b *broadcastFrames) deliver(conn ws, message []byte, mType []int) {
@@ -1395,16 +1413,24 @@ func (b *broadcastFrames) deliver(conn ws, message []byte, mType []int) {
 	conn.Emit(message, mType...)
 }
 
-// emitShared is Emit for a fan-out: text messages reuse the per-namespace
-// frame from cache, other types one copy of message. The bytes are shared
-// read-only between the send queues of every recipient; nothing on the
-// write path mutates queued bytes.
+// emitShared is Emit for a fan-out: text messages reuse a frame from cache,
+// other types one copy of message. The bytes are shared read-only between
+// the send queues of every recipient; nothing on the write path mutates
+// queued bytes.
 func (kws *Websocket) emitShared(cache *broadcastFrames, message []byte, mType int) {
-	if mType != TextMessage {
+	switch {
+	case mType == BinaryMessage && kws.pollQ != nil:
+		// As text, or write would encode it once more.
+		kws.write(TextMessage, cache.pollingBinary(message))
+	case mType != TextMessage:
 		kws.write(mType, cache.verbatim(message))
-		return
+	default:
+		frame := cache.frame(kws.getNamespace(), message)
+		if frame == nil {
+			frame = cache.frame(nil, message)[2:]
+		}
+		kws.write(TextMessage, frame)
 	}
-	kws.write(TextMessage, cache.frame(kws.getNamespace(), message))
 }
 
 // Broadcast sends message to every connected session in the pool. When except
@@ -1848,13 +1874,13 @@ func (kws *Websocket) armCloseDeadline() time.Time {
 // getNamespace returns the Socket.IO namespace this connection is bound to,
 // or nil for the root namespace.
 //
-// The returned slice MUST NOT be mutated by callers. namespace is written
+// The returned slice MUST NOT be mutated by callers. eventHead is written
 // exactly once during the handshake and never reassigned; readers can
 // therefore alias the underlying bytes safely. All internal callers feed
 // it into append() which never mutates the source.
 func (kws *Websocket) getNamespace() []byte {
-	if ns := kws.namespace.Load(); ns != nil {
-		return *ns
+	if head := kws.eventHead.Load(); head != nil {
+		return (*head)[2 : len(*head)-1]
 	}
 	return nil
 }
@@ -2073,12 +2099,28 @@ func (kws *Websocket) send(ctx context.Context) {
 			if kws.writeTimeout > 0 {
 				_ = conn.SetWriteDeadline(time.Now().Add(kws.writeTimeout))
 			}
-			if err := conn.WriteMessage(msg.mType, msg.data); err != nil {
+			if err := kws.writeMessage(msg); err != nil {
 				kws.lost(err)
 				return
 			}
 		}
 	}
+}
+
+// writeMessage writes a queued message, a shared one without joining its two
+// parts, so that a slow client does not hold a copy of it.
+func (kws *Websocket) writeMessage(msg message) error {
+	if msg.mType != TextMessage || !isShared(msg.data) {
+		return kws.Conn.WriteMessage(msg.mType, msg.data)
+	}
+	w, err := kws.Conn.NextWriter(TextMessage)
+	if err != nil {
+		return err
+	}
+	// Close returns the error of a failed Write.
+	_, _ = w.Write(*kws.eventHead.Load())
+	_, _ = w.Write(msg.data)
+	return w.Close()
 }
 
 // writeCloseFrames puts the closing handshake on the wire: the SIO

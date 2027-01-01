@@ -1957,6 +1957,17 @@ func TestPollQueueOversizeFrameEmittedAlone(t *testing.T) {
 	require.Equal(t, big, frames[0])
 }
 
+// A frame that a fan-out shares counts with the head it still lacks.
+func TestPollQueueDrainCountsEventHead(t *testing.T) {
+	q := newPollQueue()
+	q.head = []byte("42/n,")
+	for range 3 {
+		q.enqueue([]byte(`["e"]`))
+	}
+	frames, _ := q.drain(context.Background(), 31) // 10+1+10+1+10 is one too many
+	require.Len(t, frames, 2)
+}
+
 // TestPollingHandshakeTimeoutEnforced verifies a polling client that
 // opens a session and never POSTs SIO CONNECT is torn down within the
 // configured HandshakeTimeout, parity with the WebSocket path.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/http"
 	"reflect"
 	"slices"
@@ -77,6 +78,8 @@ type pollQueue struct {
 	// enqueue drops ordinary frames once they are queued, and drain
 	// carries them whatever the byte cap.
 	terminal int
+	// head is the session's eventHead, for the frames that lack it.
+	head []byte
 	// notify is closed by the next signalLocked call after a successful
 	// enqueue or close, waking every blocked drain. It is recreated by
 	// drain after consuming frames so the next enqueue starts a fresh
@@ -203,6 +206,9 @@ func (q *pollQueue) drain(ctx context.Context, maxBytes int) ([][]byte, bool) {
 			for ; i < len(ordinary); i++ {
 				f := ordinary[i]
 				add := len(f)
+				if isShared(f) {
+					add += len(q.head)
+				}
 				if i > 0 {
 					add++
 				}
@@ -579,11 +585,13 @@ func drainPolling(c fiber.Ctx, kws *Websocket) error {
 	// either drains new frames or blocks on its own context.
 	kws.pollGate.Store(false)
 
-	body := encodePollingFrames(frames)
-
 	c.Set(fiber.HeaderContentType, "text/plain; charset=UTF-8")
 	c.Set(fiber.HeaderCacheControl, "no-store")
 
+	if slices.ContainsFunc(frames, isShared) {
+		return sendPollingFrames(c, frames, kws.pollQ.head)
+	}
+	body := encodePollingFrames(frames)
 	if len(body) == 0 {
 		if closed {
 			// Session terminated and nothing left to deliver. Match the
@@ -602,6 +610,26 @@ func drainPolling(c fiber.Ctx, kws *Websocket) error {
 		return c.Send(nil)
 	}
 	return c.Send(body)
+}
+
+// sendPollingFrames answers a poll with frames of which some are shared. They
+// are not joined: every session polling at the time would hold a copy.
+func sendPollingFrames(c fiber.Ctx, frames [][]byte, head []byte) error {
+	var body net.Buffers
+	for i, f := range frames {
+		if i > 0 {
+			body = append(body, []byte{eioPacketSeparator})
+		}
+		if isShared(f) {
+			body = append(body, head)
+		}
+		body = append(body, f)
+	}
+	size := 0
+	for _, part := range body {
+		size += len(part)
+	}
+	return c.SendStream(&body, size)
 }
 
 // encodePollingBinary returns the Engine.IO v4 polling text encoding of
