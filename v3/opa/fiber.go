@@ -27,6 +27,11 @@ type Config struct {
 	DeniedStatusCode      int
 	DeniedResponseMessage string
 	InputCreationMethod   InputCreationFunc
+	// AllowAmbiguousSlashes makes the middleware leave "%2F", "%5C", "\" and "//" in the
+	// path as they are. By default it also evaluates the path with all of them read as
+	// separators, as a handler does that uses a route param as a file name.
+	// Set it only if the params are opaque ids to every handler and upstream.
+	AllowAmbiguousSlashes bool
 }
 
 func New(cfg Config) fiber.Handler {
@@ -83,7 +88,7 @@ func New(cfg Config) fiber.Handler {
 			input["headers"] = headers
 		}
 		input, _ = copyStrings(input).(map[string]any)
-		allowed, err := evaluate(c, query, input, c.Method())
+		allowed, err := evaluate(c, query, input, c.Method(), cfg.AllowAmbiguousSlashes)
 		if err != nil {
 			// OPA errors can quote values the policy computed, so they go to the log, not the client.
 			log.Errorf("opa: error evaluating rego policy: %v", err)
@@ -92,7 +97,7 @@ func New(cfg Config) fiber.Handler {
 		}
 
 		if !allowed {
-			return cfg.deny(c, func() (string, bool) { return allowedMethods(c, query, input) })
+			return cfg.deny(c, func() (string, bool) { return allowedMethods(c, query, input, cfg.AllowAmbiguousSlashes) })
 		}
 
 		return c.Next()
@@ -135,7 +140,7 @@ func answer(c fiber.Ctx, status int, body string) {
 
 // allowedMethods lists the methods the policy allows for the request. It reports false
 // if input does not carry c.Method(), as the policy cannot be asked about another one then.
-func allowedMethods(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any) (string, bool) {
+func allowedMethods(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any, allowAmbiguousSlashes bool) (string, bool) {
 	if input["method"] != c.Method() {
 		return "", false
 	}
@@ -145,7 +150,7 @@ func allowedMethods(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]
 			continue
 		}
 		in := with(input, map[string]any{"method": method})
-		if allowed, err := evaluate(c, query, in, method); err == nil && allowed {
+		if allowed, err := evaluate(c, query, in, method, allowAmbiguousSlashes); err == nil && allowed {
 			methods = append(methods, method)
 		}
 	}
@@ -153,9 +158,13 @@ func allowedMethods(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]
 }
 
 // evaluate reports whether the policy allows input, the input for a request with method.
-// The router serves other readings of the request alike, so the policy has to allow those too.
-func evaluate(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any, method string) (bool, error) {
-	for _, in := range routerInputs(c, input, method) {
+// The router and handlers may read the request in other ways too, so the policy has to allow those as well.
+func evaluate(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any, method string, allowAmbiguousSlashes bool) (bool, error) {
+	inputs, ok := routerInputs(c, input, method, allowAmbiguousSlashes)
+	if !ok {
+		return false, nil
+	}
+	for _, in := range inputs {
 		if res, err := query.Eval(context.Background(), rego.EvalInput(in)); err != nil || !res.Allowed() {
 			return false, err
 		}
@@ -163,13 +172,18 @@ func evaluate(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any, m
 	return true, nil
 }
 
-// routerInputs returns input and a copy of it for each other reading of the request: with each other path spelling,
-// if input carries c.Path(), with GET for HEAD, which the router answers with GET handlers unless
-// DisableHeadAutoRegister, and with the host and cookies as Fiber reads them.
-func routerInputs(c fiber.Ctx, input map[string]any, method string) []map[string]any {
+// routerInputs returns input and a copy of it for each other reading of the request, at most four times maxPaths:
+// with every spelling of the path, if input carries c.Path(), with GET for HEAD, which the router answers with GET
+// handlers unless DisableHeadAutoRegister, and with the host and cookies as Fiber reads them. It reports false if the
+// policy cannot judge the path.
+func routerInputs(c fiber.Ctx, input map[string]any, method string, allowAmbiguousSlashes bool) ([]map[string]any, bool) {
 	inputs := []map[string]any{input}
 	if input["path"] == c.Path() {
-		for _, path := range routerPaths(c) {
+		paths, ok := routePaths(c, method, allowAmbiguousSlashes)
+		if !ok {
+			return nil, false
+		}
+		for _, path := range paths[1:] {
 			inputs = append(inputs, with(input, map[string]any{"path": path}))
 		}
 	}
@@ -183,7 +197,7 @@ func routerInputs(c fiber.Ctx, input map[string]any, method string) []map[string
 			inputs = append(inputs, with(in, served))
 		}
 	}
-	return inputs
+	return inputs, true
 }
 
 // with returns a copy of input that has these values too.
@@ -231,33 +245,6 @@ func readCookies(c fiber.Ctx) string {
 		cookies = append(cookies, string(name)+"="+string(value))
 	}
 	return strings.Join(cookies, "; ")
-}
-
-// routerPaths returns the other spellings of c.Path() the router works with: slash-trimmed,
-// which route params are cut from, and that case-folded, which routes match on.
-func routerPaths(c fiber.Ctx) []string {
-	path := utils.CopyString(c.Path())
-	cfg := c.App().Config()
-	var paths []string
-
-	trimmed := path
-	if !cfg.StrictRouting && len(trimmed) > 1 {
-		trimmed = utils.TrimRight(trimmed, '/')
-		// Slashes alone are the root, as in the router.
-		if trimmed == "" {
-			trimmed = "/"
-		}
-	}
-	if trimmed != path {
-		paths = append(paths, trimmed)
-	}
-
-	if !cfg.CaseSensitive {
-		if routed := utilsstrings.ToLower(trimmed); routed != trimmed {
-			paths = append(paths, routed)
-		}
-	}
-	return paths
 }
 
 func (c *Config) fillAndValidate() error {

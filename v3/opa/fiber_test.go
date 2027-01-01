@@ -367,7 +367,7 @@ allow if {
 		{path: "/doc/ABC/", statusCode: 400},
 		{path: "/doc/abc/", statusCode: 200},
 		{config: fiber.Config{CaseSensitive: true}, path: "/ADMIN/secret", statusCode: 404},
-		{config: fiber.Config{StrictRouting: true}, path: "/private/", statusCode: 404},
+		{config: fiber.Config{StrictRouting: true}, path: "/private/", statusCode: 400},
 	}
 
 	ok := func(ctx fiber.Ctx) error {
@@ -391,6 +391,79 @@ allow if {
 
 		assert.NoError(t, err)
 		assert.Equal(t, tC.statusCode, resp.StatusCode, tC.path)
+	}
+}
+
+func TestOpaRequestPathIsEvaluatedInEverySpelling(t *testing.T) {
+	strict := fiber.Config{StrictRouting: true}
+
+	testCases := []struct {
+		desc   string
+		config fiber.Config
+		opaque bool // AllowAmbiguousSlashes
+		use    string
+		route  string
+		path   string
+		want   []string // nil if the request is refused without asking the policy
+	}{
+		{desc: "plain path", route: "/docs/:id", path: "/docs/q3plan", want: []string{"/docs/q3plan"}},
+		{desc: "constant part in upper case", route: "/docs/:id", path: "/DOCS/Q3Plan", want: []string{"/DOCS/Q3Plan", "/docs/Q3Plan", "/docs/q3plan"}},
+		{desc: "constant part in the segment of a param", route: "/export/:name.json", path: "/export/ABC.JSON", want: []string{"/export/ABC.JSON", "/export/ABC.json", "/export/abc.json"}},
+		{desc: "param that holds a slash", route: "/export/:name.:ext", path: "/Export/A/B.Csv", want: []string{"/Export/A/B.Csv", "/export/A/B.Csv", "/export/a/b.csv"}},
+		{desc: "constant part behind a wildcard", route: "/f/*/raw/:id", path: "/f/A/RAW/B/RAW/C", want: []string{"/f/A/RAW/B/RAW/C", "/f/A/RAW/B/raw/C", "/f/a/raw/b/raw/c"}},
+		{desc: "optional param left out", route: "/orgs/:org/tickets/:id?", path: "/orgs/HR/TICKETS", want: []string{"/orgs/HR/TICKETS", "/orgs/HR/tickets", "/orgs/hr/tickets"}},
+		{desc: "handler on a prefix", use: "/files", path: "/FILES/Plan.txt", want: []string{"/FILES/Plan.txt", "/files/Plan.txt", "/files/plan.txt"}},
+		{desc: "middleware of the route", use: "/apiV1", route: "/apiV1/getUser/:id", path: "/apiV1/getUser/Bob", want: []string{"/apiV1/getUser/Bob", "/apiv1/getuser/Bob", "/apiv1/getuser/bob"}},
+		{desc: "handler on a prefix in front of the route", use: "/apiV1", route: "/apiV1/:org/reports/:id", path: "/apiV1/hr/Reports/q3", want: []string{"/apiV1/hr/Reports/q3", "/apiv1/hr/Reports/q3", "/apiv1/hr/reports/q3"}},
+		{desc: "route with two wildcards in a row", use: "/apiV1", route: "/apiV1/**.csv", path: "/apiV1/Plan.csv", want: []string{"/apiV1/Plan.csv", "/apiv1/Plan.csv", "/apiv1/plan.csv"}},
+		{desc: "case-sensitive router", config: fiber.Config{CaseSensitive: true}, route: "/docs/:id", path: "/docs/Q3Plan", want: []string{"/docs/Q3Plan"}},
+		{desc: "escape of a byte that needs none", route: "/u/:mail", path: "/u/jo%40example.com", want: []string{"/u/jo%40example.com", "/u/jo@example.com"}},
+		{desc: "escape of a byte that needs one", route: "/files/:name", path: "/files/a%20b.csv", want: []string{"/files/a%20b.csv"}},
+		{desc: "raw byte that needs an escape", route: "/files/:name", path: "/files/\u00fc.csv", want: []string{"/files/\u00fc.csv", "/files/%C3%BC.csv", "/files/%c3%bc.csv"}},
+		{desc: "escaped slash", route: "/files/:name", path: "/files/.%2Fa.csv", want: []string{"/files/.%2Fa.csv", "/files/.%2fa.csv", "/files/a.csv"}},
+		{desc: "escaped slash in two params", route: "/p/:id/:name", path: "/p/1%5C2/%5Ca", want: []string{"/p/1%5C2/%5Ca", "/p/1%5c2/%5ca", "/p/1%5C2/a", "/p/1%5c2/a", "/p/1/2/%5Ca", "/p/1/2/%5ca", "/p/1/2/a"}},
+		{desc: "escaped slash behind a constant part", route: "/@:user", path: "/@%2Fbob", want: []string{"/@%2Fbob", "/@%2fbob", "/@/bob", "/@bob"}},
+		{desc: "escaped slash at the end", route: "/files/:name", path: "/files/a%2F.", want: []string{"/files/a%2F.", "/files/a%2f.", "/files/a%2F./", "/files/a%2f./", "/files/a", "/files/a/"}},
+		{desc: "empty segment", route: "/files/*", path: "/files//a/b.csv", want: []string{"/files//a/b.csv", "/files/a/b.csv"}},
+		{desc: "empty optional param", route: "/files/:dir?/*", path: "/FILES//Plan.txt", want: []string{"/FILES//Plan.txt", "/files//Plan.txt", "/files//plan.txt", "/FILES/Plan.txt", "/files/Plan.txt", "/files/plan.txt"}},
+		{desc: "dots in a name", route: "/export/:name.json", path: "/export/a..b.json", want: []string{"/export/a..b.json"}},
+		{desc: "dot segment as a param", route: "/export/:name.json", path: "/export/...json"},
+		{desc: "dot segment behind a param of one byte", route: "/f/:a:b.txt", path: "/F/x...txt"},
+		{desc: "dot segment behind an escaped slash", route: "/files/*", path: "/files/a/..%2Fb.csv"},
+		{desc: "ambiguous slashes allowed", opaque: true, route: "/p/:id", path: "/p/..%2F1%40a%2F", want: []string{"/p/..%2F1%40a%2F", "/p/..%2f1%40a%2f", "/p/..%2F1@a%2F", "/p/..%2f1@a%2f"}},
+		{desc: "strict router, optional param", config: strict, route: "/tickets/:id?", path: "/tickets/", want: []string{"/tickets/", "/tickets"}},
+		{desc: "strict router, handler on a prefix", config: strict, use: "/tickets", path: "/tickets/", want: []string{"/tickets/", "/tickets"}},
+		{desc: "strict router, route with a slash", config: strict, use: "/tickets", route: "/tickets/:id/", path: "/tickets/A1/", want: []string{"/tickets/A1/", "/tickets/a1/"}},
+		{desc: "line feed", config: fiber.Config{UnescapePath: true}, route: "/docs/:id", path: "/docs/a%0A"},
+		{desc: "too many spellings", route: "/:a/:b/:c/:d/:e", path: "/1%2F/2%2F/3%2F/4%2F/5%2F"},
+	}
+
+	for _, tC := range testCases {
+		kept := keepInputs()
+		app := fiber.New(tC.config)
+		app.Use(New(Config{
+			RegoQuery:             "data.example.authz.allow",
+			RegoPolicy:            bytes.NewBufferString("package example.authz\n\nallow if test.keep(input.path)\n"),
+			AllowAmbiguousSlashes: tC.opaque,
+		}))
+		if tC.use != "" {
+			app.Use(tC.use, func(ctx fiber.Ctx) error { return ctx.Next() })
+		}
+		if tC.route != "" {
+			app.Get(tC.route, func(ctx fiber.Ctx) error { return ctx.SendStatus(200) })
+		}
+
+		r := httptest.NewRequest("GET", "/", nil)
+		r.URL.Opaque = tC.path // sent as it is
+		resp, err := app.Test(r, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+
+		assert.NoError(t, err)
+		assert.Equal(t, tC.want == nil, resp.StatusCode == fiber.StatusBadRequest, tC.desc)
+		var paths []string
+		for _, path := range *kept {
+			paths = append(paths, string(path.(ast.String)))
+		}
+		assert.ElementsMatch(t, tC.want, paths, tC.desc)
 	}
 }
 
@@ -822,6 +895,7 @@ default allow := false
 allow if {
 	input.method in {"GET", "POST"}
 	input.path != "/closed"
+	input.path != "/docs/Closed"
 }
 
 allow if {
@@ -843,8 +917,10 @@ allow if {
 		{desc: "HEAD allowed with GET", method: "DELETE", path: "/head", want: []string{"GET, HEAD, POST, PUT"}},
 		{desc: "HEAD request", method: "HEAD", path: "/open", want: []string{"GET, POST"}},
 		{desc: "path refused in the router's spelling", method: "DELETE", path: "/CLOSED/", want: []string{""}},
+		{desc: "path refused as the GET route serves it", method: "DELETE", path: "/DOCS/Closed", want: []string{"POST"}},
 		{desc: "no method allowed", method: "GET", path: "/closed", want: []string{""}},
 		{desc: "repeated header", method: "GET", path: "/open", tenants: []string{"a", "b"}, want: []string{""}},
+		{desc: "path the policy cannot judge", method: "GET", path: "/open/..%2Fclosed", want: []string{""}},
 		{desc: "Allow of the app", method: "DELETE", path: "/open", allow: "PATCH", want: []string{"PATCH"}},
 		{
 			desc: "input without the method", method: "DELETE", path: "/open",
@@ -867,6 +943,9 @@ allow if {
 			DeniedStatusCode:    fiber.StatusMethodNotAllowed,
 			InputCreationMethod: tC.input,
 		}))
+		app.Get("/docs/:id", func(ctx fiber.Ctx) error {
+			return ctx.SendStatus(200)
+		})
 		app.All("/*", func(ctx fiber.Ctx) error {
 			return ctx.SendStatus(200)
 		})
@@ -899,14 +978,19 @@ func TestOpaQueryNamesWithInvalidUTF8StayApart(t *testing.T) {
 	}
 }
 
-func TestOpaInputOutlivesTheRequest(t *testing.T) {
-	var kept []ast.Value
+// keepInputs adds a built-in test.keep, which is true for any value, and returns the values it gets.
+func keepInputs() *[]ast.Value {
+	kept := new([]ast.Value)
 	rego.RegisterBuiltin1(&rego.Function{Name: "test.keep", Decl: types.NewFunction(types.Args(types.A), types.B)},
 		func(_ rego.BuiltinContext, input *ast.Term) (*ast.Term, error) {
-			kept = append(kept, input.Value)
+			*kept = append(*kept, input.Value)
 			return ast.BooleanTerm(true), nil
 		})
+	return kept
+}
 
+func TestOpaInputOutlivesTheRequest(t *testing.T) {
+	kept := keepInputs()
 	app := fiber.New()
 	app.Use(New(Config{
 		RegoQuery:          "data.example.authz.allow",
@@ -940,8 +1024,8 @@ func TestOpaInputOutlivesTheRequest(t *testing.T) {
 	resp, err := app.Test(r, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
 	assert.NoError(t, err)
 	assert.Equal(t, 200, resp.StatusCode)
-	assert.Len(t, kept, 2)
-	for i, input := range kept {
+	assert.Len(t, *kept, 2)
+	for i, input := range *kept {
 		assert.JSONEq(t, `{
 			"path": "`+[]string{"/first/", "/first"}[i]+`",
 			"nested": {"alice": ["alice", null]},
