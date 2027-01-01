@@ -649,6 +649,54 @@ func TestCloseConnNilsConnField(t *testing.T) {
 	require.Nil(t, kws.Conn)
 }
 
+// serve runs the handlers behind an in-memory listener until the test ends and
+// returns a func that opens a connection to them.
+func serve(t *testing.T, handlers ...any) (dial func(query string) *websocket.Conn) {
+	t.Helper()
+	app := fiber.New()
+	app.Get("/", handlers[0], handlers[1:]...)
+	ln := fasthttputil.NewInmemoryListener()
+	t.Cleanup(func() {
+		_ = app.Shutdown()
+		_ = ln.Close()
+	})
+	go func() { _ = app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
+	return func(query string) *websocket.Conn {
+		t.Helper()
+		conn, _, err := dialWithRetry(&websocket.Dialer{
+			NetDial:          func(_, _ string) (net.Conn, error) { return ln.Dial() },
+			HandshakeTimeout: 5 * time.Second,
+		}, "ws://"+ln.Addr().String()+"/"+query)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+		return conn
+	}
+}
+
+func TestPackageVarsAreReadAtUpgrade(t *testing.T) {
+	resetState()
+	defer func(size, retries int, interval, retry time.Duration) {
+		SendQueueSize, MaxSendRetry, PongTimeout, RetrySendTimeout = size, retries, interval, retry
+	}(SendQueueSize, MaxSendRetry, PongTimeout, RetrySendTimeout)
+
+	accepted := make(chan *Websocket, 1)
+	handler := New(func(kws *Websocket) { accepted <- kws })
+	SendQueueSize, MaxSendRetry, PongTimeout, RetrySendTimeout = 4, 2, 10*time.Second, time.Millisecond
+	conn := serve(t, handler)("")
+
+	kws := <-accepted
+	require.Equal(t, 4, cap(kws.queue))
+	require.Equal(t, 2, kws.settings.maxSendRetry)
+	require.Equal(t, 10*time.Second, kws.settings.pingInterval)
+	require.Equal(t, 30*time.Second, kws.settings.readIdleTimeout)
+	require.Equal(t, time.Millisecond, kws.settings.retrySendTimeout)
+
+	// The vars are restored only once the connection no longer reads them.
+	require.NoError(t, conn.Close())
+	require.Eventually(t, func() bool { return len(pool.snapshot()) == 0 }, 5*time.Second, time.Millisecond)
+}
+
 func TestHeartbeatDefaultsMirrorSocketIO(t *testing.T) {
 	s := resolveSettings(Config{})
 	require.Equal(t, 25*time.Second, s.pingInterval)

@@ -416,8 +416,8 @@ func NewWithConfig(callback func(kws *Websocket), eventCfg Config, wsConfig ...w
 	if callback == nil {
 		panic("websocket/event: callback must not be nil")
 	}
-	s := resolveSettings(eventCfg)
 	return websocket.New(func(c *websocket.Conn) {
+		s := resolveSettings(eventCfg) // here, as the package vars can be set after New
 		kws := &Websocket{
 			Conn:     c,
 			settings: s,

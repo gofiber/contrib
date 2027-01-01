@@ -164,7 +164,8 @@ counterpart.
 The legacy package-level vars (`PongTimeout`, `RetrySendTimeout`,
 `MaxSendRetry`, `SendQueueSize`, `ReadTimeout`) are still read once per
 connection at upgrade time for backwards compatibility, but mutating them
-after a connection is established has no effect on running goroutines.
+after a connection is established has no effect on running goroutines. Set
+them before the server accepts connections, as they are read without a lock.
 Prefer `NewWithConfig` for new code.
 
 ## Thread safety
