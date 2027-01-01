@@ -1,6 +1,8 @@
 package otel
 
 import (
+	"strings"
+
 	"github.com/gofiber/fiber/v3"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
@@ -200,10 +202,16 @@ func WithCapturedResponseHeaders(headers ...string) Option {
 }
 
 // WithRedactedQueryParams redacts these query parameters in url.query, in addition to the
-// ones semconv names. Names are matched case-sensitively.
+// ones semconv names. Names are matched case-sensitively, and token also stands for token[],
+// token[key] and auth[token].
 func WithRedactedQueryParams(params ...string) Option {
 	return optionFunc(func(cfg *config) {
-		cfg.RedactedQueryParams = append(cfg.RedactedQueryParams, params...)
+		for _, param := range params {
+			// A list named token[] is read from token as well; an empty name would match every nested key.
+			if param = strings.TrimFunc(param, isKeyNotation); param != "" {
+				cfg.RedactedQueryParams = append(cfg.RedactedQueryParams, param)
+			}
+		}
 	})
 }
 

@@ -37,10 +37,10 @@ const querySlack = 16
 // copied into one buffer, since fasthttp reuses its own once the handler returns.
 func (m *middleware) startAttributes(c fiber.Ctx, r *request, settings *appSettings) []attribute.KeyValue {
 	request := c.Request()
-	uri := request.URI()
 	host := c.Hostname()
-	path := uri.Path()
-	rawQuery := uri.QueryString()
+	// Not URI().Path(), which resolves an encoded slash before "..", and so may name another path than the routed one.
+	path := c.Path()
+	rawQuery := request.URI().QueryString()
 	rawUserAgent := request.Header.UserAgent()
 
 	var (
@@ -450,19 +450,33 @@ func appendRedactedQuery(dst, query []byte, extra []string) []byte {
 	}
 }
 
+// isKeyNotation reports the characters Fiber's binder takes a query key apart at, as in auth[token].
+func isKeyNotation(r rune) bool {
+	return r == '[' || r == ']' || r == '.'
+}
+
 // isSensitiveQueryParam matches the name as Fiber decodes it, case-sensitively, as semconv specifies.
+// A nested key is matched by its parts, as an index or a map key may be among them; the binder drops
+// empty brackets.
 func isSensitiveQueryParam(key []byte, extra []string) bool {
 	if bytes.ContainsAny(key, "%+") {
 		var decoded [64]byte
 		key = fasthttp.AppendUnquotedArg(decoded[:0], key)
 	}
-	for _, sensitive := range sensitiveQueryParams {
-		if string(key) == sensitive {
+	matches := func(name string) bool { return string(key) == name }
+	if bytes.ContainsFunc(key, isKeyNotation) {
+		parts := strings.FieldsFunc(strings.ReplaceAll(string(key), "[]", ""), isKeyNotation)
+		matches = func(name string) bool {
+			for part := range strings.FieldsFuncSeq(name, isKeyNotation) {
+				if !slices.Contains(parts, part) {
+					return false
+				}
+			}
 			return true
 		}
 	}
 
-	return slices.Contains(extra, string(key))
+	return slices.ContainsFunc(sensitiveQueryParams[:], matches) || slices.ContainsFunc(extra, matches)
 }
 
 // HasBasicAuth returns the username of a Basic Authorization header value, if it is one.

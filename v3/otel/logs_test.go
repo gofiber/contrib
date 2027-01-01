@@ -358,3 +358,21 @@ func Test_LoggerProvider_PanicInFormatterKeepsRecord(t *testing.T) {
 	require.Equal(t, otellog.SeverityError, recs[0].record.Severity())
 	require.Equal(t, "panic", recs[0].attrs["error.type"].AsString())
 }
+
+// fasthttp's own path resolves an encoded slash and empty segments before "..", and so names another resource.
+func Test_RecordedPathIsTheRoutedPath(t *testing.T) {
+	t.Parallel()
+
+	lp := &recordingLoggerProvider{}
+	app, sr := newTracedApp(t, fiber.Config{}, WithLoggerProvider(lp))
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/users/42/..%2f77%2fx/..", nil))
+	require.NoError(t, err)
+
+	spans := sr.Ended()
+	require.Len(t, spans, 1)
+	require.Contains(t, spans[0].Attributes(), attribute.String("url.path", "/users/42/"))
+	recs := lp.records()
+	require.Len(t, recs, 1)
+	require.Equal(t, "/users/42/", recs[0].attrs["url.path"].AsString())
+	require.Equal(t, "GET /users/42/", recs[0].record.Body().AsString())
+}

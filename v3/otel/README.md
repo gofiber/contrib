@@ -147,7 +147,9 @@ Everything known before the handler runs is set when the span starts, so that
 samplers can see it, as the semantic conventions ask. `url.scheme`,
 `server.address` and `client.address` honor `X-Forwarded-Proto`,
 `X-Forwarded-Host` and the configured `ProxyHeader` only from a proxy Fiber
-trusts - see `fiber.Config.TrustProxy`.
+trusts - see `fiber.Config.TrustProxy`. `url.path` is `c.Path()`, the path Fiber
+routes on: escapes such as `%2F` and `%20` stay encoded unless
+`fiber.Config.UnescapePath` is set.
 
 Bytes of the request that are not valid UTF-8 are replaced by `U+FFFD` in
 `url.path`, `url.query`, `server.address`, `client.address`,
@@ -173,7 +175,8 @@ app.Use(fiberotel.New(fiberotel.WithRedactedQueryParams("token", "api_key")))
 ```
 
 Names are matched as Fiber decodes them, so `s%69g` counts as `sig`, and
-case-sensitively, as the semantic conventions specify.
+case-sensitively, as the semantic conventions specify. `token` also covers
+`token[]`, `token[key]` and `auth[token]`, the notations `c.Bind().Query` reads.
 
 ### Captured headers
 

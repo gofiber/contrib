@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
@@ -13,7 +14,7 @@ import (
 // startLog reads what the record needs while c is ours: once timeout.New gives up, the handler owns it.
 func (m *middleware) startLog(c fiber.Ctx, r *request) {
 	r.scheme = c.Scheme()
-	r.path = validString(string(c.Request().URI().Path()))
+	r.path = validString(utils.CopyString(c.Path()))
 	r.serverPort = m.serverPort(c)
 }
 

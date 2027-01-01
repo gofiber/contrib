@@ -2434,6 +2434,7 @@ func TestInvalidUTF8RequestValuesAreReplaced(t *testing.T) {
 			sr := tracetest.NewSpanRecorder()
 			app := fiber.New(fiber.Config{
 				DisableHeaderNormalizing: disableNormalizing,
+				UnescapePath:             true,
 				// app.Test connects from 0.0.0.0.
 				TrustProxy:       true,
 				TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}},
@@ -2450,7 +2451,7 @@ func TestInvalidUTF8RequestValuesAreReplaced(t *testing.T) {
 				return c.SendStatus(http.StatusNoContent)
 			})
 
-			// fasthttp decodes %ff in the path to the byte 0xff; the query keeps it encoded, so send it raw.
+			// UnescapePath decodes %ff in the path to the byte 0xff; the query keeps it encoded, so send it raw.
 			r := httptest.NewRequest(http.MethodGet, "/users/%ff?q=\xff", nil)
 			// Fiber v3.9 refuses such a Host, but not one that a trusted proxy reports.
 			r.Header["X-Forwarded-Host"] = []string{"a\xffb"}
@@ -2590,6 +2591,20 @@ func TestRedactedQueryParams(t *testing.T) {
 	spans := sr.Ended()
 	require.Len(t, spans, 1)
 	assert.Contains(t, spans[0].Attributes(), semconv.URLQuery("token=REDACTED&q=otel&sig=REDACTED&api_key=REDACTED&Token=kept"))
+}
+
+// Bind().Query reads token[] as token and auth[secret] as auth.secret, and a name may be given in either form.
+func TestRedactedQueryParamsInBrackets(t *testing.T) {
+	t.Parallel()
+
+	app, sr := newTracedApp(t, fiber.Config{}, WithRedactedQueryParams("token", "key[]", "auth[secret]", ""))
+
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/?token[]=a&key=b&auth[secret]=c&auth.secret=d&q[]=otel", nil))
+	require.NoError(t, err)
+
+	spans := sr.Ended()
+	require.Len(t, spans, 1)
+	assert.Contains(t, spans[0].Attributes(), semconv.URLQuery("token[]=REDACTED&key=REDACTED&auth[secret]=REDACTED&auth.secret=REDACTED&q[]=otel"))
 }
 
 func TestResponsePropagators(t *testing.T) {
@@ -3925,6 +3940,8 @@ func TestAppendRedactedQuery(t *testing.T) {
 		{name: "invalid escape kept", query: "s%zzg=abc", want: "s%zzg=abc"},
 		{name: "extra name", query: "token=abc&q=1", extra: []string{"token"}, want: "token=REDACTED&q=1"},
 		{name: "encoded extra name", query: "to%6Ben=abc", extra: []string{"token"}, want: "to%6Ben=REDACTED"},
+		{name: "list, map and nested key", query: "sig%5B%5D=a&s[]ig=b&sig[k]=c&a[0][sig]=d&a[sigs]=e", want: "sig%5B%5D=REDACTED&s[]ig=REDACTED&sig[k]=REDACTED&a[0][sig]=REDACTED&a[sigs]=e"},
+		{name: "nested name", query: "a[b]=1&a[0][b]=2&a=3&b=4", extra: []string{"a.b"}, want: "a[b]=REDACTED&a[0][b]=REDACTED&a=3&b=4"},
 	}
 
 	for _, tc := range testCases {
