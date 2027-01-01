@@ -68,7 +68,7 @@ func New(config Config) fiber.Handler {
 			return handlerErr // Fiber gets the handler's own error, unchanged
 		}
 		err = cfg.OnReject(c, cmp.Or(refusal, err))
-		if !c.IsAbandoned() { // OnReject may have called c.Next
+		if !timedOut(c) && !c.IsAbandoned() { // OnReject may have called c.Next
 			c.Locals(refusedKey{}, true)
 		}
 		return err
@@ -128,14 +128,22 @@ func run(ctx context.Context, executor failsafego.Executor[any], fn func() (any,
 
 // outcome returns the error to judge the request by, and whether a failsafe further in refused it.
 func outcome(c fiber.Ctx, handlerErr error) (err error, refused bool) {
-	if !c.IsAbandoned() {
-		return handlerErr, c.Locals(refusedKey{}) != nil
-	}
-	// timeout.New gave up on the handler, or an event stream is open. Either may still be using c.
-	if c.RequestCtx().LastTimeoutErrorResponse() != nil {
+	if timedOut(c) {
 		return fiber.ErrServiceUnavailable, false // even if OnTimeout answers with a 4xx
 	}
-	return handlerErr, false
+	if c.IsAbandoned() {
+		return handlerErr, false // an event stream is open, and may still be using c
+	}
+	return handlerErr, c.Locals(refusedKey{}) != nil
+}
+
+// timedOut reports whether timeout.New gave up on the handler, which may still be using c.
+func timedOut(c fiber.Ctx) bool {
+	if c.RequestCtx().LastTimeoutErrorResponse() == nil {
+		return false
+	}
+	c.Abandon() // an app that is run by hand on this RequestCtx has only abandoned a Ctx of its own
+	return true
 }
 
 // unreadable reports a request that Fiber's server could not read. Fiber still runs Use

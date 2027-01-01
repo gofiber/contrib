@@ -572,16 +572,21 @@ func TestAHandlerThatOutlivesItsTimeout(t *testing.T) {
 		onTimeout fiber.Handler
 		status    int
 		returned  error
+		byHand    bool // in an app of its own, which the handler runs on the same RequestCtx
 	}{
-		"directly inside": {next, nil, 503, fiber.ErrServiceUnavailable},
+		"directly inside": {next, nil, 503, fiber.ErrServiceUnavailable, false},
 		"behind a swallowed error": {
-			func(c fiber.Ctx) error { _ = c.Next(); return nil }, nil, 503, nil,
+			func(c fiber.Ctx) error { _ = c.Next(); return nil }, nil, 503, nil, false,
 		},
 		"let through by OnReject": {
-			failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), OnReject: letThrough}), nil, 503, fiber.ErrServiceUnavailable,
+			failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), OnReject: letThrough}), nil, 503, fiber.ErrServiceUnavailable, false,
 		},
 		"answered with a 408": {
-			next, func(fiber.Ctx) error { return fiber.ErrRequestTimeout }, 408, fiber.ErrRequestTimeout,
+			next, func(fiber.Ctx) error { return fiber.ErrRequestTimeout }, 408, fiber.ErrRequestTimeout, false,
+		},
+		"in an app run by hand": {next, nil, 503, nil, true},
+		"in an app run by hand, let through by OnReject": {
+			failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), OnReject: letThrough}), nil, 503, nil, true,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -599,7 +604,7 @@ func TestAHandlerThatOutlivesItsTimeout(t *testing.T) {
 					return failsafe.ConfigDefault.IsFailure(c, err)
 				},
 			}), tc.between)
-			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+			handler := timeout.New(func(c fiber.Ctx) error {
 				defer close(done)
 				for i := 0; ; i++ {
 					select {
@@ -611,7 +616,13 @@ func TestAHandlerThatOutlivesItsTimeout(t *testing.T) {
 						c.Locals(i - 1)
 					}
 				}
-			}, timeout.Config{Timeout: time.Millisecond, OnTimeout: tc.onTimeout}))
+			}, timeout.Config{Timeout: time.Millisecond, OnTimeout: tc.onTimeout})
+			if tc.byHand {
+				inner := fiber.New()
+				inner.Get("/", handler)
+				handler = func(c fiber.Ctx) error { inner.Handler()(c.RequestCtx()); return nil }
+			}
+			app.Get("/", handler)
 			status, _ := get(t, app, "/")
 			close(answered)
 			<-done
