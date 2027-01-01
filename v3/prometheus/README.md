@@ -187,17 +187,18 @@ not worth it to you.
 
 Requests that miss every registered route are not recorded unless
 `TrackUnmatchedRequests` is enabled, in which case they are labeled with
-`UnmatchedRouteLabel`. One caveat comes with that flag: a request fasthttp
-rejects before routing — a body over `BodyLimit`, oversized headers, a read
-timeout — is counted as a `200`. Fiber answers those through its server error
-handler, which replays the `Use` chain with non-`Use` routes skipped and writes
-the real status only afterwards, and Fiber v3.5.0 offers no way to tell that
-replay apart from an ordinary request answered by `Use` handlers.
+`UnmatchedRouteLabel`. Those include the requests fasthttp rejects before
+routing — a body over `BodyLimit`, oversized headers, a read timeout — whichever
+path they name: Fiber runs the `Use` chain for them, with non-`Use` routes
+skipped, and answers afterwards. Such a request is recorded with the status of
+the rejection and without payload sizes, and it is never answered with the
+metrics page. A rejection with a `5xx`, for a connection that was reset or an
+unknown transfer coding, is not recorded.
 
-fasthttp does not stamp such a request either. On a keep-alive connection it
-still carries the previous request's timestamp, and timing it from there would
-add however long the connection sat idle — a duration the client chooses. So
-with the flag on, unmatched requests are timed from when this middleware runs,
+fasthttp does not stamp such a request. On a keep-alive connection it still
+carries the previous request's timestamp, and timing it from there would add
+however long the connection sat idle — a duration the client chooses. So with
+the flag on, unmatched requests are timed from when this middleware runs,
 and middleware mounted before it is not part of their duration. Matched requests
 keep fasthttp's timestamp, which is always fresh for them; the flag still costs
 them a clock read, because whether a request matched is only known once the
@@ -438,6 +439,8 @@ That applies only to requests it records. When the middleware stands aside —
 `Next` returns true, every metric family is disabled, or the route matched a
 `SkipURIs` pattern — there is no status code to be gained, so the error is
 returned unchanged and surfaces where it would without the middleware mounted.
+For a request fasthttp rejected before routing, Fiber runs the error handler
+itself, with the rejection; the error of the handler chain is dropped.
 
 A request is recorded once, also when the error handler or a handler after this
 middleware calls `c.RestartRouting()`. One that `Next` or `SkipURIs` excluded

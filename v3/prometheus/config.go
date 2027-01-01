@@ -107,8 +107,8 @@ type Config struct {
 
 	// TrackUnmatchedRequests records requests that do not resolve to a registered
 	// Fiber route, timing them from this middleware rather than from fasthttp's
-	// timestamp. Known limitation: a request fasthttp rejects before routing is
-	// counted as a 200 - see the README. Optional. Default: false.
+	// timestamp. Requests fasthttp rejects before routing are among them - see the
+	// README. Optional. Default: false.
 	TrackUnmatchedRequests bool
 
 	// UnmatchedRouteLabel is the path label used for unmatched requests. A label value

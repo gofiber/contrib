@@ -823,7 +823,9 @@ func (m *middleware) handle(ctx fiber.Ctx) error {
 		return ctx.Next()
 	}
 
-	if normalizePath(ctx.Path()) == m.metricsPath {
+	// No route guarding the page ran for a refused request, and the headers set for the page
+	// would be sent with Fiber's answer to the refusal.
+	if normalizePath(ctx.Path()) == m.metricsPath && refusalStatus(ctx) == 0 {
 		return m.serveMetrics(ctx)
 	}
 
@@ -884,11 +886,12 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 		return ctx.Next()
 	}
 	request.SetUserValue(handlingErrorKey{m}, mark)
-	excluded := false
+	refusal, excluded := refusalStatus(ctx), false
 	defer func() { // the chain may panic
-		// The mark stays on a request SkipURIs excludes, or a restart would bring it back, and on
+		// The mark stays on a request SkipURIs excludes, or a restart would bring it back, on a
+		// refused one, as Fiber runs the error handler next and that may restart routing, and on
 		// one that timed out, whose handler may still be using the user values.
-		if !excluded && timedOutResponse(ctx) == nil {
+		if !excluded && refusal == 0 && timedOutResponse(ctx) == nil {
 			request.SetUserValue(handlingErrorKey{m}, outer)
 		}
 	}()
@@ -920,10 +923,11 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	}
 
 	// Before the chain: a handler may close the stream or drop the parsed form, and one
-	// that timed out goes on using the request after the chain has returned.
+	// that timed out goes on using the request after the chain has returned. A refused
+	// request was not read to its end.
 	var received float64
 	var receivedKnown bool
-	if m.requestSize != nil {
+	if m.requestSize != nil && refusal == 0 {
 		received, receivedKnown = receivedBodySize(ctx)
 	}
 
@@ -938,10 +942,12 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	}
 
 	routePath, matched, ok := m.pathLabel(ctx)
-	if !ok {
+	if !ok || refusal >= fiber.StatusInternalServerError {
 		// Nothing will be recorded, so there is no status code to buy by taking over the
 		// error handler - and the two paths above that also stand aside return it too.
-		// A request without a route is not excluded: a restart may find it one.
+		// A refusal with a 5xx (the peer reset the connection, an unsupported transfer
+		// coding) tells nothing about the service. A request without a route is not
+		// excluded: a restart may find it one.
 		excluded = matched
 		return err
 	}
@@ -952,7 +958,8 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	// Fiber runs the application error handler only after the chain unwinds, so the
 	// response is still empty here. Running it now - as Fiber's logger does - makes
 	// the status and size below the ones the client sees; its cost is the client's.
-	if err != nil && timedOutResponse(ctx) == nil {
+	// For a refusal Fiber runs it, and the headers a run here set would go out with that answer.
+	if err != nil && refusal == 0 && timedOutResponse(ctx) == nil {
 		var errorHandlerStart time.Duration
 		if m.requestDuration != nil {
 			errorHandlerStart = time.Since(start)
@@ -984,6 +991,9 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	}
 
 	status := resp.StatusCode()
+	if refusal != 0 && timedOut == nil {
+		status = refusal
+	}
 	if _, ignore := m.skipStatusCodes[status]; ignore {
 		return result
 	}
@@ -1020,7 +1030,8 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 			observe(sizeObserver(&s.requestSize, m.requestSize, s.labels), received, exemplar)
 		}
 
-		if m.responseSize != nil {
+		// Fiber drops what the chain of a refused request wrote, and answers later.
+		if m.responseSize != nil && refusal == 0 {
 			// A handler may set SkipBody itself, and fasthttp then drops the buffer
 			// however much was written. bodyless covers what fasthttp decides
 			// for itself, which it does after this runs.
@@ -1057,6 +1068,24 @@ func (m *middleware) inFlightGauge(app *fiber.App, method string) prometheus.Gau
 	}
 
 	return m.inFlightGauges.insert(key, gauge)
+}
+
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refusalStatus returns 0, or the status Fiber gave a request the server refused while reading it.
+// Fiber runs the Use chain for such a request all the same, with the routes skipped, discards the
+// error and the body the chain produced, and sends its own answer with the headers the chain left.
+// Call it before the chain runs: the chain may overwrite the status. Middleware in front may have
+// done so already, which cannot be told, as Fiber keeps the status nowhere else.
+func refusalStatus(ctx fiber.Ctx) (status int) {
+	ctx.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		if key != nil && reflect.TypeOf(key).PkgPath() == replayPackage {
+			status = ctx.Response().StatusCode()
+		}
+	})
+	return status
 }
 
 // timedOutResponse returns what fasthttp sends for a request a timeout gave up on, or nil.

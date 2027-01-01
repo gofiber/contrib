@@ -5654,6 +5654,59 @@ func TestDurationWithoutFasthttpTimestampReadsTheClock(t *testing.T) {
 	}
 }
 
+// TestRejectedRequestIsLeftToFiber covers requests fasthttp refuses to read. Fiber runs the
+// Use chain for them, keeps the headers set there for its own answer, and then runs the
+// error handler, once, for the rejection.
+func TestRejectedRequestIsLeftToFiber(t *testing.T) {
+	tooLarge := fiber.ErrRequestEntityTooLarge
+	for name, tc := range map[string]struct {
+		target           string
+		transferEncoding []string
+		answer           int // of the Use chain, 0 for an error
+		rejection        *fiber.Error
+	}{
+		"chain fails":   {"/", nil, 0, tooLarge},
+		"chain answers": {"/", []string{"chunked"}, fiber.StatusServiceUnavailable, tooLarge},
+		"scrape":        {"/metrics", nil, fiber.StatusOK, tooLarge},
+		"not recorded":  {"/", []string{"gzip", "chunked"}, fiber.StatusNotFound, fiber.ErrNotImplemented},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var handled []error
+			var cacheControl string
+			app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+				cacheControl += c.GetRespHeader(fiber.HeaderCacheControl)
+				if handled = append(handled, err); len(handled) < 10 {
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(New(Config{TrackUnmatchedRequests: true}), func(c fiber.Ctx) error {
+				if tc.answer == 0 {
+					return fiber.ErrForbidden
+				}
+				return c.SendStatus(tc.answer)
+			})
+
+			req := httptest.NewRequest(fiber.MethodPost, tc.target, strings.NewReader("too large"))
+			req.TransferEncoding = tc.transferEncoding
+			_, _ = app.Test(req, noTimeoutConfig) // reports the read error instead of a response
+			if !slices.Equal(handled, []error{tc.rejection}) || cacheControl != "" {
+				t.Fatalf("expected Fiber to answer %v, got %v handled, Cache-Control %q", tc.rejection, handled, cacheControl)
+			}
+
+			metrics, want := getMetrics(t, app, ""), 0
+			if tc.rejection == tooLarge {
+				want = 1
+			}
+			if strings.Count(metrics, "\nhttp_requests_total{") != want ||
+				strings.Count(metrics, `http_requests_total{method="POST",path="/__unmatched__",status_code="413"} 1`) != want ||
+				strings.Contains(metrics, "_size_bytes_count{") {
+				t.Fatalf("expected %d rejections recorded, without sizes, got %q", want, metrics)
+			}
+		})
+	}
+}
+
 // A request rejected before routing must not be charged the keep-alive idle time.
 func TestRejectedRequestDurationExcludesKeepAliveIdle(t *testing.T) {
 	const idle = 300 * time.Millisecond
