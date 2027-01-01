@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -224,6 +225,7 @@ func TestWhatCountsAsAFailure(t *testing.T) {
 	fail := func(err error) fiber.Handler {
 		return func(fiber.Ctx) error { return err }
 	}
+	badQuery := &fiber.BindError{Source: fiber.BindSourceQuery, Err: io.EOF}
 	for name, tc := range map[string]struct {
 		handler fiber.Handler
 		failed  bool
@@ -232,15 +234,21 @@ func TestWhatCountsAsAFailure(t *testing.T) {
 		"404":                         {answer(404), false},
 		"499":                         {answer(499), false},
 		"500":                         {answer(500), true},
+		"501":                         {answer(501), false},
 		"503":                         {answer(503), true},
 		"fiber 404":                   {fail(fiber.ErrNotFound), false},
 		"fiber 500":                   {fail(fiber.ErrInternalServerError), true},
+		"fiber 501":                   {fail(fiber.ErrNotImplemented), false},
 		"wrapped fiber 404":           {fail(fmt.Errorf("load: %w", fiber.ErrNotFound)), false},
 		"fiber 400 around a cause":    {fail(fmt.Errorf("%w: %w", fiber.ErrBadRequest, io.EOF)), false},
 		"unexpected error":            {fail(io.ErrUnexpectedEOF), true},
 		"error Go cannot compare":     {fail(fieldErrors{"name"}), true},
 		"nil fiber error":             {fail((*fiber.Error)(nil)), true},
 		"nil bind error":              {fail((*fiber.BindError)(nil)), true},
+		"nil error that panics":       {fail((*url.Error)(nil)), true},
+		"fiber 400 around a nil":      {fail(fmt.Errorf("%w: %w", fiber.ErrBadRequest, (*url.Error)(nil))), false},
+		"two bind errors":             {fail(errors.Join(badQuery, badQuery)), false},
+		"bind error and another one":  {fail(errors.Join(badQuery, io.EOF)), true},
 		"response header not binding": {fail(&fiber.BindError{Source: fiber.BindSourceRespHeader, Err: io.EOF}), true},
 		"malformed body": {func(c fiber.Ctx) error {
 			var in struct{ A int }
@@ -253,7 +261,7 @@ func TestWhatCountsAsAFailure(t *testing.T) {
 			throttler := adaptivethrottler.NewBuilder[any]().WithFailureRateThreshold(0, 1, time.Hour).Build()
 			for _, config := range []failsafe.Config{{CircuitBreaker: breaker}, {AdaptiveThrottler: throttler}} {
 				app := fiber.New()
-				app.Get("/", failsafe.New(config), tc.handler)
+				app.Get("/", recover.New(), failsafe.New(config), tc.handler)
 				get(t, app, "/")
 			}
 			require.Equal(t, uint(1), breaker.Metrics().Executions())

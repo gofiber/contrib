@@ -43,7 +43,7 @@ Build the policies with failsafe-go's own builders, and set one field for each.
 | AdaptiveLimiter | `failsafe.AdaptiveLimiter` | Limits how many requests run at once, and learns the limit from how long successful requests take. Accepts an `adaptivelimiter.AdaptiveLimiter[any]` or an `adaptivelimiter.PriorityLimiter[any]`. | `nil` |
 | AdaptiveThrottler | `adaptivethrottler.AdaptiveThrottler[any]` | Refuses a growing share of requests as more of them fail. Doesn't accept failsafe-go's prioritized throttler yet. | `nil` |
 | CircuitBreaker | `circuitbreaker.CircuitBreaker[any]` | Refuses every request for a while after too many failed. | `nil` |
-| IsFailure | `func(fiber.Ctx, error) bool` | Reports whether a request failed, for `AdaptiveThrottler` and `CircuitBreaker`. | A 5xx status, or any error except a `*fiber.Error` below 500 or a `*fiber.BindError` |
+| IsFailure | `func(fiber.Ctx, error) bool` | Reports whether a request failed, for `AdaptiveThrottler` and `CircuitBreaker`. | A 5xx status except 501. An error counts as the status that Fiber's default `ErrorHandler` gives it, but input that doesn't bind as a 400 |
 | Priority | `func(fiber.Ctx) priority.Priority` | Sets the request's priority, for a prioritized `AdaptiveLimiter`. | `nil` |
 | OnReject | `func(fiber.Ctx, error) error` | Answers a refused request. Returning `nil` without writing a response sends an empty `200`. | `429` for the rate limiter, `503` for the rest |
 
@@ -56,8 +56,8 @@ This package has the same name as failsafe-go's root package, which you only nee
 ```go
 var ConfigDefault = Config{
 	IsFailure: func(c fiber.Ctx, err error) bool {
-		// True for a 5xx status, and for any error except
-		// a *fiber.Error below 500 or a *fiber.BindError.
+		// True for a 5xx status except 501. An error counts as the status that
+		// Fiber answers it with by default, but input that doesn't bind as a 400.
 	},
 	OnReject: func(_ fiber.Ctx, err error) error {
 		// fiber.ErrTooManyRequests for the rate limiter,
@@ -226,6 +226,7 @@ In a test, a limiter that learned from everything refused 85% of healthy request
 
 Only the throttler and the breaker care whether a request failed. Everything that isn't a failure counts as a success, so a 404 can help close a half-open breaker.
 
+- By default, a 501 and input that doesn't bind are no failures, because the request caused them. Fiber answers a `Content-Encoding` that it can't decode with a 501. A bind error joined with any other error is judged by that one.
 - `IsFailure` gets the handler's own error, before the app's `ErrorHandler` answers it. A middleware in between that answers errors itself, such as core's `logger`, leaves it only the status.
 - Set your own rules there, not on a policy's builder. The policy decides after `IsFailure`, so `HandleErrors` can only narrow it. `HandleIf` and `HandleResult` also see every success, as a nil result and a nil error.
 - For a handler that core's `timeout` gave up on, it always gets `fiber.ErrServiceUnavailable`, even if `OnTimeout` picked another status. The handler may still be running then, so read `c` only when there is no error.
