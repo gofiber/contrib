@@ -114,7 +114,7 @@ func main() {
 - with only those bytes escaped that a path cannot hold raw
 - with `%2F`, `%5C`, backslashes and `//` read as separators, as they are in a file name
 
-So write path objects lower-case, without trailing slashes and without other escapes, such as `/r&d` and `/%c3%bcber`. A path is forbidden without asking the policy if such a separator leads to a `..` segment or if it has too many spellings. With `UnescapePath`, so is a path with a line feed, and a `?` also has to be allowed as `=` and as `@`, because `keyMatch5` stops reading there.
+So write path objects lower-case, without trailing slashes and without other escapes, such as `/r&d` and `/%c3%bcber`. A path is forbidden without asking the policy if such a separator leads to a `..` segment, if a param is `..` itself or if it has too many spellings. With `UnescapePath`, so is a path with a line feed, and a `?` also has to be allowed as `=` and as `@`, because `keyMatch5` stops reading there.
 
 If params are ids that can hold an escaped slash, such as `group%2Fapp`, and nothing uses them as file names, set `AllowAmbiguousSlashes`. A wildcard that starts inside a segment, such as `/dl-*`, matches both `/dl-x` and `/dl-/x`, so a handler that uses it as a file name has to check the value itself.
 

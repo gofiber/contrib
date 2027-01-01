@@ -739,6 +739,8 @@ func Test_RoutePermission_EnforcedPaths(t *testing.T) {
 		{desc: "optional param left out", route: "/orgs/:org/tickets/:id?", path: "/orgs/HR/TICKETS", want: []string{"/orgs/HR/TICKETS", "/orgs/HR/tickets", "/orgs/hr/tickets"}},
 		{desc: "handler on a prefix", use: "/files", path: "/FILES/Plan.txt", want: []string{"/FILES/Plan.txt", "/files/Plan.txt", "/files/plan.txt"}},
 		{desc: "middleware of the route", use: "/apiV1", route: "/apiV1/getUser/:id", path: "/apiV1/getUser/Bob", want: []string{"/apiV1/getUser/Bob", "/apiv1/getuser/Bob", "/apiv1/getuser/bob"}},
+		{desc: "handler on a prefix in front of the route", use: "/apiV1", route: "/apiV1/:org/reports/:id", path: "/apiV1/hr/Reports/q3", want: []string{"/apiV1/hr/Reports/q3", "/apiv1/hr/Reports/q3", "/apiv1/hr/reports/q3"}},
+		{desc: "route with two wildcards in a row", use: "/apiV1", route: "/apiV1/**.csv", path: "/apiV1/Plan.csv", want: []string{"/apiV1/Plan.csv", "/apiv1/Plan.csv", "/apiv1/plan.csv"}},
 		{desc: "case-sensitive router", config: fiber.Config{CaseSensitive: true}, route: "/docs/:id", path: "/docs/Q3Plan", want: []string{"/docs/Q3Plan"}},
 
 		{desc: "escape of a byte that needs none", route: "/u/:mail", path: "/u/jo%40example.com", want: []string{"/u/jo%40example.com", "/u/jo@example.com"}},
@@ -749,6 +751,10 @@ func Test_RoutePermission_EnforcedPaths(t *testing.T) {
 		{desc: "escaped slash behind a constant part", route: "/@:user", path: "/@%2Fbob", want: []string{"/@%2Fbob", "/@%2fbob", "/@/bob", "/@bob"}},
 		{desc: "escaped slash at the end", route: "/files/:name", path: "/files/a%2F.", want: []string{"/files/a%2F.", "/files/a%2f.", "/files/a%2F./", "/files/a%2f./", "/files/a", "/files/a/"}},
 		{desc: "empty segment", route: "/files/*", path: "/files//a/b.csv", want: []string{"/files//a/b.csv", "/files/a/b.csv"}},
+		{desc: "empty optional param", route: "/files/:dir?/*", path: "/FILES//Plan.txt", want: []string{"/FILES//Plan.txt", "/files//Plan.txt", "/files//plan.txt", "/FILES/Plan.txt", "/files/Plan.txt", "/files/plan.txt"}},
+		{desc: "dots in a name", route: "/export/:name.json", path: "/export/a..b.json", want: []string{"/export/a..b.json"}},
+		{desc: "dot segment as a param", route: "/export/:name.json", path: "/export/...json"},
+		{desc: "dot segment behind a param of one byte", route: "/f/:a:b.txt", path: "/F/x...txt"},
 		{desc: "dot segment behind an escaped slash", route: "/files/*", path: "/files/a/..%2Fb.csv"},
 		{desc: "ambiguous slashes allowed", opaque: true, route: "/p/:id", path: "/p/..%2F1%40a%2F", want: []string{"/p/..%2F1%40a%2F", "/p/..%2f1%40a%2f", "/p/..%2F1@a%2F", "/p/..%2f1@a%2f"}},
 
