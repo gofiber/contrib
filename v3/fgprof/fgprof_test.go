@@ -14,6 +14,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/fiber/v3/middleware/cache"
 )
 
 // go test -run Test_Non_Fgprof_Path
@@ -258,4 +259,22 @@ func Test_Fgprof_Connect(t *testing.T) {
 	resp, err := app.Test(httptest.NewRequest(fiber.MethodConnect, "/debug/fgprof?seconds=1", nil), fiber.TestConfig{Timeout: 5 * time.Second})
 	assert.Equal(t, nil, err)
 	assert.Equal(t, 404, resp.StatusCode)
+}
+
+// go test -run Test_Fgprof_Cache
+func Test_Fgprof_Cache(t *testing.T) {
+	requests := 0
+	app := fiber.New()
+	app.Use(cache.New(), New(Config{
+		Next: func(fiber.Ctx) bool {
+			requests++
+			return requests > 1 // only the first request gets a profile
+		},
+	}))
+
+	for _, status := range []int{200, 404} {
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/debug/fgprof?seconds=1", nil), fiber.TestConfig{Timeout: 5 * time.Second})
+		assert.Equal(t, nil, err)
+		assert.Equal(t, status, resp.StatusCode)
+	}
 }
