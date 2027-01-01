@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"mime"
+	"regexp"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -750,12 +751,51 @@ func (c supervisor[Deps]) WrapRun(ctx context.Context, run *ai.RunInfo, next ai.
 }
 
 // WrapToolCall turns a panic of the tool into an error that fails the run, which
-// the run keeps for the handler.
+// the run keeps for the handler. It cuts the details of a broken connection out of
+// an error, see hideConnection.
 func (c supervisor[Deps]) WrapToolCall(
 	ctx context.Context, _ *ai.RunInfo, call ai.ToolCallPart, next ai.ToolCallFunc,
 ) (result any, err error) {
 	defer recoverPanic(c.failed(&result, &err))
-	return next(ctx, call)
+	result, err = next(ctx, call)
+	return result, hideConnection(call.ToolName, err)
+}
+
+// connectionError finds the text of a *url.Error or a *net.OpError, or what the MCP SDK
+// says about a session. Such a text names a URL with its query, hosts and addresses, or
+// the session, and the cause that follows can do so again.
+var connectionError = regexp.MustCompile(`\w+ \\*"[^"\s]*://[^"]*": ` +
+	`|\w*(?:dial|read|write|connect)\w* (?:tcp|udp|unix)[46]?(?:: | \S*[:/@]\S*: )` +
+	`|\(session ID: |session IDs "`)
+
+// urlPath finds what follows the host of a quoted URL: a key can be in the path, too.
+var urlPath = regexp.MustCompile(`("[^"\s/]*://[^/?#"\\]*)[/?#][^"\\]*`)
+
+// hideConnection returns err for the model and the client, who both read the message of
+// an error that asks for a retry or reports a failed call. pydantic-ai-go puts the error
+// of a connection into such a message, as that to an MCP server: it is logged, with no
+// more than the host of a URL, and cut where the error of the connection begins. Any
+// other error fails the run.
+func hideConnection(tool string, err error) error {
+	failed, isFailed := errors.AsType[*ai.ToolFailedError](err)
+	retry, isRetry := errors.AsType[*ai.RetryError](err)
+	var message string
+	switch {
+	case isFailed:
+		message = failed.Message
+	case isRetry:
+		message = retry.Message
+	}
+	begin := connectionError.FindStringIndex(message)
+	if begin == nil {
+		return err
+	}
+	log.Errorf("pydanticai: tool %q failed: %.4096q", tool, urlPath.ReplaceAllString(message, "$1/..."))
+	message = message[:begin[0]] + "[details in the server log]"
+	if isFailed {
+		return &ai.ToolFailedError{Message: message}
+	}
+	return &ai.RetryError{Message: message}
 }
 
 // WrapToolValidation does the same for the code that decodes and validates the
@@ -764,13 +804,13 @@ func (c supervisor[Deps]) WrapToolCall(
 // agent encodes the arguments again once this has returned, where nothing recovers a
 // panic of their MarshalJSON: they are encoded here before, to fail the run instead.
 func (c supervisor[Deps]) WrapToolValidation(
-	ctx context.Context, _ *ai.RunInfo, _ ai.ToolHookContext, rawArgs json.RawMessage, next ai.ToolValidationFunc,
+	ctx context.Context, _ *ai.RunInfo, hook ai.ToolHookContext, rawArgs json.RawMessage, next ai.ToolValidationFunc,
 ) (validated any, err error) {
 	defer recoverPanic(c.failed(&validated, &err))
 	if validated, err = next(ctx, rawArgs); err == nil {
 		_, _ = json.Marshal(validated) // the agent reports an error itself
 	}
-	return validated, err
+	return validated, hideConnection(hook.Call.ToolName, err)
 }
 
 // BeforeModelRequest forgets a panic that the run survived. The agent answers a

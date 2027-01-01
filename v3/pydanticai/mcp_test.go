@@ -344,6 +344,63 @@ func Test_MCP_CredentialsStayWithTheServer(t *testing.T) {
 	})
 }
 
+// brokenCalls fails the calls of a tool as a server does that went away after it listed them.
+type brokenCalls struct{}
+
+func (brokenCalls) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Header.Get("Mcp-Method") == "tools/call" {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 7), Port: 80}, Err: errors.New("refused")}
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// The error of a call without an answer names the URL of the server. The client must not read it,
+// neither from the handler nor from a model that repeats what it was told.
+func Test_MCP_ACallWithoutAnAnswerKeepsItsDetailsInTheLog(t *testing.T) {
+	// Not parallel: captureLog replaces the global log.
+	logs := captureLog(t)
+
+	agent := ai.NewAgent[struct{}, string](fakes.NewFunctionModel(func(
+		_ context.Context, messages []ai.ModelMessage, _ ai.ModelRequestParams,
+	) (*ai.ModelResponse, error) {
+		if last, _ := messages[len(messages)-1].(ai.ModelRequest); len(last.Parts) > 0 {
+			if retry, ok := last.Parts[0].(ai.RetryPromptPart); ok {
+				return textResponse("The tool said: " + retry.Content), nil
+			}
+		}
+		return &ai.ModelResponse{Parts: []ai.ResponsePart{
+			ai.ToolCallPart{ToolName: "ask", Args: json.RawMessage(`{"question":"Hello"}`), ToolCallID: "call-1"},
+		}}, nil
+	}))
+	server := mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](answeringModel("ok")))))
+	agent.AddToolset(aimcp.NewHTTPToolset[struct{}](aimcp.HTTPToolsetConfig{
+		URL: server + "?api_key=secret", Client: &http.Client{Transport: brokenCalls{}},
+	}))
+
+	handlers := map[string]struct {
+		body    string
+		handler fiber.Handler
+	}{
+		"AG-UI":  {aguiBody, AGUI(agent)},
+		"Vercel": {vercelBody, Vercel(agent)},
+		"Run":    {runBody, Run(agent)},
+		"MCP":    {callMessage, MCP(agent)},
+	}
+	for name, test := range handlers {
+		request := newRequest(fiber.MethodPost, "/", fiber.MIMEApplicationJSON, test.body)
+		for header, value := range callHeaders {
+			request.Header.Set(header, value)
+		}
+		_, body := send(t, newApp("/", test.handler), request)
+		require.Contains(t, body, "The tool said: MCP tool", name)
+		require.Contains(t, body, "[details in the server log]", name)
+		require.NotContains(t, body, "secret", name)
+		require.NotContains(t, body, "10.0.0.7", name)
+	}
+	require.Equal(t, len(handlers), strings.Count(logs.String(), "10.0.0.7"), "every error is logged")
+	require.NotContains(t, logs.String(), "secret")
+}
+
 func Test_MCP_ASessionThatAllRequestsShare(t *testing.T) {
 	t.Parallel()
 

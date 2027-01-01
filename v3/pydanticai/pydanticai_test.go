@@ -1246,6 +1246,50 @@ func Test_recoverPanic(t *testing.T) {
 	})
 }
 
+func Test_supervisor_HidesConnectionErrors(t *testing.T) {
+	// Not parallel: captureLog replaces the global log.
+	logs := captureLog(t)
+
+	called := func(err error) error {
+		_, err = supervisor[struct{}]{}.WrapToolCall(context.Background(), nil, ai.ToolCallPart{ToolName: "search"},
+			func(context.Context, ai.ToolCallPart) (any, error) { return nil, err })
+		return err
+	}
+	validated := func(err error) error {
+		_, err = supervisor[struct{}]{}.WrapToolValidation(
+			context.Background(), nil, ai.ToolHookContext{Call: ai.ToolCallPart{ToolName: "search"}}, nil,
+			func(context.Context, json.RawMessage) (any, error) { return nil, err })
+		return err
+	}
+
+	const hidden = "[details in the server log]"
+	for message, want := range map[string]string{
+		`call: Post "http://mcp.internal/?key=secret": dial tcp 10.0.0.7:80: refused`: "call: " + hidden,
+		`{"error":"Get \"https://mcp.internal/a secret\": EOF"}`:                      `{"error":"` + hidden,
+		`read body: read tcp 10.0.0.1:5000->10.0.0.7:80: connection reset by peer`:    "read body: " + hidden,
+		`proxyconnect tcp: lookup proxy.internal on 10.0.0.2:53: no such host`:        hidden,
+		`writeto unix @->/run/mcp.sock: broken pipe`:                                  hidden,
+		`failed to reconnect (session ID: s-1): Get "http://mcp.internal": EOF`:       "failed to reconnect " + hidden,
+		`mismatching session IDs "s-1" and "s-2"`:                                     "mismatching " + hidden,
+	} {
+		require.Equal(t, ai.Retryf("%s", want), called(ai.Retryf("%s", message)))
+		require.Equal(t, ai.ToolFailedf("%s", want), validated(fmt.Errorf("wrapped: %w", ai.ToolFailedf("%s", message))))
+		logged := strings.NewReplacer("/?key=secret", "/...", "/a secret", "/...").Replace(message)
+		require.Equal(t, 2, strings.Count(logs.String(), fmt.Sprintf("tool %q failed: %q", "search", logged)))
+	}
+
+	logged := logs.String()
+	for _, err := range []error{
+		nil,
+		errors.New(`Post "http://mcp.internal/?key=secret": EOF`), // fails the run, where ErrorMessage hides it
+		ai.Retryf("No such city. See https://example.com/cities or the \"https://example.com\" page."),
+		ai.Retryf("Cannot read unix timestamp: 12. Use tcp, udp or unix. The session ID is missing."),
+	} {
+		require.Equal(t, err, called(err), "what a tool says itself stays")
+	}
+	require.Equal(t, logged, logs.String())
+}
+
 func itself(err error) string { return err.Error() }
 
 func Test_clientText(t *testing.T) {
