@@ -2,12 +2,15 @@
 package failsafe
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
+	"io"
 	"time"
 
 	failsafego "github.com/failsafe-go/failsafe-go"
+	"github.com/failsafe-go/failsafe-go/circuitbreaker"
 	"github.com/failsafe-go/failsafe-go/priority"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
@@ -65,6 +68,9 @@ func New(config Config) fiber.Handler {
 					cfg.UsageTracker.RecordUsage(user, time.Since(started).Nanoseconds())
 				}
 			}()
+			if refusal = awaitBody(c, cfg.CircuitBreaker); refusal != nil {
+				return nil, nil
+			}
 			refusal = run(ctx, inner, func() (any, error) {
 				ran = true
 				handlerErr = c.Next()
@@ -140,6 +146,31 @@ func run(ctx context.Context, executor failsafego.Executor[any], fn func() (any,
 	}
 	_, err := executor.WithContext(ctx).Get(fn)
 	return err
+}
+
+// awaitBody waits for the body of a request that may become a trial of a half-open breaker, and
+// returns ErrOpen if it does not arrive. A trial keeps its permit until the handler returns, and
+// with StreamRequestBody the handler waits for a client that may never send the rest.
+func awaitBody(c fiber.Ctx, breaker circuitbreaker.CircuitBreaker[any]) error {
+	body := c.Request().BodyStream()
+	if breaker == nil || body == nil || breaker.IsClosed() {
+		return nil
+	}
+	if breaker.RemainingDelay() > 0 {
+		return circuitbreaker.ErrOpen
+	}
+	if _, ok := body.(io.Closer); ok {
+		return nil // not the server's own stream, and putting it back would close it
+	}
+	// What arrives is kept in memory, so the handler waits for the rest of a large body itself.
+	// The extra byte is enough for c.Body to see that a body is over BodyLimit.
+	limit := min(c.App().Config().BodyLimit, fiber.DefaultBodyLimit) + 1
+	var head bytes.Buffer
+	if _, err := io.CopyN(&head, body, int64(limit)); err != nil && !errors.Is(err, io.EOF) {
+		return circuitbreaker.ErrOpen
+	}
+	c.Request().SetBodyStream(io.MultiReader(&head, body), c.Request().Header.ContentLength())
+	return nil
 }
 
 // outcome returns the error to judge the request by, and whether a failsafe further in refused it.

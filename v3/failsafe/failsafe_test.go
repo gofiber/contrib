@@ -287,6 +287,62 @@ func TestWhatCountsAsAFailure(t *testing.T) {
 	}
 }
 
+// With StreamRequestBody a handler waits for the client to send the body, which may take forever.
+func TestATrialRequestWaitsForItsBody(t *testing.T) {
+	t.Parallel()
+	breaker := newBreaker(1)
+	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: 6})
+	app.Use(failsafe.New(failsafe.Config{CircuitBreaker: breaker}))
+	app.Get("/", ok)
+	app.Post("/", func(c fiber.Ctx) error {
+		body, err := io.ReadAll(c.BodyStream())
+		return errors.Join(err, c.Send(body))
+	})
+	handler := app.Handler()
+	post := func(body io.Reader) <-chan string {
+		answer := make(chan string, 1)
+		go func() {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fiber.MethodPost)
+			ctx.Request.SetBodyStream(body, -1)
+			handler(ctx)
+			answer <- string(ctx.Response.Body())
+		}()
+		return answer
+	}
+	send := func(client *io.PipeWriter, part string) { // returns once it was read
+		_, err := io.WriteString(client, part)
+		require.NoError(t, err)
+	}
+	refused := fiber.ErrServiceUnavailable.Message
+
+	breaker.Open()
+	body, client := io.Pipe()
+	require.Equal(t, refused, <-post(io.MultiReader(body)), "an open breaker refuses at once")
+
+	breaker.HalfOpen()
+	answer := post(io.MultiReader(body)) // like the server's own stream, this is no io.Closer
+	send(client, "begin")
+	require.NoError(t, client.CloseWithError(io.ErrUnexpectedEOF))
+	require.Equal(t, refused, <-answer, "the client gave up")
+
+	body, client = io.Pipe()
+	answer = post(io.MultiReader(body))
+	send(client, "begin")
+	status, _ := get(t, app, "/")
+	require.Equal(t, fiber.StatusOK, status, "the only permit is still there")
+	send(client, ", past the limit")
+	require.NoError(t, client.Close())
+	require.Equal(t, "begin, past the limit", <-answer)
+
+	breaker.HalfOpen()
+	body, client = io.Pipe()
+	answer = post(body)
+	send(client, "a stream of the app's own")
+	require.NoError(t, client.Close())
+	require.Equal(t, "a stream of the app's own", <-answer)
+}
+
 func TestAFailingAnswerReachesTheClientUnchanged(t *testing.T) {
 	t.Parallel()
 	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
