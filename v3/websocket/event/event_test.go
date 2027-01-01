@@ -9,11 +9,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -1814,6 +1816,17 @@ func TestCallbackEmitBeyondQueueSizeDoesNotBlock(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
+func TestEmitOnADeadConnectionQueuesNothing(t *testing.T) {
+	resetState()
+	kws := createWS()
+	kws.queue = make(chan message, 64)
+	kws.disconnected(nil)
+	for range cap(kws.queue) {
+		kws.Emit([]byte("late"))
+	}
+	require.Empty(t, kws.queue)
+}
+
 func TestFinishAcceptFiresAFailedSendOnce(t *testing.T) {
 	resetState()
 	var disconnects atomic.Int32
@@ -1886,6 +1899,108 @@ func TestSendFailureDuringCallbackDisconnectsAfterIt(t *testing.T) {
 	defer mu.Unlock()
 	require.Equal(t, []string{"callback returned", "disconnect", "local disconnect"}, order)
 	require.Empty(t, pool.snapshot())
+}
+
+// EventDisconnect is the only chance to drop what a listener set up, so it comes
+// after a listener that was running when the connection was lost.
+func TestLostConnectionIsReportedAfterTheRunningListener(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cfg  Config
+		lose func(kws *Websocket)
+	}{
+		"failed write": {lose: func(kws *Websocket) { kws.Emit([]byte("reply")) }},
+		"failed ping":  {cfg: Config{PingInterval: 10 * time.Millisecond}},
+		"CloseAll": {lose: func(*Websocket) {
+			go func() { _ = CloseAll(context.Background(), websocket.CloseGoingAway, "bye") }()
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			order := make(chan string, 3)
+			early := make(chan struct{})
+			hungUp := make(chan struct{})
+			On(EventDisconnect, func(*EventPayload) {
+				order <- "disconnect"
+				close(early)
+			})
+			On(EventMessage, func(p *EventPayload) {
+				<-hungUp
+				if tc.lose != nil {
+					tc.lose(p.Kws)
+				}
+				assert.Eventually(t, func() bool { return !p.Kws.IsAlive() }, 5*time.Second, time.Millisecond)
+				select {
+				case <-early:
+				case <-time.After(50 * time.Millisecond):
+				}
+				order <- "listener returns"
+			})
+
+			conn := serve(t, NewWithConfig(func(*Websocket) {}, tc.cfg))("")
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("join")))
+			require.NoError(t, conn.Close())
+			close(hungUp)
+			require.Equal(t, "listener returns", <-order)
+			require.Equal(t, "disconnect", <-order)
+		})
+	}
+}
+
+func TestNothingFollowsEventDisconnect(t *testing.T) {
+	resetState()
+	for range 200 {
+		kws := createWS()
+		var gone atomic.Bool
+		kws.On(EventDisconnect, func(*EventPayload) { gone.Store(true) })
+		for _, event := range []string{EventMessage, EventPing, EventPong} {
+			kws.On(event, func(*EventPayload) {
+				runtime.Gosched()
+				assert.False(t, gone.Load(), "%s ran on after EventDisconnect", event)
+			})
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for alive := true; alive; { // once more on the dead connection
+				alive = kws.IsAlive()
+				for _, event := range []string{EventMessage, EventPing, EventPong} {
+					kws.fireEvent(event, nil, nil)
+				}
+			}
+		})
+		wg.Go(func() { kws.disconnected(errors.New("write failed")) })
+		wg.Wait()
+		require.True(t, gone.Load())
+	}
+}
+
+// EventDisconnect waits for a listener that may itself wait for the event, for
+// instance with a context it cancels, or for CloseAll, which waits for it too.
+func TestNoListenerWaitsForItselfForEver(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pending bool
+		listen  func(kws *Websocket)
+	}{
+		"waits for EventDisconnect":        {false, func(kws *Websocket) { kws.disconnected(errors.New("write failed")) }},
+		"calls CloseAll":                   {false, func(*Websocket) { _ = CloseAll(context.Background(), websocket.CloseGoingAway, "") }},
+		"New callback that calls CloseAll": {true, func(*Websocket) { _ = CloseAll(context.Background(), websocket.CloseGoingAway, "") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			synctest.Test(t, func(t *testing.T) {
+				kws := createWS()
+				kws.pending.Store(tc.pending)
+				pool.set(kws)
+				gone := make(chan struct{})
+				kws.On(EventDisconnect, func(*EventPayload) { close(gone) })
+				start := time.Now()
+				require.True(t, kws.hold()) // what the callback and a running listener have in common
+				tc.listen(kws)
+				<-gone
+				require.Equal(t, listenerGrace, time.Since(start)) // on the bubble's clock
+				kws.release()
+			})
+		})
+	}
 }
 
 func TestCloseStopsPeerEventsBeforeTheCloseFrameIsOut(t *testing.T) {

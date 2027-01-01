@@ -46,7 +46,8 @@ const (
 	// EventPong is fired when a WebSocket pong control frame is received.
 	EventPong = "pong"
 	// EventDisconnect is fired when the connection is closed. When the close is
-	// caused by an error, EventError is fired as well (with the same error).
+	// caused by an error, EventError is fired as well (with the same error). Both
+	// come after the listeners that were running, see On.
 	EventDisconnect = "disconnect"
 	// EventConnect is fired when the connection is initialized, immediately
 	// after the New / NewWithConfig callback has run and before the read loop
@@ -106,6 +107,10 @@ const (
 	defaultPingInterval = 25 * time.Second
 	defaultPingTimeout  = 20 * time.Second
 )
+
+// listenerGrace is how long the report of a connection's end waits for a
+// listener that is still running. It may itself be waiting for the report.
+const listenerGrace = 5 * time.Second
 
 type message struct {
 	mType   int
@@ -257,7 +262,6 @@ type ws interface {
 
 // Websocket wraps a websocket.Conn with event-bus helpers.
 type Websocket struct {
-	once      sync.Once
 	closeOnce sync.Once
 	mu        sync.RWMutex
 	// Conn is the underlying Fiber websocket connection.
@@ -266,20 +270,25 @@ type Websocket struct {
 	settings settings
 	// isAlive defines if the connection is alive or not.
 	isAlive bool
+	// endErr is what ended the connection.
+	endErr error
+	// holds counts the New callback and the listeners that began while the
+	// connection was alive and still run. The end is reported after them.
+	holds int
+	// grace reports the end when a listener takes longer than listenerGrace.
+	grace *time.Timer
+	// told is set once the end is reported, telling until its listeners are done.
+	told    atomic.Bool
+	telling sync.WaitGroup
 	// pending is set until the New callback and EventConnect have accepted the connection.
-	pending atomic.Bool
-	// The second of finishAccept and sendFailed to swap acceptDone fires sendErr.
-	acceptDone atomic.Bool
+	pending    atomic.Bool
 	acceptOnce sync.Once
-	sendErr    error
 	// Set when Close starts; its close frame can wait up to WriteTimeout to go out.
 	closing atomic.Bool
 	// queue stores outbound messages.
 	queue chan message
 	// done signals goroutines to stop gracefully.
 	done chan struct{}
-	// doneOnce closes done exactly once.
-	doneOnce sync.Once
 	// attributes stores optional connection-scoped values.
 	attributes map[string]any
 	// localListeners holds listeners registered for this connection only via
@@ -437,6 +446,7 @@ func NewWithConfig(callback func(kws *Websocket), eventCfg Config, wsConfig ...w
 			done:       make(chan struct{}),
 			attributes: make(map[string]any),
 			isAlive:    true,
+			holds:      1, // until finishAccept
 		}
 
 		kws.UUID = kws.createUUID()
@@ -476,7 +486,7 @@ func NewWithConfig(callback func(kws *Websocket), eventCfg Config, wsConfig ...w
 		// fire drops EventConnect on a closed connection; a refused one also stays
 		// pending, so a Fire still iterating an older pool snapshot skips it.
 		kws.fireEvent(EventConnect, nil, nil)
-		if kws.IsAlive() {
+		if kws.IsAlive() && !kws.closing.Load() {
 			kws.pending.Store(false)
 		}
 		kws.finishAccept()
@@ -725,18 +735,23 @@ const closeFrameMaxReason = 123
 
 // Close actively closes the current connection from the server. Messages,
 // pings and pongs from the peer stop reaching listeners as soon as it starts.
-// Any listener may call it. The connection is dead when it returns, also when
-// another Close or CloseAll is still running its EventClose listeners.
+// Any listener may call it. EventClose and EventDisconnect fire before it
+// returns. The connection is dead by then, also when another Close or CloseAll
+// is still running its EventClose listeners.
 func (kws *Websocket) Close() {
 	if !kws.IsAlive() {
 		return
 	}
-	kws.shut(websocket.CloseNormalClosure, "Connection closed")
+	if kws.shut(websocket.CloseNormalClosure, "Connection closed") {
+		// Not after the running listeners: one of them may be what called Close.
+		kws.tell()
+	}
 }
 
-// shut ends the connection with a close frame. Only the first call sends it and
-// fires EventClose, and not within closeOnce: the listeners may lead back here.
-func (kws *Websocket) shut(code int, reason string) {
+// shut ends the connection with a close frame and reports whether this call
+// ended it. Only the first call sends the frame and fires EventClose, and not
+// within closeOnce: the listeners may lead back here.
+func (kws *Websocket) shut(code int, reason string) bool {
 	first := false
 	kws.closeOnce.Do(func() {
 		if first = kws.IsAlive(); first {
@@ -747,7 +762,7 @@ func (kws *Websocket) shut(code int, reason string) {
 	if first {
 		kws.fireEvent(EventClose, nil, nil)
 	}
-	kws.disconnected(nil)
+	return kws.end(nil)
 }
 
 // writeClose sends an RFC 6455 compliant close control frame using
@@ -826,12 +841,6 @@ func (kws *Websocket) conn() *websocket.Conn {
 	return kws.Conn
 }
 
-func (kws *Websocket) setAlive(alive bool) {
-	kws.mu.Lock()
-	defer kws.mu.Unlock()
-	kws.isAlive = alive
-}
-
 // pong sends server-originated Ping control frames at PingInterval. The
 // method is named "pong" purely to preserve the unexported ws interface; the
 // frame type was corrected from Pong to Ping for RFC 6455 compliant
@@ -866,6 +875,11 @@ func (kws *Websocket) write(messageType int, messageBytes []byte) {
 		retries: 0,
 	}
 
+	select {
+	case <-kws.done:
+		return // rather than queue what nobody sends
+	default:
+	}
 	select {
 	case kws.queue <- msg:
 	case <-kws.done:
@@ -1068,49 +1082,94 @@ func (kws *Websocket) read(ctx context.Context) {
 // disconnected tears the connection down once and reports whether this call
 // was the one that did it; later calls are no-ops that return false.
 func (kws *Websocket) disconnected(err error) bool {
-	if !kws.end() {
-		return false
-	}
-	kws.fireDisconnect(err)
-	return true
-}
-
-// end tears the connection down; only the first call does and returns true.
-func (kws *Websocket) end() bool {
-	ended := false
-	kws.once.Do(func() {
-		ended = true
-		kws.setAlive(false)
-		kws.doneOnce.Do(func() {
-			close(kws.done)
-		})
-		pool.delete(kws.GetUUID())
-	})
+	ended := kws.end(err)
+	kws.settle(true)
 	return ended
 }
 
-func (kws *Websocket) fireDisconnect(err error) {
+// end marks the connection dead; only the first call does and returns true.
+func (kws *Websocket) end(err error) bool {
+	kws.mu.Lock()
+	ended := kws.isAlive
+	if ended {
+		kws.isAlive, kws.endErr = false, err
+		kws.telling.Add(1)
+	}
+	kws.mu.Unlock()
+	if ended {
+		close(kws.done)
+		pool.delete(kws.GetUUID())
+	}
+	return ended
+}
+
+// settle reports the end of the connection, unless the New callback or a
+// listener holds that back: release then does it or, if bounded, grace.
+func (kws *Websocket) settle(bounded bool) {
+	kws.mu.Lock()
+	held := kws.holds > 0 && !kws.told.Load()
+	if held && bounded && kws.grace == nil {
+		kws.grace = time.AfterFunc(listenerGrace, kws.tell)
+	}
+	kws.mu.Unlock()
+	if !held {
+		kws.tell()
+	}
+}
+
+// tell fires EventDisconnect and, if an error ended the connection, EventError.
+// Only the first call does.
+func (kws *Websocket) tell() {
+	if kws.told.Swap(true) {
+		return
+	}
+	defer kws.telling.Done()
+	kws.mu.Lock()
+	err := kws.endErr
+	if kws.grace != nil {
+		kws.grace.Stop()
+	}
+	kws.mu.Unlock()
 	kws.fireEvent(EventDisconnect, nil, err)
 	if err != nil {
 		kws.fireEvent(EventError, nil, err)
 	}
 }
 
-// sendFailed holds the events until accept is done, so later callback state sees them.
+// hold makes the report of the end wait for release. It fails once the
+// connection is dead.
+func (kws *Websocket) hold() bool {
+	kws.mu.Lock()
+	defer kws.mu.Unlock()
+	if kws.isAlive {
+		kws.holds++
+	}
+	return kws.isAlive
+}
+
+func (kws *Websocket) release() {
+	kws.mu.Lock()
+	kws.holds--
+	due := kws.holds == 0 && !kws.isAlive
+	kws.mu.Unlock()
+	if due {
+		kws.tell()
+	}
+}
+
+// sendFailed is disconnected for a failed write. While the connection is being
+// accepted the report waits for that however long it takes, so the listeners
+// see all that the New callback and EventConnect have set up.
 func (kws *Websocket) sendFailed(err error) {
-	if !kws.end() {
-		return
-	}
-	kws.sendErr = err
-	if kws.acceptDone.Swap(true) {
-		kws.fireDisconnect(err)
-	}
+	kws.end(err)
+	kws.settle(!kws.isPending())
 }
 
 func (kws *Websocket) finishAccept() {
 	kws.acceptOnce.Do(func() {
-		if kws.acceptDone.Swap(true) {
-			kws.fireDisconnect(kws.sendErr)
+		kws.release()
+		if !kws.IsAlive() {
+			kws.settle(true) // for listeners that still run
 		}
 	})
 }
@@ -1188,6 +1247,19 @@ func (kws *Websocket) fire(event string, data []byte, err error, clone bool) {
 	if len(globalCallbacks) == 0 && len(localCallbacks) == 0 {
 		return
 	}
+
+	// The tear-down events reach every listener. Any other dispatch on a live
+	// connection stops with it, and EventDisconnect comes after it.
+	live := event != EventDisconnect && event != EventClose && event != EventError && kws.hold()
+	if live {
+		defer kws.release()
+	}
+	switch event {
+	case EventConnect, EventMessage, EventPing, EventPong:
+		if !live || kws.closing.Load() {
+			return
+		}
+	}
 	if clone {
 		data = cloneBytes(data)
 	}
@@ -1207,19 +1279,15 @@ func (kws *Websocket) fire(event string, data []byte, err error, clone bool) {
 		Data:             data,
 		Error:            err,
 	}
-	// Once a listener ends the connection, the rest of a live dispatch is skipped; the tear-down
-	// events and a Fire on a dead connection reach every listener, EventConnect none.
-	stopWhenDead := event == EventConnect ||
-		(event != EventDisconnect && event != EventClose && event != EventError && kws.IsAlive())
 	for _, callback := range globalCallbacks {
-		if stopWhenDead && !kws.IsAlive() {
+		if live && !kws.IsAlive() {
 			return
 		}
 		p := payload
 		kws.invokeCallback(event, callback, &p)
 	}
 	for _, callback := range localCallbacks {
-		if stopWhenDead && !kws.IsAlive() {
+		if live && !kws.IsAlive() {
 			return
 		}
 		p := payload
@@ -1265,6 +1333,10 @@ type EventCallback func(payload *EventPayload)
 // Listeners run in registration order, global before per-connection. Once one
 // has ended the connection (for example with Close), the ones after it are
 // skipped; EventDisconnect, EventClose and EventError always reach them all.
+//
+// EventDisconnect waits for the New callback and for listeners that began
+// before the connection ended, for these at most 5 seconds. Only Close does not
+// wait, since a listener may be what calls it.
 func On(event string, callback EventCallback) {
 	listeners.set(event, callback)
 }
@@ -1323,6 +1395,8 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 		go func(kws *Websocket) {
 			defer wg.Done()
 			kws.shut(code, reason)
+			kws.settle(true)
+			kws.telling.Wait()
 		}(kws)
 	}
 

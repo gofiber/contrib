@@ -110,6 +110,13 @@ are skipped; only `EventDisconnect`, `EventClose` and `EventError` always reach
 every listener. Messages, pings and pongs that arrive once `Close` or `CloseAll`
 has started are not delivered, even while the close frame waits on a slow peer.
 
+`EventDisconnect` comes last, so that it can undo what other listeners set up: it
+waits for the `New` callback and for listeners that are still running, for these at
+most 5 seconds. Only `Close` does not wait, as a listener may be what calls it; it
+fires `EventDisconnect` itself. A listener that can outlast the event, as it takes
+longer or another goroutine calls `Close`, should check `IsAlive` after it has set
+something up, and undo that if the connection has ended.
+
 Any listener may call `Close`. If another `Close` or `CloseAll` is under way, the
 connection ends at once, without waiting for the rest of its `EventClose` listeners.
 
