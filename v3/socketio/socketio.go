@@ -497,6 +497,9 @@ func (ep *EventPayload) Ack(args ...[]byte) error {
 // WebSocket and polling open paths so a single recover discipline
 // applies regardless of transport.
 func runUserCallback(callback func(*Websocket), kws *Websocket) (recovered any) {
+	if kws.running.CompareAndSwap(idle, userCode) {
+		defer kws.release()
+	}
 	defer func() { recovered = recover() }()
 	callback(kws)
 	return nil
@@ -544,9 +547,11 @@ type Websocket struct {
 	// closeStarted flips on the first Close call; concurrent or re-entrant
 	// callers return immediately.
 	closeStarted atomic.Bool
-	// acceptState and sendErr hold a send failure's events until accept ends, see sendFailed.
-	acceptState atomic.Int32
-	sendErr     error
+	// running and lostErr let lost leave its events to the session's own goroutine.
+	running atomic.Int32
+	lostErr error
+	// dropped counts the dropped frames that frameDropped has yet to report.
+	dropped atomic.Int64
 	// closeRequested reports that the closing handshake has been queued:
 	// disconnected then keeps the socket open, bounded by closeGrace, so
 	// the read loop can consume the peer's Close frame.
@@ -582,8 +587,8 @@ type Websocket struct {
 	queue chan message
 	// done is closed by disconnected once the connection is torn down.
 	done chan struct{}
-	// closed is closed by finishRun once the socket is closed and the
-	// send goroutine has exited; Shutdown waits on it.
+	// closed is closed by finishRun once the socket is closed, the send
+	// goroutine has exited and done is closed; Shutdown waits on it.
 	closed chan struct{}
 	// sendDone is closed when the send goroutine exits. finishRun waits
 	// on it, bounded by CloseTimeout, so the closing frames reach the
@@ -808,11 +813,11 @@ func getEIOSession(sid string) (*Websocket, bool) {
 	return kws, ok
 }
 
-// draining holds WebSocket sessions that have left the pool but still own
-// their socket: the closing handshake, or the last write, is in flight
-// until finishRun. Shutdown waits for these too, so a session closed a
-// moment before Shutdown cannot outlive it. A session is added before it
-// leaves the pool, so it is in at least one of the two sets at any time.
+// draining holds sessions that have left the pool but are not released yet:
+// until finishRun the closing handshake, the last write or the listeners of
+// EventDisconnect are in flight. Shutdown waits for these too, so a session
+// closed a moment before Shutdown cannot outlive it. A session is added before
+// it leaves the pool, so it is in at least one of the two sets at any time.
 var draining = struct {
 	sync.Mutex
 	m map[*Websocket]struct{}
@@ -962,7 +967,6 @@ func New(callback func(kws *Websocket), config ...websocket.Config) func(fiber.C
 		ctx, cancelCtx := context.WithCancel(context.Background())
 		kws.ctx = ctx
 		kws.cancelCtx = cancelCtx
-		kws.acceptState.Store(accepting)
 		go kws.send(ctx)
 
 		// 3. Execute the user callback on a fully established socket.
@@ -971,7 +975,6 @@ func New(callback func(kws *Websocket), config ...websocket.Config) func(fiber.C
 		//    the polling path in openPollingSession.
 		if r := runUserCallback(callback, kws); r != nil {
 			logf("error", "ws_callback_panic", "uuid", kws.UUID, "panic", fmt.Sprintf("%v", r))
-			kws.finishAccept()
 			kws.disconnected(fmt.Errorf("socketio: WebSocket callback panic: %v", r))
 			kws.finishRun()
 			return
@@ -983,7 +986,6 @@ func New(callback func(kws *Websocket), config ...websocket.Config) func(fiber.C
 		// runs to completion: read drains until the peer's Close frame or
 		// the CloseTimeout deadline, exactly as it would after run.
 		if !kws.IsAlive() {
-			kws.finishAccept()
 			kws.read()
 			kws.finishRun()
 			return
@@ -994,7 +996,6 @@ func New(callback func(kws *Websocket), config ...websocket.Config) func(fiber.C
 		if kws.IsAlive() {
 			kws.connected.Store(true)
 		}
-		kws.finishAccept()
 
 		// 5. Heartbeat and read loop; blocks until the connection closes.
 		kws.run()
@@ -1581,7 +1582,6 @@ func (kws *Websocket) EmitWithAckTimeout(event string, data []byte, timeout time
 	}
 	id, ok := kws.registerAck(adaptSingleArgAck(cb), timeout)
 	if !ok {
-		cb(nil, ErrAckDisconnected)
 		return
 	}
 	var args [][]byte
@@ -1618,7 +1618,6 @@ func (kws *Websocket) EmitWithAckArgs(event string, args [][]byte, cb func([][]b
 	// args=[[a,b]]. The two cases are distinguishable for callers.
 	id, ok := kws.registerAck(cb, OutboundAckTimeout)
 	if !ok {
-		cb(nil, ErrAckDisconnected)
 		return
 	}
 	kws.write(TextMessage, buildSIOEventWithAck(kws.getNamespace(), id, true, event, args))
@@ -1626,7 +1625,8 @@ func (kws *Websocket) EmitWithAckArgs(event string, args [][]byte, cb func([][]b
 
 // registerAck allocates the next ack id and records cb under it, arming the
 // timeout when positive. It reports false when the connection is already
-// torn down, in which case nothing was registered.
+// torn down, in which case nothing was registered and cb is failed from a
+// goroutine of its own: the emitter may hold a lock cb takes.
 //
 // IsAlive is re-checked while holding the ack mutex: disconnected() takes
 // the same mutex when it swaps the pending map. Without this re-check, a
@@ -1644,6 +1644,7 @@ func (kws *Websocket) registerAck(cb func(args [][]byte, err error), timeout tim
 	kws.outboundAcksMu.Lock()
 	defer kws.outboundAcksMu.Unlock()
 	if !kws.isAlive.Load() {
+		go failAck(cb)
 		return 0, false
 	}
 	kws.outboundAckSeq++
@@ -1688,10 +1689,11 @@ func (kws *Websocket) deliverOutboundAck(id uint64, args [][]byte) {
 		p.timer.Stop()
 	}
 	if p.cb != nil {
-		func() {
-			defer func() { _ = recover() }()
-			p.cb(args, nil)
-		}()
+		if kws.running.CompareAndSwap(idle, userCode) {
+			defer kws.release()
+		}
+		defer func() { _ = recover() }()
+		p.cb(args, nil)
 	}
 }
 
@@ -1716,6 +1718,12 @@ func (kws *Websocket) fireAckTimeout(id uint64) {
 	logf("warn", "ack_timeout", "uuid", kws.UUID, "ack_id", id)
 	defer func() { _ = recover() }()
 	p.cb(nil, ErrAckTimeout)
+}
+
+// failAck tells cb that the connection is gone.
+func failAck(cb func(args [][]byte, err error)) {
+	defer func() { _ = recover() }()
+	cb(nil, ErrAckDisconnected)
 }
 
 // adaptSingleArgAck returns an internal [][]byte-shaped ack callback that
@@ -1943,7 +1951,7 @@ func (kws *Websocket) heartbeatTick() {
 	now := time.Now()
 	if last := kws.lastPongNanos.Load(); last > 0 && now.Sub(time.Unix(0, last)) > kws.hbDeadline {
 		logf("warn", "heartbeat_timeout", "uuid", kws.UUID, "deadline_ms", kws.hbDeadline.Milliseconds())
-		kws.disconnected(ErrHeartbeatTimeout)
+		kws.lost(ErrHeartbeatTimeout)
 		return
 	}
 	// Emit a PING only every PingInterval, regardless of tick rate. None
@@ -1977,6 +1985,9 @@ func (kws *Websocket) stopHeartbeat() {
 // dropped and EventError fires with ErrSendQueueOverflow so the caller is
 // not deadlocked when the send goroutine has died (e.g. after disconnected
 // fired). Calls on already-disconnected sockets are a no-op.
+//
+// The peer decides when the queue is full, and the caller may hold a lock the
+// listeners take: in both modes the events come from another goroutine.
 func (kws *Websocket) write(messageType int, messageBytes []byte) {
 	if !kws.IsAlive() {
 		return
@@ -1996,10 +2007,10 @@ func (kws *Websocket) write(messageType int, messageBytes []byte) {
 		switch kws.pollQ.enqueue(frame) {
 		case enqueueDroppedQueueFull:
 			logf("warn", "poll_queue_overflow_drop", "uuid", kws.UUID, "cap", PollQueueMaxFrames)
-			kws.fireEvent(EventError, nil, ErrSendQueueOverflow)
+			kws.frameDropped()
 		case enqueueRejectedDisconnect:
 			logf("error", "poll_queue_overflow_disconnect", "uuid", kws.UUID, "cap", PollQueueMaxFrames)
-			kws.sendFailed(ErrSendQueueClosed)
+			kws.lost(ErrSendQueueClosed)
 		case enqueueOK:
 		}
 		return
@@ -2011,14 +2022,30 @@ func (kws *Websocket) write(messageType int, messageBytes []byte) {
 			// Backpressure: drop the frame and surface an error event,
 			// keeping the connection alive for legitimate burst traffic.
 			logf("warn", "queue_overflow_drop", "uuid", kws.UUID, "queue_cap", cap(kws.queue))
-			kws.fireEvent(EventError, nil, ErrSendQueueOverflow)
+			kws.frameDropped()
 			return
 		}
 		// Queue is full and send is not draining; tear down rather than
 		// pin the calling goroutine.
 		logf("error", "queue_overflow_disconnect", "uuid", kws.UUID, "queue_cap", cap(kws.queue))
-		kws.sendFailed(ErrSendQueueClosed)
+		kws.lost(ErrSendQueueClosed)
 	}
+}
+
+// frameDropped fires EventError once for each dropped frame, from at most one
+// goroutine per session however many frames a burst loses.
+func (kws *Websocket) frameDropped() {
+	if kws.dropped.Add(1) > 1 {
+		return
+	}
+	go func() {
+		for {
+			kws.fireEvent(EventError, nil, ErrSendQueueOverflow)
+			if kws.dropped.Add(-1) == 0 || !kws.IsAlive() {
+				return
+			}
+		}
+	}()
 }
 
 // send drains the outbound message queue and writes frames to the wire. It
@@ -2041,7 +2068,7 @@ func (kws *Websocket) send(ctx context.Context) {
 				_ = conn.SetWriteDeadline(time.Now().Add(kws.writeTimeout))
 			}
 			if err := conn.WriteMessage(msg.mType, msg.data); err != nil {
-				kws.sendFailed(err)
+				kws.lost(err)
 				return
 			}
 		}
@@ -2097,7 +2124,7 @@ func (kws *Websocket) installControlHandlers() {
 	conn := kws.Conn
 	conn.SetPingHandler(func(data string) error {
 		if kws.acceptsInbound() {
-			kws.fireEvent(EventPing, []byte(data), nil)
+			kws.fireInbound(EventPing, []byte(data))
 		}
 		err := conn.WriteControl(PongMessage, []byte(data), time.Now().Add(controlWriteTimeout))
 		if errors.Is(err, websocket.ErrCloseSent) {
@@ -2111,7 +2138,7 @@ func (kws *Websocket) installControlHandlers() {
 	})
 	conn.SetPongHandler(func(string) error {
 		if kws.acceptsInbound() {
-			kws.fireEvent(EventPong, nil, nil)
+			kws.fireInbound(EventPong, nil)
 		}
 		return nil
 	})
@@ -2156,6 +2183,7 @@ func (kws *Websocket) finishRun() {
 		} else if kws.cancelCtx != nil {
 			kws.cancelCtx()
 		}
+		<-kws.done // the events may still be running on another goroutine
 		kws.unmarkDraining()
 		close(kws.closed)
 	})
@@ -2263,7 +2291,7 @@ func (kws *Websocket) read() {
 		case BinaryMessage:
 			// ReadMessage hands over a buffer the caller owns, so the
 			// bytes go to listeners without a copy.
-			kws.fireEvent(EventMessage, msg, nil)
+			kws.fireInbound(EventMessage, msg)
 		case TextMessage:
 			if !utf8.Valid(msg) {
 				kws.writeInvalidUTF8Close()
@@ -2339,7 +2367,7 @@ func (kws *Websocket) dispatchEIOPacket(msg []byte) {
 	switch msg[0] {
 	case eioPong:
 		// EIO PONG: client's response to our PING.
-		kws.fireEvent(EventPong, nil, nil)
+		kws.fireInbound(EventPong, nil)
 
 	case eioPing:
 		// In EIO v4 the SERVER sends PING and the CLIENT replies with
@@ -2417,7 +2445,7 @@ func (kws *Websocket) handleSIOPacket(payload []byte) {
 			kws.fireEvent(EventError, payload, fmt.Errorf("socketio: client may not emit reserved event %q", eventName))
 			return
 		}
-		kws.fireEventWithAck(eventName, eventArgs, nil, ackID, hasAck)
+		kws.fireEventWithAck(eventName, eventArgs, nil, ackID, hasAck, true)
 
 	case sioDisconnect:
 		// Per socket.io-protocol v5, "41/<ns>," targets a single namespace
@@ -2491,7 +2519,7 @@ func (kws *Websocket) handleSIOPacket(payload []byte) {
 		// Unknown SIO packet type (including BINARY_EVENT / BINARY_ACK,
 		// whose attachments are not reassembled): surface the payload
 		// as a raw message.
-		kws.fireEvent(EventMessage, payload, nil)
+		kws.fireInbound(EventMessage, payload)
 	}
 }
 
@@ -2517,8 +2545,6 @@ func (kws *Websocket) connectPolling(ns, auth []byte) {
 	kws.write(TextMessage, buildSIOConnectAckSID(kws.getNamespace(), kws.UUID))
 	pollCallback := kws.pollCallback
 	kws.pollCallback = nil
-	kws.acceptState.Store(accepting)
-	defer kws.finishAccept()
 	if r := runUserCallback(pollCallback, kws); r != nil {
 		logf("error", "polling_callback_panic", "uuid", kws.UUID, "panic", fmt.Sprintf("%v", r))
 		kws.disconnected(fmt.Errorf("socketio: polling callback panic: %v", r))
@@ -2575,7 +2601,8 @@ func (kws *Websocket) end(err error) bool {
 		case kws.pollQ != nil:
 			// Polling: release any blocked long-poll drain. Frames
 			// already in the buffer are still drainable; subsequent
-			// enqueues become no-ops.
+			// enqueues become no-ops. finishRun follows its events.
+			kws.markDraining()
 			kws.pollQ.close()
 		case kws.Conn == nil:
 		default:
@@ -2594,34 +2621,40 @@ func (kws *Websocket) end(err error) bool {
 	}
 
 	// Remove from the pool BEFORE firing user events so that listeners
-	// observing the pool do not see this dying connection. A WebSocket
-	// session joined the draining set above, so it is in at least one of
-	// the two sets at any time.
+	// observing the pool do not see this dying connection. It joined the
+	// draining set above, so it is in at least one of the two sets at any
+	// time.
 	pool.delete(kws.GetUUID())
 	kws.releaseEIOSession()
 	return true
 }
 
+// What the session's own goroutine, the upgrade handler's or that of a POST, is in.
 const (
-	acceptIdle int32 = iota
-	accepting        // the New callback or EventConnect is running
-	acceptHeld       // and a send failure waits for them to return
+	idle     int32 = iota
+	userCode       // the New callback, the listeners of a client's event or an ack callback
+	heldEnd        // and the end of the session is reported once it has returned
 )
 
-// sendFailed ends the session now; during accept its events wait for New and EventConnect to return.
-func (kws *Websocket) sendFailed(err error) {
+// lost ends the session for a goroutine that found the connection gone: an emitter, the writer or
+// the heartbeat. Its events run on another one, as an emitter may hold a lock the listeners take, and
+// after what the session is running, which may still register state for EventDisconnect to remove.
+func (kws *Websocket) lost(err error) {
 	if !kws.end(err) {
 		return
 	}
-	kws.sendErr = err
-	if !kws.acceptState.CompareAndSwap(accepting, acceptHeld) {
-		kws.fireDisconnect(err)
+	kws.lostErr = err
+	if !kws.running.CompareAndSwap(userCode, heldEnd) {
+		go kws.fireDisconnect(err)
+	} else if kws.connected.Load() {
+		// A listener may itself be waiting for EventDisconnect.
+		time.AfterFunc(time.Duration(kws.closeGrace.Load()), kws.release)
 	}
 }
 
-func (kws *Websocket) finishAccept() {
-	if kws.acceptState.Swap(acceptIdle) == acceptHeld {
-		kws.fireDisconnect(kws.sendErr)
+func (kws *Websocket) release() {
+	if kws.running.Swap(idle) == heldEnd {
+		kws.fireDisconnect(kws.lostErr)
 	}
 }
 
@@ -2650,10 +2683,7 @@ func (kws *Websocket) fireDisconnect(err error) {
 			p.timer.Stop()
 		}
 		if p.cb != nil {
-			func(cb func(args [][]byte, err error)) {
-				defer func() { _ = recover() }()
-				cb(nil, ErrAckDisconnected)
-			}(p.cb)
+			failAck(p.cb)
 		}
 	}
 
@@ -2695,11 +2725,19 @@ func fireGlobalEvent(event string, data []byte, error error) {
 // Checks if there is at least a listener for a given event
 // and loop over the callbacks registered
 func (kws *Websocket) fireEvent(event string, data []byte, error error) {
-	var args [][]byte
-	if data != nil {
-		args = [][]byte{data}
+	kws.fireEventWithAck(event, singleArg(data), error, 0, false, event == EventConnect)
+}
+
+// fireInbound is fireEvent for what the client sent.
+func (kws *Websocket) fireInbound(event string, data []byte) {
+	kws.fireEventWithAck(event, singleArg(data), nil, 0, false, true)
+}
+
+func singleArg(data []byte) [][]byte {
+	if data == nil {
+		return nil
 	}
-	kws.fireEventWithAck(event, args, error, 0, false)
+	return [][]byte{data}
 }
 
 // fireEventWithAck is the ack-id aware multi-arg variant. ackID/hasAck are
@@ -2711,10 +2749,13 @@ func (kws *Websocket) fireEvent(event string, data []byte, error error) {
 // shape. SocketAttributes is a defensive copy so listeners cannot race
 // with concurrent SetAttribute mutations; a connection without attributes
 // dispatches nil rather than allocating an empty map per event.
-func (kws *Websocket) fireEventWithAck(event string, args [][]byte, fireErr error, ackID uint64, hasAck bool) {
+func (kws *Websocket) fireEventWithAck(event string, args [][]byte, fireErr error, ackID uint64, hasAck, inbound bool) {
 	callbacks := listeners.get(event)
 	if len(callbacks) == 0 {
 		return
+	}
+	if inbound && kws.running.CompareAndSwap(idle, userCode) {
+		defer kws.release()
 	}
 
 	kws.mu.RLock()
@@ -2794,6 +2835,11 @@ type eventCallback func(payload *EventPayload)
 // connection's read goroutine. Once a callback has ended the session (for
 // example with Websocket.Close), the callbacks registered after it are
 // skipped; EventDisconnect, EventClose and EventError always reach them all.
+//
+// Close, Fire and an emit whose target is gone or whose event name is reserved
+// run the callbacks on the caller's goroutine. A full send queue or a lost
+// connection is reported on another one, so an emit may hold a lock that the
+// callbacks for EventDisconnect take.
 //
 // On is concurrency-safe and may be called at any time, including from
 // inside another listener; later registrations may or may not be observed

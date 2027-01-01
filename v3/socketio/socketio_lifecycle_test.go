@@ -62,6 +62,48 @@ func isTimeout(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+// forEachTransport runs f over WebSocket and over polling. start serves
+// callback, connects a client that never reads again and has it send packets.
+func forEachTransport(t *testing.T, f func(t *testing.T, start func(callback func(*Websocket), packets string))) {
+	t.Helper()
+	t.Run("websocket", func(t *testing.T) {
+		resetSIOGlobals(t)
+		f(t, func(callback func(*Websocket), packets string) {
+			ln, teardown := newSIOTestServer(t, callback)
+			t.Cleanup(teardown)
+			conn := dialSIO(t, ln)
+			t.Cleanup(func() { _ = conn.Close() })
+			require.NoError(t, sioHandshake(t, conn))
+			if packets != "" {
+				require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(packets)))
+			}
+		})
+	})
+	t.Run("polling", func(t *testing.T) {
+		resetSIOGlobals(t)
+		f(t, func(callback func(*Websocket), packets string) {
+			_, c, teardown := newPollingTestServer(t, callback)
+			t.Cleanup(teardown)
+			sid, _, _ := pollOpen(t, c)
+			pollPost(t, c, sid, []byte("40\x1e"+packets))
+		})
+	})
+}
+
+// smallSendQueues lets a client that does not read overflow its queue at once.
+func smallSendQueues(t *testing.T) {
+	t.Helper()
+	prevSize, prevCap := SendQueueSize, PollQueueMaxFrames
+	SendQueueSize, PollQueueMaxFrames = 4, 4
+	t.Cleanup(func() { SendQueueSize, PollQueueMaxFrames = prevSize, prevCap })
+}
+
+func overflow(kws *Websocket) {
+	for kws.IsAlive() {
+		kws.Emit(bytes.Repeat([]byte("x"), 64<<10))
+	}
+}
+
 // TestSocketIOCloseCompletesClosingHandshakeAndReleasesSocket pins the
 // server-initiated close sequence: SIO DISCONNECT, then a Close frame, then,
 // once the peer answered, the socket is closed by the server. Before this
@@ -347,6 +389,107 @@ func TestSocketIOQueueOverflowDuringCallbackFiresDisconnectAfterwards(t *testing
 	require.Equal(t, []string{"accept returned", "disconnect"}, order)
 	require.Len(t, errs, 1)
 	require.ErrorIs(t, errs[0], ErrSendQueueClosed)
+}
+
+// The application may emit while holding a lock that its listeners and ack
+// callbacks take, and the client decides when a queue is full.
+func TestSocketIOEmitRunsNoUserCode(t *testing.T) {
+	smallSendQueues(t)
+	for _, drop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("drop=%t", drop), func(t *testing.T) {
+			DropFramesOnOverflow = drop
+			defer func() { DropFramesOnOverflow = false }()
+			forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+				lock, seen := make(chan struct{}, 1), map[error]int{}
+				record := func(err error) {
+					select {
+					case lock <- struct{}{}:
+						seen[err]++
+						<-lock
+					case <-time.After(time.Second):
+						t.Error("user code ran inside the emit")
+					}
+				}
+				On(EventDisconnect, func(p *EventPayload) { record(p.Error) })
+				On(EventError, func(p *EventPayload) { record(p.Error) })
+				kwsCh := captureConnect(t)
+				start(func(*Websocket) {}, "")
+				kws := awaitSession(t, kwsCh)
+
+				const emits = 50
+				lock <- struct{}{}
+				for i := 0; i < emits && !t.Failed(); i++ {
+					kws.EmitWithAckTimeout("e", bytes.Repeat([]byte("x"), 64<<10), 0, func(_ []byte, err error) { record(err) })
+				}
+				<-lock
+
+				require.Eventually(t, func() bool {
+					lock <- struct{}{}
+					defer func() { <-lock }()
+					if drop { // one event per dropped frame, and few found room
+						return seen[ErrSendQueueOverflow] > emits/2
+					}
+					return seen[ErrSendQueueClosed] == 2 && seen[ErrAckDisconnected] == emits
+				}, 3*time.Second, 5*time.Millisecond)
+			})
+		})
+	}
+}
+
+// A listener whose connection is lost may still register state, so the end is
+// reported after it, unless it takes longer than CloseTimeout.
+func TestSocketIOLostSessionReportedAfterListener(t *testing.T) {
+	smallSendQueues(t)
+	prev := CloseTimeout
+	defer func() { CloseTimeout = prev }()
+	for _, CloseTimeout = range []time.Duration{5 * time.Second, 50 * time.Millisecond} {
+		t.Run(CloseTimeout.String(), func(t *testing.T) {
+			forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+				gone, during := make(chan struct{}), make(chan bool, 1)
+				On(EventDisconnect, func(*EventPayload) { close(gone) })
+				On(EventMessage, func(p *EventPayload) {
+					overflow(p.Kws)
+					select {
+					case <-gone:
+						during <- true
+					case <-time.After(300 * time.Millisecond):
+						during <- false
+					}
+				})
+				start(func(*Websocket) {}, `42["message"]`)
+
+				require.Equal(t, CloseTimeout < time.Second, <-during)
+				select {
+				case <-gone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("EventDisconnect did not fire")
+				}
+			})
+		})
+	}
+}
+
+// Shutdown returns only once the EventDisconnect listeners of a session that was
+// lost just before have returned.
+func TestSocketIOShutdownWaitsForLostSession(t *testing.T) {
+	forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		On(EventDisconnect, func(*EventPayload) {
+			close(entered)
+			<-release
+		})
+		kwsCh := captureConnect(t)
+		start(func(*Websocket) {}, "")
+		awaitSession(t, kwsCh).lost(ErrHeartbeatTimeout)
+		<-entered
+
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		err := Shutdown(ctx)
+		close(release)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NoError(t, Shutdown(context.Background()))
+	})
 }
 
 // TestSocketIOStalledPeerDoesNotWedgeTeardown floods a peer that stopped

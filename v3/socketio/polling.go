@@ -728,7 +728,7 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 				kws.fireEvent(EventError, packet, decErr)
 				continue
 			}
-			kws.fireEvent(EventMessage, decoded[:n], nil)
+			kws.fireInbound(EventMessage, decoded[:n])
 			continue
 		}
 		// packet is a sub-slice of the body buffer we already copied
