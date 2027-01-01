@@ -503,7 +503,7 @@ remote host, so a same-origin URL is preferred for private deployments.
 | Property | Type | Description | Default |
 |:--|:--|:--|:--|
 | App | `*fiber.App` | Fiber app used to register the shutdown hook that closes the uptime runtime. | Required |
-| Next | `func(fiber.Ctx) bool` | Skip the uptime handler when true. | `nil` |
+| Next | `func(fiber.Ctx) bool` | Skip the uptime handler when true. | `ConfigDefault.Next` (`nil`) |
 | ServiceID | `string` | Stable service identifier for the current process. Required only when `Endpoints` is empty. | `""` |
 | ServiceName | `string` | Display name. | `ServiceID` |
 | ServiceDescription | `string` | Display description. | `""` |

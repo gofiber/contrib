@@ -53,6 +53,7 @@ type Config struct {
 	App *fiber.App
 
 	// Next defines a function to skip this middleware when returned true.
+	// Nil falls back to ConfigDefault.Next.
 	Next func(c fiber.Ctx) bool
 
 	// ServiceID is the stable logical service identifier for the current process.
@@ -220,7 +221,11 @@ func configDefault(config ...Config) Config {
 	if len(config) < 1 {
 		return ConfigDefault
 	}
-	return config[0]
+	cfg := config[0]
+	if cfg.Next == nil {
+		cfg.Next = ConfigDefault.Next
+	}
+	return cfg
 }
 
 func (c Config) normalized() (Config, error) {
