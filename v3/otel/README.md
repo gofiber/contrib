@@ -261,8 +261,10 @@ routes.
 
 A request fasthttp rejects before routing - a body over `BodyLimit`, oversized
 headers, a read timeout - is answered by Fiber's server error handler, which
-runs the `Use` chain again and writes the real status only afterwards; this
-middleware records such a request with no route and a status of 200.
+runs the `Use` chain first. This middleware records such a request with no route
+and with the status of the rejection. It does not run the error handler for an
+error of that chain, as Fiber runs it for the rejection. A rejection with a 5xx,
+for a reset connection or an unknown transfer coding, is not recorded.
 
 ### Body sizes
 

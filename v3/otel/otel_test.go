@@ -476,6 +476,51 @@ func TestRestartAfterHandledErrorIsTraced(t *testing.T) {
 	assert.Len(t, sr.Ended(), 2)
 }
 
+// Fiber runs the Use chain for a request it refused to read, and then the error handler, once, for the refusal.
+func TestRefusedRequestIsLeftToFiber(t *testing.T) {
+	t.Parallel()
+
+	fails := func(fiber.Ctx) error { return fiber.ErrForbidden }
+	answers := func(c fiber.Ctx) error { return c.SendStatus(http.StatusServiceUnavailable) }
+	for name, tc := range map[string]struct {
+		next             fiber.Handler
+		transferEncoding []string
+		refusal          *fiber.Error
+	}{
+		"chain fails":   {next: fails, refusal: fiber.ErrRequestEntityTooLarge},
+		"chain answers": {next: answers, refusal: fiber.ErrRequestEntityTooLarge},
+		"not recorded":  {next: fails, transferEncoding: []string{"gzip", "chunked"}, refusal: fiber.ErrNotImplemented},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var handled []error
+			app, sr := newTracedApp(t, fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+				if handled = append(handled, err); len(handled) < 10 {
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(tc.next)
+
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("too large"))
+			req.TransferEncoding = tc.transferEncoding
+			_, err := app.Test(req)
+			require.Error(t, err, "Test reports the read error of a refused request")
+			assert.Equal(t, []error{tc.refusal}, handled)
+
+			spans := sr.Ended()
+			if tc.refusal.Code >= http.StatusInternalServerError {
+				require.Empty(t, spans)
+				return
+			}
+			require.Len(t, spans, 1)
+			assert.Contains(t, spans[0].Attributes(), semconv.HTTPResponseStatusCode(tc.refusal.Code))
+			assert.NotContains(t, spans[0].Attributes(), semconv.HTTPResponseBodySize(0), "Fiber writes the body later")
+		})
+	}
+}
+
 // The middleware must run the error handler Fiber would pick for a mounted app.
 func TestErrorUsesMountedAppErrorHandler(t *testing.T) {
 	t.Parallel()
