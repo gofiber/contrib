@@ -185,10 +185,8 @@ func TestNewPanicsOnABadConfig(t *testing.T) {
 func TestSkippedRequestsUseNothing(t *testing.T) {
 	t.Parallel()
 	limiter := ratelimiter.NewBursty[any](1, time.Hour)
-	app := fiber.New(fiber.Config{BodyLimit: 1})
-	var seen int
+	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
-		seen = c.Response().StatusCode()
 		if strings.HasPrefix(c.Path(), "/status-set") {
 			c.Status(fiber.StatusNotFound)
 		}
@@ -205,16 +203,33 @@ func TestSkippedRequestsUseNothing(t *testing.T) {
 	status, _ := get(t, app, "/healthz")
 	require.Equal(t, fiber.StatusOK, status)
 
-	// Fiber runs the Use chain for a request that its server could not read, with the status set.
-	_, err := app.Test(httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("over the limit")))
-	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
-	require.Equal(t, fiber.StatusRequestEntityTooLarge, seen)
-
 	require.True(t, limiter.TryAcquirePermit(), "the only permit is still there")
 	for _, path := range []string{"/status-set", "/status-set-for-use", "/no-route"} {
 		status, _ = get(t, app, path)
 		require.Equal(t, fiber.StatusTooManyRequests, status, "%s is no reason to skip", path)
 	}
+}
+
+// Fiber runs the Use chain for a request that its server could not read, with the status set.
+func TestARequestTheServerCouldNotReadMeetsThePolicies(t *testing.T) {
+	t.Parallel()
+	breaker := newBreaker(100)
+	app := fiber.New(fiber.Config{BodyLimit: 1})
+	var seen, runs int
+	app.Use(func(c fiber.Ctx) error { seen = c.Response().StatusCode(); return c.Next() })
+	app.Use(failsafe.New(failsafe.Config{
+		RateLimiter: ratelimiter.NewBursty[any](1, time.Hour), CircuitBreaker: breaker,
+		IsFailure: func(fiber.Ctx, error) bool { return true },
+	}))
+	app.Use(func(fiber.Ctx) error { runs++; return nil })
+	for range 2 {
+		_, err := app.Test(httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("over the limit")))
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+		require.Equal(t, fiber.StatusRequestEntityTooLarge, seen)
+	}
+	require.Equal(t, 1, runs, "there was one permit")
+	require.Equal(t, uint(1), breaker.Metrics().Executions())
+	require.Zero(t, breaker.Metrics().Failures(), "the status is the server's, not a handler's")
 }
 
 func TestWhatCountsAsAFailure(t *testing.T) {

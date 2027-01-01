@@ -27,10 +27,11 @@ func New(config Config) fiber.Handler {
 		if c.Locals(refusedKey{}) != nil {
 			c.Locals(refusedKey{}, nil) // from an earlier run of a request that is retried
 		}
-		if (cfg.Next != nil && cfg.Next(c)) || unreadable(c) {
+		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
 		}
 
+		unread := unreadable(c)
 		ctx := c.Context()
 		if cfg.Priority != nil {
 			ctx = priority.ContextWithPriority(ctx, cfg.Priority(c))
@@ -50,7 +51,7 @@ func New(config Config) fiber.Handler {
 				ran = true
 				handlerErr = c.Next()
 				err, refused := outcome(c, handlerErr)
-				if refused {
+				if refused || unread { // not the handler's doing
 					return nil, nil
 				}
 				succeeded = err == nil && c.Response().StatusCode() < fiber.StatusBadRequest

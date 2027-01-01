@@ -247,9 +247,9 @@ Give a limit that you only try out a `failsafe` of its own, and add it before th
 
 ### Which requests skip the policies
 
-Those for which `Next` returns true, and those that Fiber's server couldn't read. Fiber still runs `Use` middleware for the second kind, with an error status already set.
+Only those for which `Next` returns true.
 
-They also skip one more kind behind `adaptor.FiberApp`: a request without a route, if an earlier middleware set an error status.
+Fiber also runs `Use` middleware and handlers for a request that its server refuses, such as one over `BodyLimit`. That request meets the policies like any other, but it is never a failure. Behind `adaptor.FiberApp`, the same goes for a request without a route, if an earlier middleware set an error status.
 
 ## When to use something else
 
