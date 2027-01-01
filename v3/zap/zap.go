@@ -1,6 +1,7 @@
 package zap
 
 import (
+	"errors"
 	"net/textproto"
 	"os"
 	"reflect"
@@ -102,8 +103,12 @@ func New(config ...Config) fiber.Handler {
 		if chainErr != nil && refusal == 0 && request.LastTimeoutErrorResponse() == nil {
 			// Resolved per request: c.App() is the app serving this request.
 			err := c.App().ErrorHandler(c, chainErr)
-			if request.LastTimeoutErrorResponse() != nil {
-				// It restarted a chain that timed out, whose handler may still be using the response.
+			if timedOut := request.LastTimeoutErrorResponse(); timedOut != nil {
+				// It restarted a chain that timed out, whose handler may still be using the response. The entry and
+				// middleware before us get that error, not another one the error handler may return.
+				if fiberErr, ok := errors.AsType[*fiber.Error](err); !ok || fiberErr == nil || fiberErr.Code != timedOut.StatusCode() {
+					err = nil
+				}
 				chainErr = err
 			} else if err != nil {
 				_ = c.SendStatus(fiber.StatusInternalServerError)
