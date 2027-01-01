@@ -167,6 +167,7 @@ type runtimeState struct {
 }
 
 type middlewareSnapshot struct {
+	callbacks       MiddlewareConfig
 	runtime         *runtimeState
 	waf             coraza.WAF
 	wafWithOptions  experimental.WAFWithOptions
@@ -271,13 +272,16 @@ func (e *Engine) Middleware(config ...MiddlewareConfig) fiber.Handler {
 	}
 
 	return func(c fiber.Ctx) error {
-		mwCfg := e.withConfigCallbacks(mount)
-		if mwCfg.Next != nil && mwCfg.Next(c) {
+		e.mu.RLock()
+		next := e.withConfigCallbacks(mount).Next
+		e.mu.RUnlock()
+		if next != nil && next(c) {
 			return c.Next()
 		}
 
 		startTime := time.Now()
-		state := e.middlewareSnapshot()
+		state := e.middlewareSnapshot(mount)
+		mwCfg := state.callbacks
 		blocked := false
 
 		// The in-flight registration must only cover actual WAF usage, which
@@ -352,10 +356,8 @@ func (e *Engine) Middleware(config ...MiddlewareConfig) fiber.Handler {
 }
 
 // withConfigCallbacks fills the callbacks a mount leaves nil from the active Config, which Init can replace.
+// The caller holds the lock.
 func (e *Engine) withConfigCallbacks(mwCfg MiddlewareConfig) MiddlewareConfig {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-
 	if mwCfg.Next == nil {
 		mwCfg.Next = e.activeCfg.Next
 	}
@@ -563,13 +565,14 @@ func drainAndCloseState(state *runtimeState, logLevel fiberlog.Level) {
 	closeWAF(state.waf, logLevel)
 }
 
-func (e *Engine) middlewareSnapshot() middlewareSnapshot {
+func (e *Engine) middlewareSnapshot(mount MiddlewareConfig) middlewareSnapshot {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
 	state := e.state
 	if state == nil {
 		return middlewareSnapshot{
+			callbacks:       e.withConfigCallbacks(mount),
 			initErr:         e.initErr,
 			waf:             e.waf,
 			wafWithOptions:  e.wafWithOptions,
@@ -581,6 +584,7 @@ func (e *Engine) middlewareSnapshot() middlewareSnapshot {
 	state.inflight.Add(1)
 
 	return middlewareSnapshot{
+		callbacks:       e.withConfigCallbacks(mount),
 		runtime:         state,
 		waf:             e.waf,
 		wafWithOptions:  e.wafWithOptions,

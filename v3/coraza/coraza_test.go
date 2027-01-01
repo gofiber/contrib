@@ -1524,6 +1524,30 @@ SecRule ARGS:deny "@streq 1" "id:1001,phase:1,deny,status:403"`)
 			}
 		}
 	}
+
+	// Also one that runs within Next: the callbacks are of the same Config as the rules.
+	status := 450
+	reloading := newInstanceApp(engine, MiddlewareConfig{Next: func(fiber.Ctx) bool {
+		status++
+		now := status
+		if err := engine.Init(Config{
+			DirectivesFile: []string{path},
+			BlockHandler:   blockWith(now),
+			ErrorHandler:   func(c fiber.Ctx, _ MiddlewareError) error { return c.SendStatus(now) },
+		}); err != nil {
+			t.Errorf("expected init to succeed, got %v", err)
+		}
+		return false
+	}})
+	for _, target := range []string{"/?deny=1", "/%"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.URL.Opaque = target
+		resp := performRequest(t, reloading, req)
+		_ = resp.Body.Close()
+		if resp.StatusCode != status {
+			t.Errorf("%s: expected status %d, got %d", target, status, resp.StatusCode)
+		}
+	}
 }
 
 func TestEngineReportIncludesLifecycleSnapshot(t *testing.T) {
