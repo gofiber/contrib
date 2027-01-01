@@ -70,6 +70,9 @@ breaker, on the route: in front of it, time lost before the breaker counts as we
 returns a timeout error before the deadline is judged by what `OnTimeout` makes of it, so answer
 with a 5xx there.
 
+A request that comes back while it is being served, through `c.RestartRouting` or because the same
+circuit breaker is registered twice, is admitted and judged once.
+
 Register `cache` and `idempotency` before the circuit breaker. Behind it, a 5xx they answer without
 the handler counts as a failure: `cache`'s 504 for `only-if-cached`, or an answer `idempotency`
 repeats. In front of it, `idempotency` stores what `OnOpen` and `OnHalfOpen` write and repeats it

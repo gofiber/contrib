@@ -17,6 +17,7 @@ import (
 
 	"github.com/gofiber/contrib/v3/circuitbreaker"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -1048,6 +1049,58 @@ func TestCustomIsFailureCountsANilFiberErrorInABindErrorAsSuccess(t *testing.T) 
 
 	get(t, app, "/")
 	require.Equal(t, circuitbreaker.StateClosed, cb.GetState())
+}
+
+func TestARequestThatComesBackIsJudgedOnce(t *testing.T) {
+	t.Parallel()
+
+	for name, prefix := range map[string]string{
+		"routing restarted":      "/restart",
+		"registered twice":       "/twice",
+		"registered in two apps": "/adapted",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			clock := newFakeClock()
+			config := circuitbreaker.Config{FailureThreshold: 2, Timeout: time.Minute, Clock: clock.Now}
+			cb, other := circuitbreaker.New(config), circuitbreaker.New(config)
+			app := newApp(cb)
+			app.Use(circuitbreaker.Middleware(other))
+			app.Get("/restart/:name", func(c fiber.Ctx) error {
+				c.Path("/" + c.Params("name"))
+				return c.RestartRouting()
+			})
+			app.Get("/twice/ok", circuitbreaker.Middleware(cb), func(fiber.Ctx) error { return nil })
+			app.Get("/twice/fail", circuitbreaker.Middleware(cb), func(fiber.Ctx) error { return fiber.ErrBadGateway })
+			app.Use("/adapted", adaptor.HTTPHandler(http.StripPrefix("/adapted", adaptor.FiberApp(newApp(cb)))))
+
+			get(t, app, prefix+"/fail")
+			require.Equal(t, circuitbreaker.StateClosed, cb.GetState(), "one request is one failure")
+			get(t, app, prefix+"/fail")
+			require.Equal(t, circuitbreaker.StateOpen, cb.GetState())
+			require.Equal(t, circuitbreaker.StateOpen, other.GetState(), "another circuit breaker judges the request too")
+
+			clock.Advance(time.Minute)
+			require.Equal(t, fiber.StatusOK, get(t, app, prefix+"/ok").StatusCode, "a probe must not be refused for its own slot")
+			require.Equal(t, circuitbreaker.StateClosed, cb.GetState())
+		})
+	}
+}
+
+func TestARestartOfAJudgedRequestIsJudgedAgain(t *testing.T) {
+	t.Parallel()
+
+	cb := circuitbreaker.New(circuitbreaker.Config{FailureThreshold: 1, Timeout: time.Minute})
+	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+		c.Path("/fail")
+		return c.RestartRouting()
+	}})
+	app.Use(circuitbreaker.Middleware(cb))
+	app.Get("/fail", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusInternalServerError) })
+
+	require.Equal(t, fiber.StatusInternalServerError, get(t, app, "/missing").StatusCode)
+	require.Equal(t, circuitbreaker.StateOpen, cb.GetState())
 }
 
 // refuse reports a connection reset before any request arrived, as fasthttp does.

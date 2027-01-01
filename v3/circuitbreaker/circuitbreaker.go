@@ -204,9 +204,18 @@ func (a admission) current(gen uint64) bool {
 	return a.any || a.gen == gen
 }
 
+// servingKey is the c.Locals key set while cb serves the request.
+type servingKey struct{ cb *CircuitBreaker }
+
 // serve admits one request, runs next, reports the outcome and releases the
 // half-open slot it took, so no caller has to pair those steps up.
 func (cb *CircuitBreaker) serve(c fiber.Ctx, next func() error) error {
+	// A handler restarted routing, or cb is registered twice: the pass that admitted the request judges it.
+	// Behind the adaptor, an app gets the locals of the one in front in its context.
+	if c.Locals(servingKey{cb}) != nil || c.Context().Value(servingKey{cb}) != nil {
+		return next()
+	}
+
 	allowed, adm, release := cb.admit(cb.clock())
 	if !allowed {
 		// New never leaves these nil; the guards spare a hand-built one.
@@ -219,6 +228,13 @@ func (cb *CircuitBreaker) serve(c fiber.Ctx, next func() error) error {
 		return c.SendStatus(fiber.StatusServiceUnavailable)
 	}
 	defer release()
+
+	c.SetLocal(servingKey{cb}, true)
+	defer func() {
+		if !timedOut(c) && !c.IsAbandoned() { // a handler or an event stream may still be using c
+			c.SetLocal(servingKey{cb}, nil)
+		}
+	}()
 
 	// Fiber replays the Use chain with the refusal's status already set for a request
 	// its server could not read; no route runs for it, so it says nothing about the service.
