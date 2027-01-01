@@ -128,7 +128,8 @@ func TestStaleJWKSet(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		body.Store(good)
 		set := new(jwkSet)
-		keys, err := keyfunc.Get("http://provider.example", set.keyfuncOptions("", 24*time.Hour))
+		options := set.keyfuncOptions("", 90*time.Minute) // ends between two of the hourly refreshes
+		keys, err := keyfunc.Get("http://provider.example", options)
 		require.NoError(t, err)
 		defer keys.EndBackground()
 		set.JWKS = keys
@@ -138,7 +139,7 @@ func TestStaleJWKSet(t *testing.T) {
 		}
 
 		body.Store(page)
-		time.Sleep(24*time.Hour - time.Minute)
+		time.Sleep(89 * time.Minute)
 		require.True(t, accepted())
 		time.Sleep(2 * time.Minute)
 		require.False(t, accepted())
@@ -147,6 +148,13 @@ func TestStaleJWKSet(t *testing.T) {
 		body.Store(good)
 		time.Sleep(5 * time.Minute)
 		require.True(t, accepted())
+
+		// A moment passes before keyfunc takes over what was fetched.
+		_, err = options.ResponseExtractor(t.Context(), &http.Response{
+			StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"keys":[]}`)),
+		})
+		require.NoError(t, err)
+		require.False(t, accepted())
 	})
 }
 
