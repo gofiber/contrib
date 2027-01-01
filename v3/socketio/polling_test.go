@@ -2678,6 +2678,35 @@ func TestPollingHonorsConfigNext(t *testing.T) {
 	require.EqualValues(t, 1, events.Load())
 }
 
+// A Next or a middleware that lets only upgrades through keeps a route for
+// WebSocket, so a request with the upgrade headers must not be served as polling.
+func TestPollingRefusesUpgradeRequests(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	upgradesOnly, both := fiber.New(), fiber.New()
+	upgradesOnly.All("/", New(func(*Websocket) {}, fws.Config{
+		Next: func(c fiber.Ctx) bool { return !fws.IsWebSocketUpgrade(c) },
+	}), func(fiber.Ctx) error { return fiber.ErrUpgradeRequired })
+	both.All("/", New(func(*Websocket) {}))
+
+	for _, tt := range []struct {
+		app                 *fiber.App
+		connection, upgrade string
+		want                int
+	}{
+		{upgradesOnly, "keep-alive", "", http.StatusUpgradeRequired},
+		{upgradesOnly, "Upgrade", "websocket", http.StatusBadRequest},
+		{both, "Upgrade", "websocket/13", http.StatusBadRequest},
+		{both, "upgrade", "", http.StatusOK}, // some proxies send this with every request
+	} {
+		status, _ := pollAs(t, tt.app, http.MethodGet, "", "", "", "Connection", tt.connection, "Upgrade", tt.upgrade)
+		require.Equal(t, tt.want, status, "Connection: %s, Upgrade: %s", tt.connection, tt.upgrade)
+	}
+}
+
 func TestPollingHonorsConfigOrigins(t *testing.T) {
 	resetSIOGlobals(t)
 	prevEnable := EnablePolling

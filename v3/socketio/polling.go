@@ -308,7 +308,7 @@ func writePollingError(c fiber.Ctx, code int) error {
 //	0 Transport unknown      - reserved (transport-validated upstream)
 //	1 Session ID unknown     - sid query has no matching session
 //	2 Bad handshake method   - new session opened with non-GET
-//	3 Bad request            - JSONP, transport mismatch, malformed
+//	3 Bad request            - JSONP, WebSocket upgrade, transport mismatch, malformed
 //	4 Forbidden              - Origin refused by websocket.Config
 //	5 Unsupported protocol   - EIO != 4 (validated upstream)
 func handlePolling(c fiber.Ctx, guard *pollingGuard, callback func(kws *Websocket)) (handled bool, err error) {
@@ -322,6 +322,10 @@ func handlePolling(c fiber.Ctx, guard *pollingGuard, callback func(kws *Websocke
 	}
 	if !guard.originAllowed(c) {
 		return true, writePollingError(c, 4)
+	}
+	// A Next or a middleware that lets only upgrades through took this for one.
+	if c.IsWebSocket() {
+		return true, writePollingError(c, 3)
 	}
 	if c.Query("j") != "" {
 		// JSONP polling fallback is not implemented. Reject cleanly so
