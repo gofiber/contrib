@@ -447,6 +447,45 @@ SecRule ARGS|REQUEST_BODY "@contains attack" "id:1002,phase:2,deny,status:403,ms
 	}
 }
 
+func TestEngineMiddlewareLeavesADecodedFormToItsReader(t *testing.T) {
+	engine, err := newTestEngineWithRules(t, `SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_HEADERS:Content-Type "@rx [+]json" "id:1000,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule ARGS:role "@streq admin" "id:1001,phase:2,deny,status:403"`)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		_ = c.Request().PostArgs() // parses the body while it is still encoded
+		return c.Next()
+	})
+	app.Use(engine.Middleware())
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("role=" + c.FormValue("role")) })
+
+	for _, tc := range []struct {
+		contentType, body, want string
+		status                  int
+	}{
+		{fiber.MIMEApplicationForm, "role=admin", defaultBlockMessage, http.StatusForbidden},
+		// The rules read JSON, so no handler may read a form.
+		{fiber.MIMEApplicationForm + "+json", `"&role=admin&"`, "role=", http.StatusOK},
+		{"Application/X-WWW-Form-Urlencoded ; charset=utf-8", "role=user", "role=user", http.StatusOK},
+		{fiber.MIMEApplicationForm, "role=user" + strings.Repeat("&a", maxDecodedFormArgs-1), "role=user", http.StatusOK},
+		{fiber.MIMEApplicationForm, "role=user" + strings.Repeat("&a", maxDecodedFormArgs), "Failed to decode request body", http.StatusRequestEntityTooLarge},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(fasthttp.AppendGzipBytes(nil, []byte(tc.body))))
+		req.Header.Set(fiber.HeaderContentType, tc.contentType)
+		req.Header.Set(fiber.HeaderContentEncoding, "gzip")
+		resp := performRequest(t, app, req)
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.status || string(got) != tc.want {
+			t.Fatalf("%s, %d bytes: expected %d %q, got %d %q", tc.contentType, len(tc.body), tc.status, tc.want, resp.StatusCode, got)
+		}
+	}
+}
+
 func TestEngineMiddlewareDecodesRequestBodyOnlyWhenInspected(t *testing.T) {
 	bodyRules := `SecRuleEngine On
 SecRequestBodyAccess Off

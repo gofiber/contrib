@@ -35,6 +35,9 @@ const defaultBlockMessage = "Request blocked by Web Application Firewall"
 // maxContentCodings bounds the decoders run per request, each of which may inflate to BodyLimit.
 const maxContentCodings = 5
 
+// maxDecodedFormArgs is net/url's default limit. A reader of the form allocates many times an argument's two bytes.
+const maxDecodedFormArgs = 10000
+
 var (
 	errRequestBodyDecode = errors.New("failed to decode request body")
 	errMultipartForm     = errors.New("multipart form cannot be inspected as handlers read it")
@@ -790,19 +793,17 @@ func decodeRequestBody(fiberReq *fasthttp.Request, req *http.Request, bodyLimit 
 		fiberReq.KeepBodyBuffer = keep
 	}
 
+	body := fiberReq.Body()
+	if strings.HasPrefix(strings.ToLower(req.Header.Get(fiber.HeaderContentType)), fiber.MIMEApplicationForm) &&
+		bytes.Count(body, []byte("&")) >= maxDecodedFormArgs {
+		return fmt.Errorf("form has more than %d arguments: %w", maxDecodedFormArgs, fasthttp.ErrBodyTooLarge)
+	}
+
 	for _, name := range names {
 		fiberReq.Header.Del(name)
 	}
-	body := fiberReq.Body()
 	fiberReq.Header.SetContentLength(len(body))
 	req.Body = io.NopCloser(bytes.NewReader(body))
-
-	// A reader ahead of this middleware may have parsed PostArgs from the encoded body.
-	postArgs := fiberReq.PostArgs()
-	postArgs.Reset()
-	if bytes.HasPrefix(fiberReq.Header.ContentType(), []byte(fiber.MIMEApplicationForm)) {
-		postArgs.ParseBytes(body)
-	}
 
 	return nil
 }
