@@ -37,8 +37,9 @@ type Config struct {
 	Interval time.Duration
 	// Custom failure detector function (return true if response should count as failure).
 	// An outcome it does not count that ends with a 4xx status, a 501 or a request bind error
-	// is neutral: neither failure nor success. It is not asked about a request that timed out,
-	// which is a failure: the handler may still be using c.
+	// is neutral: neither failure nor success. It is not asked about a request that timed out or
+	// whose handler panicked. Both are failures, and after a timeout the handler may still be
+	// using c.
 	IsFailure func(c fiber.Ctx, err error) bool
 
 	// Clock reads the current time. Recovery is derived from it rather than
@@ -250,7 +251,14 @@ func (cb *CircuitBreaker) serve(c fiber.Ctx, next func() error) error {
 	// its server could not read; no route runs for it, so it says nothing about the service.
 	refused := c.Response().StatusCode() >= http.StatusBadRequest && c.Endpoint() == nil
 
+	panicked := true
+	defer func() {
+		if panicked && !refused { // a recover in front may answer it, but only after this
+			cb.recordFailure(cb.clock(), adm)
+		}
+	}()
 	err := next()
+	panicked = false
 
 	// A timeout comes first, as IsFailure must not get a c that the handler may still be using.
 	if !refused && (timedOut(c) || cb.config.IsFailure(c, err)) {

@@ -19,6 +19,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cache"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -1281,6 +1282,36 @@ func TestTimedOutRequestsAreFailures(t *testing.T) {
 			require.Equal(t, int64(1), cb.Metrics()["failures"])
 		})
 	}
+}
+
+// The recover middleware in front answers with a 500, which the circuit breaker does not see.
+func TestPanicsAreFailures(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock()
+	cb := circuitbreaker.New(circuitbreaker.Config{
+		FailureThreshold: 2,
+		Timeout:          time.Minute,
+		Clock:            clock.Now,
+		IsFailure:        func(fiber.Ctx, error) bool { return false },
+	})
+	app := fiber.New()
+	app.Use(recoverer.New(), circuitbreaker.Middleware(cb), func(fiber.Ctx) error { panic("no") })
+	app.Handler()
+
+	for range 5 {
+		refuse(t, app)
+	}
+	require.Equal(t, circuitbreaker.StateClosed, cb.GetState(), "a request the server refused is not a failure of the service")
+
+	for range 2 {
+		require.Equal(t, fiber.StatusInternalServerError, get(t, app, "/").StatusCode)
+	}
+	require.Equal(t, circuitbreaker.StateOpen, cb.GetState())
+
+	clock.Advance(time.Minute)
+	require.Equal(t, fiber.StatusInternalServerError, get(t, app, "/").StatusCode)
+	require.Equal(t, circuitbreaker.StateOpen, cb.GetState(), "the probe failed")
 }
 
 // TestDefaultOnCloseDoesNotAdvanceChainTwice guards the regression where a
