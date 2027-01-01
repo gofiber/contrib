@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fasthttp/websocket"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -51,9 +52,12 @@ func (conn *Conn) ReadMessage() (messageType int, p []byte, err error) {
 		// Sticky like the library's: nothing is handed out after the 1009 close.
 		conn.readErr = err
 		_ = conn.WriteControl(CloseMessage, FormatCloseMessage(CloseMessageTooBig, ""), time.Now().Add(readLimitCloseWait))
+	}
+	if err != nil {
+		readFailed(conn.Conn, err)
 		return messageType, nil, err
 	}
-	return messageType, p, err
+	return messageType, p, nil
 }
 
 // NextReader is the library's NextReader; it also returns the ErrReadLimit
@@ -62,7 +66,17 @@ func (conn *Conn) NextReader() (messageType int, r io.Reader, err error) {
 	if conn.readErr != nil {
 		return -1, nil, conn.readErr // the library's noFrame
 	}
-	return conn.Conn.NextReader()
+	messageType, r, err = conn.Conn.NextReader()
+	if err != nil {
+		readFailed(conn.Conn, err)
+	}
+	return messageType, r, err
+}
+
+func readFailed(c *websocket.Conn, err error) {
+	if cc, ok := c.NetConn().(*coalescingConn); ok {
+		cc.closeAfterHandler(err)
+	}
 }
 
 // ReadJSON is the library's ReadJSON, read through ReadMessage so SetReadLimit

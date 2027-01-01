@@ -3,15 +3,21 @@ package websocket
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fasthttp/websocket"
@@ -465,7 +471,7 @@ func TestCoalescingConnServesBytesFasthttpBufferedFirst(t *testing.T) {
 	require.NoError(t, c.Close())
 	assert.Equal(t, 0, src.writeCount())
 	assert.Equal(t, [][]byte{[]byte("out")}, raw.written(), "writes reach the socket, not fasthttp's wrapper")
-	assert.True(t, src.isClosed(), "closing the hijacked conn hands it back to fasthttp")
+	assert.True(t, raw.isClosed(), "the socket is closed whatever fasthttp's wrapper does")
 }
 
 func TestCoalescingConnReadsThroughSourceWithoutReadDeadline(t *testing.T) {
@@ -750,6 +756,219 @@ func TestHandlerDoesNotRunWhenMiddlewareReplacesThe101(t *testing.T) {
 			assert.Empty(t, rest, "the handler wrote to a client that was refused")
 		})
 	}
+}
+
+type closerFunc func()
+
+func (f closerFunc) Close() error { f(); return nil }
+
+// The connection belongs to whoever holds it, on the app's own server as well
+// as on one that serves app.Handler(), like the front app in Fiber's FAQ.
+func TestHandedOffConnOutlivesTheHandler(t *testing.T) {
+	for _, throughHandler := range []bool{false, true} {
+		t.Run(fmt.Sprintf("app.Handler()=%v", throughHandler), func(t *testing.T) {
+			handedOff, ended := make(chan *Conn, 1), make(chan struct{})
+			app := fiber.New()
+			app.Get("/ws", func(c fiber.Ctx) error {
+				c.Locals("closer", closerFunc(func() { close(ended) }))
+				return c.Next()
+			}, New(func(c *Conn) { handedOff <- c }))
+			served := app
+			if throughHandler {
+				served = fiber.New()
+				served.Use(func(c fiber.Ctx) error { app.Handler()(c.RequestCtx()); return nil })
+			}
+			conn, _, err := websocket.DefaultDialer.Dial("ws://"+listenTestApp(t, served)+"/ws", nil)
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+
+			c := <-handedOff
+			<-ended // the handler has returned and its request is over
+			require.NoError(t, c.WriteMessage(TextMessage, []byte("late")))
+			_, msg, err := conn.ReadMessage()
+			require.NoError(t, err)
+			assert.Equal(t, "late", string(msg))
+
+			readErr := make(chan error, 1)
+			go func() {
+				_, _, err := c.ReadMessage()
+				readErr <- err
+			}()
+			require.NoError(t, c.Close())
+			require.ErrorIs(t, <-readErr, net.ErrClosed)
+			_, err = conn.NetConn().Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
+}
+
+// Nobody has to call Close once a read has failed and the handler has returned.
+// A read deadline is no such failure: what the handler left can still write.
+func TestConnIsClosedAfterAFailedRead(t *testing.T) {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1)) // the collector would close it as well
+
+	echo := func(c *Conn) {
+		for {
+			mt, p, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			_ = c.WriteMessage(mt, p)
+		}
+	}
+	closing := clientFrame(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""))
+	message := slices.Concat(clientFrame(TextMessage, []byte("hi")), closing)
+	unfinished := slices.Concat([]byte{0x01, 0x80, 0, 0, 0, 0}, closing)
+	for name, tc := range map[string]struct {
+		handler func(c *Conn, returned <-chan struct{})
+		frames  []byte
+		want    string
+	}{
+		"handler reads": {func(c *Conn, _ <-chan struct{}) { echo(c) }, message, "\x81\x02hi\x88\x02\x03\xe8"},
+		"goroutine reads on": {func(c *Conn, returned <-chan struct{}) {
+			go func() {
+				<-returned
+				echo(c)
+			}()
+		}, message, "\x81\x02hi\x88\x02\x03\xe8"},
+		"within ReadMessage": {func(c *Conn, _ <-chan struct{}) { echo(c) }, unfinished, "\x88\x02\x03\xe8"},
+		"read deadline": {func(c *Conn, returned <-chan struct{}) {
+			_ = c.SetReadDeadline(time.Now())
+			echo(c)
+			go func() {
+				<-returned
+				_ = c.WriteMessage(TextMessage, []byte("hi"))
+				_ = c.Close()
+			}()
+		}, nil, "\x81\x02hi"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			returned := make(chan struct{})
+			app := fiber.New()
+			app.Get("/ws", func(c fiber.Ctx) error {
+				c.Locals("closer", closerFunc(func() { close(returned) })) // at the end of the request
+				return c.Next()
+			}, New(func(c *Conn) { tc.handler(c, returned) }))
+			_, br := dialRaw(t, listenTestApp(t, app), tc.frames...)
+			rest, err := io.ReadAll(br)
+			require.NoError(t, err, "the connection stays open")
+			assert.Equal(t, tc.want, string(rest))
+		})
+	}
+}
+
+// A peer that is gone or done gets the end at once. One that this side refused
+// may still be sending, and needs a moment to read why.
+func TestCoalescingConnClosesAfterAFailure(t *testing.T) {
+	const never = -1
+	for err, after := range map[error]time.Duration{
+		syscall.ECONNRESET:      0,
+		&websocket.CloseError{}: 0,
+		ErrReadLimit:            resetGrace,
+		os.ErrDeadlineExceeded:  never,
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			c, src := attachedConn(t)
+			src.failWrites(err)
+			_, got := c.Write([]byte("x"))
+			require.Equal(t, err, got)
+			if after == never {
+				require.Empty(t, c.failed)
+				return
+			}
+			require.Len(t, c.failed, 1, "%v", err)
+			start := time.Now()
+			(<-c.failed)()
+			assert.Equal(t, after, time.Since(start), "%v", err) // on the bubble's clock
+			assert.True(t, src.isClosed())
+		})
+	}
+}
+
+func TestDroppedConnIsClosed(t *testing.T) {
+	app := fiber.New()
+	app.Get("/ws", New(func(*Conn) {}))
+	conn, _, err := websocket.DefaultDialer.Dial("ws://"+listenTestApp(t, app)+"/ws", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	closed := make(chan struct{})
+	go func() {
+		_, _, _ = conn.ReadMessage()
+		close(closed)
+	}()
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		select {
+		case <-closed:
+			return true
+		default:
+			return false
+		}
+	}, 5*time.Second, 10*time.Millisecond, "a connection nobody holds stays open")
+}
+
+// collectingConn has the garbage collector run while it is being closed.
+type collectingConn struct{ net.Conn }
+
+func (c collectingConn) Close() error {
+	for range 5 {
+		runtime.GC()
+		time.Sleep(time.Millisecond) // for the cleanups, which run on their own
+	}
+	return c.Conn.Close()
+}
+
+func TestConnDroppedWhileItClosesIsClosedOnce(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	cc := newCoalescingConn()
+	cc.attach(collectingConn{server})
+	done := cc.done
+	runtime.AddCleanup(cc, closeDropped, done)
+	require.NoError(t, cc.Close()) // the last use of cc
+	<-done
+}
+
+func TestUpgradeLeavesOtherHijacksToFasthttp(t *testing.T) {
+	app := fiber.New()
+	app.Get("/ws", New(echoHandler))
+	app.Get("/raw", func(c fiber.Ctx) error {
+		c.Hijack(func(conn net.Conn) { _, _ = conn.Write([]byte("bye")) })
+		return c.SendStatus(fiber.StatusSwitchingProtocols)
+	})
+	addr := listenTestApp(t, app)
+	ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/ws", nil)
+	require.NoError(t, err)
+	defer ws.Close()
+
+	raw, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	defer raw.Close()
+	_, err = raw.Write([]byte("GET /raw HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	require.NoError(t, err)
+	require.NoError(t, raw.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.ReadAll(raw)
+	require.NoError(t, err, "a hijacked connection of the application stays open after its handler")
+}
+
+// Closing a TLS connection writes an alert, which a peer that stopped reading
+// holds up as well.
+func TestCloseOnTLSDoesNotWaitForThePeer(t *testing.T) {
+	cert := httptest.NewTLSServer(nil)
+	defer cert.Close()
+	server, peer := net.Pipe() // unbuffered, so a write waits for the peer
+	defer peer.Close()
+	go func() { _ = tls.Client(peer, &tls.Config{InsecureSkipVerify: true}).Handshake() }()
+	conn := tls.Server(server, &tls.Config{Certificates: cert.TLS.Certificates, SessionTicketsDisabled: true})
+	require.NoError(t, conn.Handshake())
+
+	c := newCoalescingConn()
+	c.attach(conn)
+	start := time.Now()
+	_ = c.Close()
+	require.Less(t, time.Since(start), 2*time.Second)
 }
 
 func TestConnNetConnExposesSocket(t *testing.T) {

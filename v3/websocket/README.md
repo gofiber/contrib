@@ -205,11 +205,14 @@ own `RecoverHandler` — it receives the `*websocket.Conn` and calls `recover()`
 itself, so it can write whatever the application considers safe.
 
 Once the recover handler returns, the connection is closed: a handler that panicked
-cannot be assumed to still own it, and nothing else closes a hijacked connection.
+cannot be assumed to still own it.
 
 A handler that returns normally leaves the socket open, so it may hand the
-connection to another goroutine before returning and keep writing after. The
-`*websocket.Conn` it receives is allocated for that upgrade alone and never reused,
+connection to another goroutine before returning and keep writing after. Whoever
+holds the `*websocket.Conn` last closes it: one that is only dropped stays open until
+the garbage collector finds it. After a failed read or write, other than by a deadline,
+no `Close` is needed: the connection closes once the handler has returned. The
+`*websocket.Conn` is allocated for that upgrade alone and never reused,
 so `Locals`, `Params`, `Query`, `Cookies`, `Headers` and `IP` keep answering with
 that connection's own data for as long as anything holds it. Locals keys and values of
 a string or byte-slice kind, named types such as `json.RawMessage` included, are copied

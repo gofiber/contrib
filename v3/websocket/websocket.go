@@ -12,7 +12,6 @@ import (
 	"reflect"
 	"runtime/debug"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/fasthttp/websocket"
@@ -103,22 +102,6 @@ func defaultRecover(c *Conn) {
 	}
 }
 
-// keepHijackedConnsServers holds one sync.Once per fasthttp server, so the
-// steady state per upgrade is a lock-free Load.
-var keepHijackedConnsServers sync.Map // map[*fasthttp.Server]*sync.Once
-
-// ensureKeepHijackedConns makes fasthttp leave upgraded connections open after
-// the handler returns. It runs once per server.
-func ensureKeepHijackedConns(server *fasthttp.Server) {
-	once, ok := keepHijackedConnsServers.Load(server)
-	if !ok {
-		once, _ = keepHijackedConnsServers.LoadOrStore(server, new(sync.Once))
-	}
-	once.(*sync.Once).Do(func() {
-		server.KeepHijackedConns = true
-	})
-}
-
 // New returns a new `handler func(*Conn)` that upgrades a client to the
 // websocket protocol, you can pass an optional config.
 func New(handler func(*Conn), config ...Config) fiber.Handler {
@@ -179,7 +162,6 @@ func New(handler func(*Conn), config ...Config) fiber.Handler {
 		if !asksToUpgrade(fctx) {
 			return fiber.ErrUpgradeRequired
 		}
-		ensureKeepHijackedConns(c.App().Server())
 
 		conn := &Conn{foldParams: !c.App().Config().CaseSensitive}
 		if cookie != "" {
