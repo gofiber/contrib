@@ -22,7 +22,7 @@ A request that timed out, as in Fiber's `timeout` middleware, is recorded with t
 
 A request the server refused to read, for example because of its `BodyLimit`, is recorded with the status of that refusal. No transaction is started for a refusal with a 5xx, such as a connection that was reset.
 
-An error returned by a handler is noticed with copies of its message, class and attributes, as the agent keeps them until its next harvest and they may come from request values such as `c.Get(...)`. In an `ErrorGroupCallback`, `ErrorInfo.Error` therefore wraps the handler's error; match it with `errors.Is` or `errors.As`.
+An error returned by a handler is noticed with copies of its message, class and attributes, each cut to 4096 bytes, as the agent keeps them until its next harvest and they may come from request values such as `c.Get(...)`. In an `ErrorGroupCallback`, `ErrorInfo.Error` therefore wraps the handler's error; match it with `errors.Is` or `errors.As`. The agent keeps the handler's error itself only for such a callback, which runs after the request: an error type of your own has to copy the request values it holds with `utils.CopyString`. The message of a panic is copied and cut too if the agent's `ErrorCollector.RecordPanics` is on.
 
 **Compatible with Fiber v3.**
 

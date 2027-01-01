@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -650,15 +651,70 @@ func TestNoticedErrorOutlivesRequest(t *testing.T) {
 
 	var fiberErr *fiber.Error
 	assert.True(t, len(noticed) > 0 && errors.As(noticed[0].Error, &fiberErr))
+	assert.Equal(t, fiber.NewError(http.StatusBadRequest, "acme"), fiberErr)
 	assert.NotPanics(t, func() { _ = map[error]bool{noticed[0].Error: true} })
 }
 
+// The agent keeps what it got of an error until its harvest, and an error may quote the whole request body.
+func TestAgentDoesNotKeepWholeError(t *testing.T) {
+	const size = 8 << 20
+	heap := func() int64 {
+		runtime.GC()
+		runtime.GC() // what a sync.Pool holds survives the first
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		return int64(stats.HeapAlloc)
+	}
+
+	nrApp, _ := newAgent(t, func(cfg *newrelic.Config) { cfg.ErrorCollector.ErrorGroupCallback = nil })
+	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+		return c.SendStatus(http.StatusTeapot)
+	}})
+	app.Use(New(Config{Application: nrApp}))
+	app.Get("/", func(fiber.Ctx) error {
+		text := strings.Repeat("a", size)
+		return newrelic.Error{Message: text, Class: text, Attributes: map[string]any{"body": text}}
+	})
+
+	before := heap()
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusTeapot, resp.StatusCode)
+	assert.Less(t, heap()-before, int64(size/2))
+}
+
+func TestNoticedErrorHasClassOfCause(t *testing.T) {
+	noticed := newNoticedError(fmt.Errorf("lookup: %w", fiber.ErrForbidden), false)
+	assert.Equal(t, "*fiber.Error", noticed.ErrorClass())
+}
+
+func TestRecordedPanicOutlivesRequest(t *testing.T) {
+	buf := []byte(strings.Repeat("a", 5000))
+	panicErr := errors.New(utils.UnsafeString(buf))
+	nrApp, reported := newAgent(t, func(cfg *newrelic.Config) { cfg.ErrorCollector.RecordPanics = true })
+
+	var recovered any
+	app := fiber.New()
+	app.Use(recoverer.New(recoverer.Config{PanicHandler: func(_ fiber.Ctx, r any) error {
+		recovered = r
+		return nil
+	}}), New(Config{Application: nrApp}))
+	app.Get("/", func(fiber.Ctx) error { panic(panicErr) })
+
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+	assert.NoError(t, err)
+	assert.Equal(t, panicErr, recovered)
+	copy(buf, "b")
+	assert.Equal(t, strings.Repeat("a", 4096), reported.Message)
+	assert.Equal(t, newrelic.PanicErrorClass, reported.Class)
+}
+
 // newAgent returns an agent that stays off the network, and the last error it got.
-func newAgent(t *testing.T) (*newrelic.Application, *newrelic.ErrorInfo) {
+func newAgent(t *testing.T, options ...newrelic.ConfigOption) (*newrelic.Application, *newrelic.ErrorInfo) {
 	t.Helper()
 
 	reported := new(newrelic.ErrorInfo)
-	nrApp, err := newrelic.NewApplication(
+	nrApp, err := newrelic.NewApplication(append([]newrelic.ConfigOption{
 		newrelic.ConfigAppName("test"),
 		newrelic.ConfigLicense("0123456789abcdef0123456789abcdef01234567"),
 		newrelic.ConfigEnabled(true),
@@ -667,7 +723,7 @@ func newAgent(t *testing.T) (*newrelic.Application, *newrelic.ErrorInfo) {
 			*reported = info
 			return ""
 		}),
-	)
+	}, options...)...)
 	assert.NoError(t, err)
 	t.Cleanup(func() { nrApp.Shutdown(0) })
 

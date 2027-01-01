@@ -93,6 +93,11 @@ func New(cfg Config) fiber.Handler {
 		}
 	}
 
+	// Neither setting changes once the application exists.
+	agentConfig, _ := app.Config()
+	recordPanics := agentConfig.ErrorCollector.RecordPanics
+	hasErrorCallback := agentConfig.ErrorCollector.ErrorGroupCallback != nil
+
 	return func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
@@ -106,7 +111,11 @@ func New(cfg Config) fiber.Handler {
 		}
 
 		txn := app.StartTransaction(createTransactionName(c))
-		defer txn.End()
+		if recordPanics {
+			defer endRecordingPanic(txn)
+		} else {
+			defer txn.End()
+		}
 
 		var (
 			host   = utils.CopyString(c.Host())
@@ -141,7 +150,7 @@ func New(cfg Config) fiber.Handler {
 		}
 
 		if handlerErr != nil {
-			txn.NoticeError(newNoticedError(handlerErr))
+			txn.NoticeError(newNoticedError(handlerErr, hasErrorCallback))
 		}
 
 		txn.SetWebResponse(nil).WriteHeader(statusCode)
@@ -184,19 +193,33 @@ func timedOutStatus(c fiber.Ctx) int {
 	return response.StatusCode()
 }
 
+// endRecordingPanic is deferred in place of txn.End, which would keep the text of a panic as it is.
+// End recovers, records and rethrows a copy, and then the value the handler threw goes on.
+func endRecordingPanic(txn *newrelic.Transaction) {
+	thrown := recover()
+	if thrown == nil {
+		txn.End()
+		return
+	}
+
+	defer panic(thrown)
+	defer txn.End()
+	panic(ownText(fmt.Sprint(thrown)))
+}
+
 // noticedError copies what the agent keeps from an error until its harvest: text, class and attributes.
 type noticedError struct {
-	err        error
 	msg        string
 	class      string
 	attributes map[string]any
 	stack      []uintptr
+	wrapped    []error
 }
 
 func (e *noticedError) Error() string { return e.msg }
 
-// Unwrap keeps the handler's error matchable with errors.Is and errors.As.
-func (e *noticedError) Unwrap() error { return e.err }
+// Unwrap keeps the handler's error matchable with errors.Is and errors.As in an ErrorGroupCallback.
+func (e *noticedError) Unwrap() []error { return e.wrapped }
 
 func (e *noticedError) ErrorClass() string { return e.class }
 
@@ -204,21 +227,23 @@ func (e *noticedError) ErrorAttributes() map[string]any { return e.attributes }
 
 func (e *noticedError) StackTrace() []uintptr { return e.stack }
 
-// newNoticedError looks where the agent does: on err, then on its deepest cause.
-func newNoticedError(err error) (noticed *noticedError) {
+// newNoticedError looks where the agent does: on err, then on its deepest cause. It keeps err itself,
+// which may be as large as the request body, only for an ErrorGroupCallback.
+func newNoticedError(err error, forCallback bool) (noticed *noticedError) {
 	defer func() {
 		// The error's own methods may panic, as those of a nil pointer do. It is not kept then, as the
-		// agent would call them too. fmt copes with an Error that panics.
+		// callback would call them too. fmt copes with an Error that panics.
 		if recover() != nil {
-			noticed = &noticedError{msg: fmt.Sprint(err), class: fmt.Sprintf("%T", err)}
+			noticed = &noticedError{msg: ownText(fmt.Sprint(err)), class: fmt.Sprintf("%T", err)}
 		}
 	}()
 
-	noticed = &noticedError{err: err, msg: utils.CopyString(err.Error())}
+	cause := errorCause(err)
+	noticed = &noticedError{msg: ownText(err.Error())}
 
-	for _, e := range [...]error{err, errorCause(err)} {
+	for _, e := range [...]error{err, cause} {
 		if classer, ok := e.(interface{ ErrorClass() string }); ok && noticed.class == "" {
-			noticed.class = utils.CopyString(classer.ErrorClass())
+			noticed.class = ownText(classer.ErrorClass())
 		}
 		if attributer, ok := e.(interface{ ErrorAttributes() map[string]any }); ok && noticed.attributes == nil {
 			noticed.attributes = copyAttributes(attributer.ErrorAttributes())
@@ -227,8 +252,28 @@ func newNoticedError(err error) (noticed *noticedError) {
 			noticed.stack = tracer.StackTrace()
 		}
 	}
+	if noticed.class == "" {
+		noticed.class = fmt.Sprintf("%T", cause)
+	}
+
+	if forCallback {
+		// The callback runs after the request, so it finds a copy of a *fiber.Error before the original.
+		if fiberErr, ok := errors.AsType[*fiber.Error](err); ok && fiberErr != nil {
+			noticed.wrapped = append(noticed.wrapped, fiber.NewError(fiberErr.Code, ownText(fiberErr.Message)))
+		}
+		noticed.wrapped = append(noticed.wrapped, err)
+	}
 
 	return noticed
+}
+
+// maxTextSize limits each text the agent keeps of an error, in bytes. An error may quote the
+// decompressed request body, and the agent cuts a message to this size but holds on to the whole.
+const maxTextSize = 4096
+
+// ownText copies a text that may be a view of the request's memory. Cut first, or all of it would be kept.
+func ownText(text string) string {
+	return utils.CopyString(text[:min(len(text), maxTextSize)])
 }
 
 // copyAttributes copies keys and string values, the only accepted values that can alias.
@@ -240,9 +285,9 @@ func copyAttributes(attributes map[string]any) map[string]any {
 	owned := make(map[string]any, len(attributes))
 	for key, value := range attributes {
 		if text, ok := value.(string); ok {
-			value = utils.CopyString(text)
+			value = ownText(text)
 		}
-		owned[utils.CopyString(key)] = value
+		owned[ownText(key)] = value
 	}
 
 	return owned
