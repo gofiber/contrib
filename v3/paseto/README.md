@@ -39,6 +39,8 @@ pasetoware.CreateToken(key []byte, dataInfo string, duration time.Duration, purp
 pasetoware.CreateTokenWithVersion(key []byte, dataInfo string, duration time.Duration, purpose pasetoware.TokenPurpose, version pasetoware.Version, implicit []byte) (string, error)
 ```
 
+`dataInfo` must be valid UTF-8, otherwise `CreateToken` and `CreateTokenWithVersion` return `ErrInvalidUTF8`. Encode binary values first, for example as base64.
+
 `FromContext` accepts a `fiber.Ctx`, `fiber.CustomCtx`, `*fasthttp.RequestCtx`, or a standard `context.Context` (e.g. the value returned by `c.Context()` when `PassLocalsToContext` is enabled).
 
 ## Config
