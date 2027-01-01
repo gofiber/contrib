@@ -271,9 +271,15 @@ func TestNew(t *testing.T) {
 }
 
 func TestNegativeCacheAge(t *testing.T) {
-	for _, spec := range [][]byte{swaggerJSON, swaggerYAML} {
+	original := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = original })
+	ConfigDefault.FileContent, ConfigDefault.CacheAge = swaggerJSON, -1
+
+	for _, handler := range []fiber.Handler{
+		New(Config{FileContent: swaggerJSON, CacheAge: -1}), New(Config{FileContent: swaggerYAML}), New(),
+	} {
 		app := fiber.New()
-		app.Use(New(Config{FileContent: spec, CacheAge: -1}))
+		app.Use(handler)
 
 		resp := performRequest("GET", "/swagger.json", app)
 		require.NoError(t, resp.Body.Close())
