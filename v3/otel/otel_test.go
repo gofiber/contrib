@@ -491,36 +491,49 @@ func TestHandlerRestartsRouting(t *testing.T) {
 	}
 }
 
-// A restart by middleware in front comes after the request was recorded, so it is traced again.
+// A restart by middleware in front comes after the request was recorded, or Next panicked, so it is traced again.
 func TestRestartInFrontIsTracedAgain(t *testing.T) {
 	t.Parallel()
 
-	for name, errorHandler := range map[string]fiber.ErrorHandler{
-		"error handled": fiber.DefaultErrorHandler,
-		"error handler panicked": func(c fiber.Ctx, err error) error {
+	for name, tc := range map[string]struct {
+		errorHandler fiber.ErrorHandler
+		next         func(fiber.Ctx) bool
+		traced       int
+	}{
+		"error handled": {traced: 2},
+		"error handler panicked": {errorHandler: func(c fiber.Ctx, err error) error {
 			if c.Path() == "/missing" {
 				panic(err)
 			}
 			return fiber.DefaultErrorHandler(c, err)
-		},
+		}, traced: 2},
+		"Next panicked": {next: func(c fiber.Ctx) bool {
+			if c.Path() == "/missing" {
+				panic("Next")
+			}
+			return false
+		}, traced: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			sr := tracetest.NewSpanRecorder()
-			app := fiber.New(fiber.Config{ErrorHandler: errorHandler})
+			app := fiber.New(fiber.Config{ErrorHandler: tc.errorHandler})
 			app.Use(func(c fiber.Ctx) error {
 				if err := c.Next(); c.Path() == "/again" {
 					return err
 				}
 				c.Path("/again")
 				return c.RestartRouting()
-			}, recoverer.New(), New(WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr)))))
+			}, recoverer.New(), New(
+				WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))),
+				WithNext(tc.next),
+			))
 
 			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/missing", nil))
 			require.NoError(t, err)
 			assert.Equal(t, http.StatusNotFound, resp.StatusCode)
-			assert.Len(t, sr.Ended(), 2)
+			assert.Len(t, sr.Ended(), tc.traced)
 		})
 	}
 }

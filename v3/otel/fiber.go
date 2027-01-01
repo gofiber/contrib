@@ -220,10 +220,11 @@ func (m *middleware) handle(c fiber.Ctx) error {
 	if c.RequestCtx().UserValue(handlingErrorKey{m}) != nil {
 		return c.Next()
 	}
+	skip := m.Next != nil && m.Next(c) // it may panic, so there is no mark yet
 	c.RequestCtx().SetUserValue(handlingErrorKey{m}, true)
 
 	// Don't execute middleware if Next returns true
-	if m.Next != nil && m.Next(c) {
+	if skip {
 		return c.Next()
 	}
 
