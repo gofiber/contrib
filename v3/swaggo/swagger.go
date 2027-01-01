@@ -56,6 +56,7 @@ func New(config ...Config) fiber.Handler {
 
 		// The pages load assets by relative URL, which a browser resolves against the path as sent.
 		// An escape in its last segment can be a slash only the router decodes (UnescapePath).
+		// A middleware or proxy in front may have replaced that path, so index.html checks it too.
 		if p != "" && lastSegmentEscaped(c.Request().URI().PathOriginal()) {
 			return fiber.ErrNotFound
 		}
@@ -77,7 +78,8 @@ func New(config ...Config) fiber.Handler {
 		default:
 			filePath := path.Clean("/" + p)
 			filePath = strings.TrimPrefix(filePath, "/")
-			if filePath == "" {
+			// The embedded index.html is the demo page of Swagger UI, which does not check its location.
+			if filePath == "" || filePath == defaultIndex {
 				return fiber.ErrNotFound
 			}
 

@@ -75,6 +75,8 @@ func main() {
 }
 ```
 
+`index.html` stays blank at a URL whose last segment contains a percent-escape, as its relative URLs could lead to other files there. A `Content-Security-Policy` has to allow its inline scripts.
+
 ### Behind a reverse proxy
 
 If the route itself contains characters a URL path has to escape, such as `[` or `|`, set `UnescapePath: true` in `fiber.Config`: the redirect and the spec URL escape them, and Fiber matches the escaped path only then.

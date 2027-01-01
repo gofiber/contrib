@@ -7,6 +7,17 @@ const indexTmpl string = `
   <head>
     <meta charset="UTF-8">
     <title>{{.Title}}</title>
+    <script>
+      // The server may have read an escape in the last segment as a slash. The browser does not, so the
+      // relative URLs of this page then lead to another directory. The script tags are not static, so that
+      // nothing runs there either if a Content-Security-Policy blocks this check.
+      if (location.pathname.split("/").pop().includes("%")) {
+        window.stop();
+      } else {
+        document.write('<script defer src="./swagger-ui-bundle.js"><\/script>');
+        document.write('<script defer src="./swagger-ui-standalone-preset.js"><\/script>');
+      }
+    </script>
     <link href="https://fonts.googleapis.com/css?family=Open+Sans:400,700|Source+Code+Pro:300,600|Titillium+Web:400,600,700" rel="stylesheet">
     <link rel="stylesheet" type="text/css" href="./swagger-ui.css" >
     <link rel="icon" type="image/png" href="./favicon-32x32.png" sizes="32x32" />
@@ -50,8 +61,6 @@ const indexTmpl string = `
       </defs>
     </svg>
     <div id="swagger-ui"></div>
-    <script src="./swagger-ui-bundle.js"> </script>
-    <script src="./swagger-ui-standalone-preset.js"> </script>
     <script>
     window.onload = function() {
       config = {{.}};

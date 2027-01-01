@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/swaggo/swag"
 )
@@ -408,6 +409,22 @@ func Test_Swagger_Escaped_Last_Segment(t *testing.T) {
 		resp, _ := swaggerRequest(t, app, url, "")
 		if resp.StatusCode != statusCode {
 			t.Fatalf("%s: got %d, expected %d", url, resp.StatusCode, statusCode)
+		}
+	}
+}
+
+// The adaptor sets the request line to the decoded path, so only the page still
+// knows the path its relative URLs are resolved against.
+func Test_Swagger_Scripts_Depend_On_Page_Location(t *testing.T) {
+	app := fiber.New(fiber.Config{UnescapePath: true})
+	app.Use(adaptor.HTTPMiddleware(func(next http.Handler) http.Handler { return next }))
+	app.Get("/swag/*", New())
+
+	for _, page := range []string{"index.html", "%2Findex.html", "oauth2-redirect.html"} {
+		_, body := swaggerRequest(t, app, "/uploads/someone/..%2F..%2Fswag%2F"+page, "")
+		checked := strings.Contains(body, `if (location.pathname.split("/").pop().includes("%"))`)
+		if strings.Contains(body, "<script src=") || checked != (page == "index.html") {
+			t.Errorf("%s loads scripts from any directory it is opened in", page)
 		}
 	}
 }
