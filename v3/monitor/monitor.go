@@ -87,10 +87,22 @@ func (m *middleware) handler() fiber.Handler {
 	}
 }
 
+// handlingErrorKey is the key of the user value that marks a request while m
+// counts it and is the one to handle its error.
+type handlingErrorKey struct{ m *middleware }
+
 // instrument records the response that Fiber ultimately sends. Fiber normally
 // runs the application ErrorHandler only after the whole handler chain returns,
 // so invoking it here is necessary to observe custom client-visible statuses.
 func (m *middleware) instrument(c fiber.Ctx) error {
+	// Routing was restarted. The pass under way counts the request, and the error of
+	// this chain goes to whoever restarted it.
+	request := c.RequestCtx()
+	if request.UserValue(handlingErrorKey{m}) != nil {
+		return c.Next()
+	}
+	request.SetUserValue(handlingErrorKey{m}, true)
+
 	started := time.Now()
 	sequence := m.requests.Add(1)
 	m.inFlight.Add(1)
@@ -100,7 +112,9 @@ func (m *middleware) instrument(c fiber.Ctx) error {
 
 	err := c.Next()
 	if err != nil {
-		if handlerErr := c.App().ErrorHandler(c, err); handlerErr != nil {
+		handlerErr := c.App().ErrorHandler(c, err)
+		// If the error handler restarted a chain that timed out, the response is still in use there.
+		if handlerErr != nil && request.LastTimeoutErrorResponse() == nil {
 			_ = c.SendStatus(fiber.StatusInternalServerError) //nolint:errcheck // mirrors Fiber's fallback
 		}
 	}
@@ -111,9 +125,11 @@ func (m *middleware) instrument(c fiber.Ctx) error {
 	response := c.Response()
 	// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
 	var result error
-	if timedOut := c.RequestCtx().LastTimeoutErrorResponse(); timedOut != nil {
+	if timedOut := request.LastTimeoutErrorResponse(); timedOut != nil {
 		response = timedOut
 		result = err
+	} else {
+		request.SetUserValue(handlingErrorKey{m}, nil)
 	}
 	m.recordStatus(response.StatusCode())
 

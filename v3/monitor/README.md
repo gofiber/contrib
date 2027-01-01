@@ -123,6 +123,9 @@ middleware mounted before monitor, such as `cache`, leaves that response alone;
 an error-handling middleware mounted before it should check `c.IsAbandoned()`
 before it writes a response.
 
+A request is counted once, also when the `ErrorHandler` or a handler after
+monitor calls `c.RestartRouting()`.
+
 ## Config
 
 ```go
