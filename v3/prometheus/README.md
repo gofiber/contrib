@@ -36,7 +36,7 @@ prometheus.New(config ...prometheus.Config) fiber.Handler
 | ServiceName | `string` | Added as the `service` const label on every metric. Omitted when empty. Trimmed; must be valid UTF-8. | `""` |
 | Namespace | `string` | Prefixes every metric name. Trimmed; must form a valid metric name. | `"http"` |
 | Subsystem | `string` | Prefixes every metric name after `Namespace`. Trimmed and validated the same way. | `""` |
-| MetricsPath | `string` | Path served with the Prometheus exposition format. Unless `Next` returns true, requests to it are answered by the middleware and are not instrumented. Compared case-sensitively against the full request path, ignoring trailing slashes. | `"/metrics"` |
+| MetricsPath | `string` | Path served with the Prometheus exposition format. Unless `Next` returns true, requests to it are answered by the middleware and are not instrumented. Has to equal the full request path, letter case and trailing slash included. | `"/metrics"` |
 | Labels | `prometheus.Labels` | Extra const labels attached to every metric. A key that is empty, starts with `__`, or collides with a reserved label (`status_code`, `status_class`, `method`, `path`, `le`) panics. | `nil` |
 | Registerer | `prometheus.Registerer` | Registry used to register the metrics. Reusing one across two `New` calls panics on duplicate registration. | private registry |
 | Gatherer | `prometheus.Gatherer` | Source the metrics endpoint gathers from. | private registry |
@@ -515,9 +515,8 @@ app.Use(fiberprometheus.New(fiberprometheus.Config{
 
 ### Where the endpoint is served
 
-`MetricsPath` is compared case-sensitively against the full request path, with
-trailing slashes ignored on both sides, which has two consequences worth knowing
-before you mount the middleware anywhere but the root.
+`MetricsPath` has to equal the full request path, which has two consequences
+worth knowing before you mount the middleware anywhere but the root.
 
 Mounting on a group leaves the default endpoint unreachable — `/api/metrics`
 never equals `/metrics`, and `/metrics` never reaches the group, so both 404.
@@ -528,9 +527,9 @@ api := app.Group("/api")
 api.Use(fiberprometheus.New(fiberprometheus.Config{MetricsPath: "/api/metrics"}))
 ```
 
-And because Fiber routes case-insensitively by default while this comparison
-does not, `GET /METRICS` is instrumented as an ordinary request rather than
-answered with the exposition page.
+And because Fiber's router by default ignores letter case and a trailing slash
+while this comparison does not, `GET /METRICS` and `GET /metrics/` are
+instrumented as ordinary requests rather than answered with the exposition page.
 
 ### Exposure of the metrics endpoint
 
@@ -538,7 +537,8 @@ The endpoint is unauthenticated. Because the middleware answers `MetricsPath`
 itself before routing, a route registered at the same path with auth in front of
 it is never reached — so restrict access at the network layer, bind the metrics
 listener to an internal interface, or use `Config.Next` to reject scrapes that
-do not come from your monitoring system.
+do not come from your monitoring system. `Next` can compare `c.Path()` with
+`MetricsPath`: the page is served only when the two are equal.
 
 A scrape discloses more than request counts: the default collectors report the
 exact Go version, process memory, open file descriptors and start time, and the

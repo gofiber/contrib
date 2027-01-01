@@ -324,7 +324,7 @@ func newMiddleware(config ...Config) *middleware {
 	}
 	m := &middleware{
 		next:              cfg.Next,
-		metricsPath:       normalizePath(cfg.MetricsPath),
+		metricsPath:       cfg.MetricsPath,
 		unmatchedLabel:    normalizePath(cfg.UnmatchedRouteLabel),
 		skipURIs:          make(map[string]struct{}, len(cfg.SkipURIs)),
 		skipStatusCodes:   make(map[int]struct{}, len(cfg.SkipStatusCodes)),
@@ -825,7 +825,7 @@ func (m *middleware) handle(ctx fiber.Ctx) error {
 
 	// No route guarding the page ran for a refused request, and the headers set for the page
 	// would be sent with Fiber's answer to the refusal.
-	if normalizePath(ctx.Path()) == m.metricsPath && refusalStatus(ctx) == 0 {
+	if ctx.Path() == m.metricsPath && refusalStatus(ctx) == 0 {
 		return m.serveMetrics(ctx)
 	}
 

@@ -45,9 +45,9 @@ type Config struct {
 	// Optional. Default: "".
 	Subsystem string
 
-	// MetricsPath is the path served with the exposition format. Compared against the
-	// full request path, case-sensitively, ignoring trailing slashes; on a group, set
-	// it to the full path. Optional. Default: "/metrics".
+	// MetricsPath is the path served with the exposition format. It has to equal the
+	// full request path, letter case and trailing slash included; on a group, set it to
+	// the full path. Optional. Default: "/metrics".
 	MetricsPath string
 
 	// Labels are attached to every metric; a "service" key here is overridden by

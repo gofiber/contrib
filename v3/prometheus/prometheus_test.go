@@ -2979,22 +2979,26 @@ func TestUnmatchedRouteLabelIsTakenAsGiven(t *testing.T) {
 	}
 }
 
-// TestMetricsPathIgnoresTrailingSlash covers both sides of the documented
-// tolerance: a request with a trailing slash, and a configured path carrying one.
-func TestMetricsPathIgnoresTrailingSlash(t *testing.T) {
-	t.Run("request", func(t *testing.T) {
-		app := newAppWithMiddleware(Config{}, "")
-		if body := getMetrics(t, app, "/metrics/"); !strings.Contains(body, "go_goroutines") {
-			t.Fatalf("expected /metrics/ to be served, got %q", body)
-		}
-	})
+// TestMetricsPathHasOneSpelling covers a Next that compares c.Path() with MetricsPath: the
+// page must not be served under a path such a gate does not know.
+func TestMetricsPathHasOneSpelling(t *testing.T) {
+	for _, metricsPath := range []string{"/metrics", "/metrics/"} {
+		app := fiber.New(fiber.Config{UnescapePath: true})
+		app.Use(New(Config{MetricsPath: metricsPath, Next: func(c fiber.Ctx) bool {
+			return c.Path() == metricsPath && c.Query("token") == ""
+		}}))
+		_ = getMetrics(t, app, metricsPath+"?token=monitoring")
 
-	t.Run("config", func(t *testing.T) {
-		app := newAppWithMiddleware(Config{MetricsPath: "/telemetry/"}, "")
-		if body := getMetrics(t, app, "/telemetry"); !strings.Contains(body, "go_goroutines") {
-			t.Fatalf("expected /telemetry to be served, got %q", body)
+		for _, target := range []string{"/metrics", "/metrics/", "/metrics/.", "/metrics/x/..", "/metrics%2F"} {
+			resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, target, nil), noTimeoutConfig)
+			if err != nil {
+				t.Fatalf("unexpected request error: %v", err)
+			}
+			if resp.StatusCode != fiber.StatusNotFound {
+				t.Errorf("MetricsPath %s: expected no page for %s without the token, got %d", metricsPath, target, resp.StatusCode)
+			}
 		}
-	})
+	}
 }
 
 // TestDisableExemplarsSkipsContextRead covers the opt-out for applications with
