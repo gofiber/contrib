@@ -70,6 +70,9 @@ so that the entry has the status the client receives. A request is logged once,
 also when that error handler or a handler behind the logger calls
 `c.RestartRouting()`, and one that `Next` or `SkipURIs` skipped stays out of the
 log, whatever path it is rerouted to.
+A request the server refused to read, such as one over `BodyLimit`, is logged
+with the status of the refusal and the error the `Use` chain returned. Fiber
+answers it after the logger has run, so `resBody` is empty and `bytesSent` is `0`.
 A multipart form that fasthttp parsed within `BodyLimit` is marshaled back for
 `body`, as in Fiber's logger; use `SkipBody` to leave it out. `body` does not
 decode a `Content-Encoding`: such a body is logged as received.

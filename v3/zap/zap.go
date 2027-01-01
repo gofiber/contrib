@@ -2,6 +2,7 @@ package zap
 
 import (
 	"os"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -82,9 +83,11 @@ func New(config ...Config) fiber.Handler {
 		received := make(map[string]string)
 		copyRequestLine(received, c, cfg.Fields)
 		announced := c.Request().Header.ContentLength()
+		refusal := refusalStatus(c)
 		defer func() { // the chain may panic
-			// Not after a timeout, as the handler may still be using the user values.
-			if request.LastTimeoutErrorResponse() == nil {
+			// Not after a timeout, as the handler may still be using the user values, and not for a refusal:
+			// Fiber runs the error handler for it next, which may restart routing.
+			if refusal == 0 && request.LastTimeoutErrorResponse() == nil {
 				request.SetUserValue(mark, nil)
 			}
 		}()
@@ -92,8 +95,9 @@ func New(config ...Config) fiber.Handler {
 		// Handle request, store err for logging
 		chainErr := c.Next()
 
-		// Manually call error handler
-		if chainErr != nil {
+		// Manually call error handler. For a refusal Fiber runs it, and the headers a run here set would go out
+		// with that answer.
+		if chainErr != nil && refusal == 0 {
 			// Resolved per request: c.App() is the app serving this request.
 			if err := c.App().ErrorHandler(c, chainErr); err != nil {
 				if request.LastTimeoutErrorResponse() != nil {
@@ -114,13 +118,19 @@ func New(config ...Config) fiber.Handler {
 		// After a timeout the handler may still be using c, so no callback gets it.
 		timedOut := response != c.Response()
 		var result error
-		if timedOut {
+		switch {
+		case timedOut:
 			if chainErr == nil {
 				// It was in an app run on c.RequestCtx(), which answers its own errors.
 				chainErr = fiber.NewError(response.StatusCode())
 			}
 			// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
 			result = chainErr
+		case refusal != 0:
+			// Fiber keeps only the headers of what the chain wrote, and answers after the logger.
+			response = new(fasthttp.Response)
+			c.Response().Header.CopyTo(&response.Header)
+			response.SetStatusCode(refusal)
 		}
 
 		// Check if the logger has the appropriate level
@@ -197,7 +207,8 @@ func New(config ...Config) fiber.Handler {
 			case "resBody":
 				// After a timeout SkipResBody cannot be asked, so the body is left out.
 				if cfg.SkipResBody == nil || (!timedOut && !cfg.SkipResBody(c)) {
-					if cfg.GetResBody == nil || timedOut {
+					// GetResBody reads c, whose response is not the one sent after a timeout or a refusal.
+					if cfg.GetResBody == nil || response != c.Response() {
 						fields = append(fields, zap.ByteString("resBody", responseBody(response)))
 					} else {
 						fields = append(fields, zap.ByteString("resBody", cfg.GetResBody(c)))
@@ -246,6 +257,24 @@ func New(config ...Config) fiber.Handler {
 
 		return result
 	}
+}
+
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refusalStatus returns 0, or the status Fiber gave a request the server refused while reading it.
+// Fiber runs the Use chain for such a request all the same, with the routes skipped, discards the
+// error and the body the chain produced, and sends its own answer with the headers the chain left.
+// Call it before the chain runs: the chain may overwrite the status. Middleware in front may have
+// done so already, which cannot be told, as Fiber keeps the status nowhere else.
+func refusalStatus(c fiber.Ctx) (status int) {
+	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		if key != nil && reflect.TypeOf(key).PkgPath() == replayPackage {
+			status = c.Response().StatusCode()
+		}
+	})
+	return status
 }
 
 // sentResponse is what the client gets. A timeout answers with a response of its own; the one on c then
