@@ -2419,6 +2419,36 @@ func TestCloseAllListenersSurviveConcurrentUpgrades(t *testing.T) {
 	}
 }
 
+// A disconnect listener that broadcasts waits for slow readers. CloseAll must
+// not once its context is over.
+func TestCloseAllKeepsToItsContext(t *testing.T) {
+	resetState()
+	const numConn = 3
+	release := make(chan struct{})
+	reported := make(chan error, numConn)
+	On(EventClose, func(*EventPayload) { <-release })
+	On(EventDisconnect, func(p *EventPayload) {
+		Broadcast([]byte("left"))
+		reported <- p.Error
+	})
+	for range numConn {
+		kws := createWS()
+		kws.queue <- message{} // full, and nothing sends
+		pool.set(kws)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	requireReturns(t, func() {
+		assert.ErrorIs(t, CloseAll(ctx, websocket.CloseGoingAway, "bye"), context.DeadlineExceeded)
+		for range numConn {
+			assert.ErrorIs(t, <-reported, context.DeadlineExceeded)
+		}
+	})
+	require.Empty(t, pool.snapshot())
+	close(release)
+}
+
 func TestGlobalFireGivesEachConnectionItsOwnData(t *testing.T) {
 	// Package-level Fire must give each connection its own copy: a listener
 	// mutating Data for one connection must not affect another's or the caller's.

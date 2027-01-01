@@ -206,11 +206,14 @@ app.Hooks().OnPreShutdown(func() error {
 })
 ```
 
-`CloseAll` returns once every connection has been sent its close frame and marked
-disconnected; the connections' own goroutines then wind down by themselves. If
-`ctx` expires before that point, `CloseAll` force-closes the connections still in
-the pool and returns `ctx.Err()`. An upgrade that was under way when `CloseAll` was
-called gets the same close frame once it completes, and its `New` callback does not run.
+`CloseAll` returns once every connection has been sent its close frame and its
+`EventDisconnect` listeners are done; the connections' own goroutines then wind down
+by themselves. It gives the `New` callback and listeners that still run 5 seconds to
+return, so it takes that long when a listener calls it. If `ctx` expires before that
+point, `CloseAll` force-closes the connections still in the pool and returns
+`ctx.Err()` without waiting for listeners. An upgrade that was under way when
+`CloseAll` was called gets the same close frame once it completes, and its `New`
+callback does not run.
 
 The close frame is normalised before it goes on the wire. Only a `code` a
 conformant peer accepts on receive is forwarded — `1000-1003`, `1007-1013` and

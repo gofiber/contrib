@@ -1440,8 +1440,13 @@ func Drain() {
 
 // CloseAll sends every connection in the pool a close frame with code and
 // reason, fires EventClose and marks it disconnected, and returns once that is
-// done for all of them; each connection's goroutines then wind down on their
-// own. If ctx expires first, the remaining connections are force closed.
+// done for all of them and their EventDisconnect listeners have run; each
+// connection's goroutines then wind down on their own. If ctx expires first,
+// the remaining connections are force closed and no listener is waited for.
+//
+// The New callback and the listeners still running on a connection get 5
+// seconds to return before its EventDisconnect fires. That goes for the caller
+// too, so called from a listener CloseAll takes that long.
 //
 // An upgrade that is under way is closed in the same way once it completes,
 // before the New callback runs.
@@ -1487,15 +1492,17 @@ func CloseAll(ctx context.Context, code int, reason string) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		// Nothing here may wait for a peer or a listener. All connections end
+		// before the first listener runs, as that one may broadcast to the rest.
+		var ended []*Websocket
 		for _, c := range pool.snapshot() {
-			kws, ok := c.(*Websocket)
-			if !ok {
-				continue
+			if kws, ok := c.(*Websocket); ok && kws.end(ctx.Err()) {
+				ended = append(ended, kws)
 			}
-			// Mark disconnected (clears isAlive, removes from pool) before the
-			// force close so later emits cannot target a closed connection.
-			kws.disconnected(ctx.Err())
-			kws.closeConn()
+		}
+		for _, kws := range ended {
+			go kws.closeConn()
+			go kws.settle(true)
 		}
 		return ctx.Err()
 	}
