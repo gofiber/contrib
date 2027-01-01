@@ -759,6 +759,24 @@ allow if {
 	}
 }
 
+func TestOpaQueryNamesWithInvalidUTF8StayApart(t *testing.T) {
+	app := fiber.New()
+	app.Use(New(Config{
+		RegoQuery:          "data.example.authz.allow",
+		RegoPolicy:         bytes.NewBufferString("package example.authz\n\nallow if {value | value := input.query[_][_]} == {\"a\", \"b\"}\n"),
+		IncludeQueryString: true,
+	}))
+	app.Get("/", func(ctx fiber.Ctx) error {
+		return ctx.SendStatus(200)
+	})
+
+	for _, query := range []string{"x[%fe]=a&x[%ff]=b", "%80=a&%EF%BF%BD=b"} {
+		resp, err := app.Test(httptest.NewRequest("GET", "/?"+query, nil), fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+		assert.NoError(t, err)
+		assert.Equal(t, 200, resp.StatusCode, query)
+	}
+}
+
 func TestOpaInputOutlivesTheRequest(t *testing.T) {
 	var kept []ast.Value
 	rego.RegisterBuiltin1(&rego.Function{Name: "test.keep", Decl: types.NewFunction(types.Args(types.A), types.B)},

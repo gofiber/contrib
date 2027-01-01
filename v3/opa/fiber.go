@@ -57,10 +57,12 @@ func New(cfg Config) fiber.Handler {
 			input = make(map[string]any)
 		}
 		if cfg.IncludeQueryString {
-			queryStringData := make(map[string][]string)
+			// OPA would pass a map[string][]string through JSON, which merges names that differ in invalid UTF-8.
+			queryStringData := make(map[string]any)
 			for key, value := range c.Request().URI().QueryArgs().All() {
 				k := utils.UnsafeString(key)
-				queryStringData[k] = append(queryStringData[k], utils.UnsafeString(value))
+				values, _ := queryStringData[k].([]any)
+				queryStringData[k] = append(values, utils.UnsafeString(value))
 			}
 			input["query"] = queryStringData
 		}
