@@ -116,7 +116,7 @@ func (m *middleware) startMetrics(c fiber.Ctx, r *request) {
 		}
 		// Room for the attributes the histograms add.
 		r.metricAttrs = m.appendRequestMetricAttributes(make([]attribute.KeyValue, 0, 3+len(custom)+6), r)
-		r.metricAttrs = append(r.metricAttrs, custom...)
+		r.metricAttrs = appendValid(r.metricAttrs, custom)
 	}
 
 	// Set last: if the callback panics, there are no attributes to record with.
@@ -222,10 +222,10 @@ func (*middleware) appendResponseMetricAttributes(attrs []attribute.KeyValue, r 
 		if status, _ := internal.SpanStatusFromHTTPStatusCodeAndSpanKind(r.status, oteltrace.SpanKindServer); status == codes.Error {
 			attrs = append(attrs, statusErrorType(r.status))
 		}
-		attrs = append(attrs, r.customMetricAttrs...)
+		attrs = appendValid(attrs, r.customMetricAttrs)
 	case phaseCallbacks:
 		// The recovery middleware decides the status later.
-		attrs = append(attrs, r.customMetricAttrs...)
+		attrs = appendValid(attrs, r.customMetricAttrs)
 		attrs = append(attrs, callbackPanicErrorType)
 	case phaseChain:
 		attrs = append(attrs, panicErrorType)

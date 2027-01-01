@@ -151,13 +151,13 @@ trusts - see `fiber.Config.TrustProxy`. `url.path` is `c.Path()`, the path Fiber
 routes on: escapes such as `%2F` and `%20` stay encoded unless
 `fiber.Config.UnescapePath` is set.
 
-Bytes of the request that are not valid UTF-8 are replaced by `U+FFFD` in
-`url.path`, `url.query`, `server.address`, `client.address`,
-`network.peer.address`, `user_agent.original`, `enduser.id`, the captured
-headers, the span name and the message of a returned handler error, since
-protobuf refuses such strings and an OTLP exporter would otherwise lose the
-whole batch the span is in. A panic value is recorded by the SDK as it is, so
-keep request input out of it.
+Bytes that are not valid UTF-8 are replaced by `U+FFFD` in `url.path`,
+`url.query`, `server.address`, `client.address`, `network.peer.address`,
+`user_agent.original`, `enduser.id`, the captured headers, the span name, the
+message of a returned handler error and the attributes your callbacks return.
+Exporters refuse such strings: OTLP may lose the whole batch the span is in, and
+Prometheus every scrape from then on. A panic value is recorded by the SDK as it
+is, so keep request input out of it.
 
 ### Query redaction
 
@@ -234,8 +234,8 @@ samples to the traces of the requests they came from.
 
 `server.address` is on spans only: the semantic conventions make it opt-in on
 metrics because it comes from the `Host` header, so every value a client
-invented would open a new series. An application that knows its hosts can add
-it back:
+invented would open a new series. An application that refuses unknown hosts in
+front of this middleware can add it back:
 
 ```go
 fiberotel.WithCustomMetricAttributes(func(c fiber.Ctx) []attribute.KeyValue {

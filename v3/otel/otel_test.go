@@ -2551,6 +2551,49 @@ func TestInvalidUTF8ErrorAndSpanNameAreReplaced(t *testing.T) {
 	assert.Contains(t, spans[0].Events()[0].Attributes, semconv.ExceptionMessage("no user \uFFFD"))
 }
 
+// Exporters refuse such a string, and a metric series keeps it for as long as the process runs.
+func TestInvalidUTF8CallbackAttributesAreReplaced(t *testing.T) {
+	t.Parallel()
+
+	attributes := func(text string) []attribute.KeyValue {
+		return []attribute.KeyValue{
+			attribute.String("key"+text, text),
+			attribute.StringSlice("list", []string{"ok", text}),
+			{Key: "nested", Value: attribute.MapValue(
+				attribute.KeyValue{Key: attribute.Key(text), Value: attribute.SliceValue(attribute.StringValue(text), attribute.IntValue(1))},
+			)},
+		}
+	}
+	returned := attributes("\xff")
+	callback := func(fiber.Ctx) []attribute.KeyValue { return returned }
+	reader := metric.NewManualReader()
+	app, sr := newTracedApp(t, fiber.Config{},
+		WithoutMetrics(false),
+		WithMeterProvider(metric.NewMeterProvider(metric.WithReader(reader))),
+		WithCustomAttributes(callback), WithCustomResponseAttributes(callback),
+		WithCustomMetricAttributes(callback), WithCustomResponseMetricAttributes(callback),
+	)
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	require.NoError(t, err)
+
+	spans := sr.Ended()
+	require.Len(t, spans, 1)
+	recorded := map[string][]attribute.KeyValue{"span": spans[0].Attributes()}
+	var metrics metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &metrics))
+	require.Len(t, metrics.ScopeMetrics, 1)
+	for name, sets := range metricPoints(t, metrics.ScopeMetrics[0]) {
+		require.Len(t, sets, 1, name)
+		recorded[name] = sets[0].ToSlice()
+	}
+	require.Len(t, recorded, 5)
+	for name, attrs := range recorded {
+		assert.Subset(t, attrs, attributes("\uFFFD"), name)
+		assert.NotContains(t, attrs, returned[0], name)
+	}
+	assert.Equal(t, attributes("\xff"), returned, "the callback's slice was written to")
+}
+
 func TestErrorMessageOutlivesRequest(t *testing.T) {
 	t.Parallel()
 

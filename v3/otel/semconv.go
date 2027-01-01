@@ -165,7 +165,7 @@ func (m *middleware) startAttributes(c fiber.Ctx, r *request, settings *appSetti
 		}
 	}
 
-	return append(attrs, custom...)
+	return appendValid(attrs, custom)
 }
 
 // serverPort is the configured port, or else the one the Host header names.
@@ -292,6 +292,36 @@ func validStrings(values []string) []string {
 	}
 
 	return values
+}
+
+// appendValid appends what a callback returned, replacing invalid UTF-8 in the appended copies. Prometheus
+// refuses every scrape with such a label, and a metric series keeps its attributes.
+func appendValid(dst, attrs []attribute.KeyValue) []attribute.KeyValue {
+	for _, attr := range attrs {
+		dst = append(dst, attribute.KeyValue{Key: attribute.Key(validString(string(attr.Key))), Value: validValue(attr.Value)})
+	}
+
+	return dst
+}
+
+// validValue is validString over each string in value, nested ones too; the As* accessors return copies.
+func validValue(value attribute.Value) attribute.Value {
+	switch value.Type() {
+	case attribute.STRING:
+		return attribute.StringValue(validString(value.AsString()))
+	case attribute.STRINGSLICE:
+		return attribute.StringSliceValue(validStrings(value.AsStringSlice()))
+	case attribute.SLICE:
+		values := value.AsSlice()
+		for i := range values {
+			values[i] = validValue(values[i])
+		}
+		return attribute.SliceValue(values...)
+	case attribute.MAP:
+		return attribute.MapValue(appendValid(nil, value.AsMap())...)
+	default:
+		return value
+	}
 }
 
 func httpProtocolVersionAttr(c fiber.Ctx) attribute.KeyValue {

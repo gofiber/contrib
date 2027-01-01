@@ -360,7 +360,7 @@ func (m *middleware) handle(c fiber.Ctx) error {
 				attrs = append(attrs, header.key.StringSlice(headerValues))
 			}
 		}
-		r.span.SetAttributes(append(attrs, customSpanAttrs...)...)
+		r.span.SetAttributes(appendValid(attrs, customSpanAttrs)...)
 		r.span.SetName(validString(spanName))
 		r.span.SetStatus(spanStatus, spanMessage)
 	}
