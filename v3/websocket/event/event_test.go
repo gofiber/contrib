@@ -2148,8 +2148,8 @@ func TestDisconnectIsReportedOutsideThePool(t *testing.T) {
 	pool.Lock() // stops the first failure once it has marked the connection as dead
 	go kws.disconnected(errors.New("read failed"))
 	<-kws.done
-	go kws.disconnected(errors.New("write failed"))
-	time.Sleep(20 * time.Millisecond) // for the second to get as far as it can
+	go kws.tell()                     // as a second failure does, or the timer for slow listeners
+	time.Sleep(20 * time.Millisecond) // for it to get as far as it can
 	pool.Unlock()
 	require.False(t, <-inPool)
 }
