@@ -428,26 +428,26 @@ func (l requestLimits) checkIDs(ids ...string) error {
 
 // checkElements returns the 413 for a body with too many array elements. Decoded, one
 // can take hundreds of times the memory of its bytes.
-func (l requestLimits) checkElements(body []byte) error {
-	if l.maxArrayElements > 0 && arrayElements(body) > l.maxArrayElements {
+func (l requestLimits) checkElements(elements int) error {
+	if l.maxArrayElements > 0 && elements > l.maxArrayElements {
 		return errTooManyElements
 	}
 	return nil
 }
 
-// arrayElements returns how many elements the arrays of the JSON text body have in
-// total. What follows a [, a { or a comma is an element or the member of an object,
-// and each member has a colon. An empty array or object counts as one element.
-func arrayElements(body []byte) (elements int) {
-	for i := 0; i < len(body); i++ {
-		switch body[i] {
+// arrayElements returns how many elements the arrays of a JSON text have in total. What
+// follows a [, a { or a comma is an element or the member of an object, and each member
+// has a colon. An empty array or object counts as one element.
+func arrayElements[T string | []byte](text T) (elements int) {
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
 		case '[', '{', ',':
 			elements++
 		case ':':
 			elements--
 		case '"':
-			for i++; i < len(body) && body[i] != '"'; i++ {
-				if body[i] == '\\' {
+			for i++; i < len(text) && text[i] != '"'; i++ {
+				if text[i] == '\\' {
 					i++
 				}
 			}
@@ -463,7 +463,7 @@ func (l requestLimits) read(c fiber.Ctx) ([]byte, error) {
 	stream := c.BodyStream()
 	if stream == nil {
 		if body := c.BodyRaw(); int64(len(body)) <= l.maxBytes {
-			return body, l.checkElements(body)
+			return body, nil
 		}
 		return nil, errBodyTooLarge
 	}
@@ -483,7 +483,7 @@ func (l requestLimits) read(c fiber.Ctx) ([]byte, error) {
 	// Only for a streamed body: SetBodyRaw puts the buffer of a buffered one back in
 	// the pool, while the body would still point into it.
 	c.Request().SetBodyRaw(body)
-	return body, l.checkElements(body)
+	return body, nil
 }
 
 func resolve[Deps any](
@@ -541,9 +541,10 @@ func shutdownSignal(c fiber.Ctx, cancelOnShutdown bool) <-chan struct{} {
 }
 
 type admission[Deps, In any] struct {
-	input   In
-	deps    Deps
-	options []ai.RunOption
+	input    In
+	elements int // of the arrays in the body
+	deps     Deps
+	options  []ai.RunOption
 }
 
 // admit checks the headers, resolves the dependencies and only then reads the
@@ -565,6 +566,10 @@ func admit[Deps, In any](
 	}
 	body, err := limits.read(c)
 	if err != nil {
+		return nil, err
+	}
+	request.elements = arrayElements(body)
+	if err = limits.checkElements(request.elements); err != nil {
 		return nil, err
 	}
 	// encoding/json, not the app's decoder: the protocol types are specified for it.

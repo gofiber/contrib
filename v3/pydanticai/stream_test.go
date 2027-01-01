@@ -1766,30 +1766,38 @@ func Test_RejectsTooManyArrayElements(t *testing.T) {
 	t.Parallel()
 
 	const (
+		// The arrays of this request have three elements without those of the first message.
 		vercelWith = `{"trigger":"submit-message","id":"chat-1","messages":[{"id":"1","role":"assistant",%s},` +
 			`{"id":"2","role":"user","parts":[{"type":"text","text":"Hello, you, there"}]}]}`
-		// Messages that an earlier run left pending, which the agent decodes again.
-		pending = `"metadata":{"pydantic_ai_go_pending_messages":"[{\"messages\":\"[0,0,0,0,0,0,0]\"}]"}`
+		// What an earlier run left pending is JSON in a string of the metadata, with JSON in a string again.
+		// The list of entries has one element, and that of the messages in the entry %s.
+		pending  = `"metadata":{"pydantic_ai_go_pending_messages":"[{\"enqueue_id\":\"1\",\"priority\":\"asap\",\"messages\":\"%s\"}]"}`
+		enqueued = `"parts":[{"type":"data-enqueued-messages","data":{"messages":[{"id":"3","role":"assistant",%s}]}}]`
+		message  = `[{\\\"kind\\\":\\\"request\\\",\\\"parts\\\":[{\\\"part_kind\\\":\\\"user-prompt\\\",\\\"content\\\":\\\"a, b, c, d, e, f, g\\\"}]}]`
 	)
 	agent := ai.NewAgent[struct{}, string](fakes.NewTestModel())
 	handlers := map[string]fiber.Handler{
-		"/agui": AGUI(agent, AGUIConfig[struct{}]{MaxArrayElements: 5}),
-		"/chat": Vercel(agent, VercelConfig[struct{}]{MaxArrayElements: 5}),
+		"/agui": AGUI(agent, AGUIConfig[struct{}]{MaxArrayElements: 8}),
+		"/chat": Vercel(agent, VercelConfig[struct{}]{MaxArrayElements: 8}),
 		"/mcp":  MCP(agent),
 	}
 	for name, test := range map[string]struct {
 		path, body string
 		status     int
 	}{
-		"AG-UI, at the limit": {"/agui", strings.Replace(aguiBody, "{", `{"state":["[,,,,]",{},0],`, 1), fiber.StatusOK},
-		"AG-UI, above it":     {"/agui", strings.Replace(aguiBody, "{", `{"state":[0,0,0,0,0],`, 1), fiber.StatusRequestEntityTooLarge},
+		"AG-UI, at the limit": {"/agui", strings.Replace(aguiBody, "{", `{"state":["[,,,,]",{},0,1,2,3],`, 1), fiber.StatusOK},
+		"AG-UI, above it":     {"/agui", strings.Replace(aguiBody, "{", `{"state":[0,1,2,3,4,5,6,7],`, 1), fiber.StatusRequestEntityTooLarge},
 		"Vercel, at the limit": {"/chat", fmt.Sprintf(vercelWith,
-			`"parts":[{"type":"text","text":"Hi"},{"type":"text"}]`), fiber.StatusOK},
+			`"parts":[{"type":"text"},{"type":"text"},{"type":"text"},{"type":"text"},{"type":"text"}]`), fiber.StatusOK},
 		"Vercel, above it": {"/chat", fmt.Sprintf(vercelWith,
-			`"parts":[{"type":"text","text":"Hi"},{"type":"text"},{"type":"text"}]`), fiber.StatusRequestEntityTooLarge},
-		"Vercel, pending": {"/chat", fmt.Sprintf(vercelWith, pending), fiber.StatusRequestEntityTooLarge},
-		"Vercel, pending in an enqueued message": {"/chat", fmt.Sprintf(vercelWith,
-			`"parts":[{"type":"data-enqueued-messages","data":{"messages":[{`+pending+`}]}}]`), fiber.StatusRequestEntityTooLarge},
+			`"parts":[{"type":"text"},{"type":"text"},{"type":"text"},{"type":"text"},{"type":"text"},{"type":"text"}]`), fiber.StatusRequestEntityTooLarge},
+		"Vercel, pending, with commas in the text":    {"/chat", fmt.Sprintf(vercelWith, fmt.Sprintf(pending, message)), fiber.StatusOK},
+		"Vercel, pending, at the limit with the body": {"/chat", fmt.Sprintf(vercelWith, fmt.Sprintf(pending, `[0,1,2,3]`)), fiber.StatusOK},
+		"Vercel, pending, above it with the body":     {"/chat", fmt.Sprintf(vercelWith, fmt.Sprintf(pending, `[0,1,2,3,4]`)), fiber.StatusRequestEntityTooLarge},
+		"Vercel, pending, with escaped commas":        {"/chat", fmt.Sprintf(vercelWith, fmt.Sprintf(pending, `[0\\u002c1\\u002c2\\u002c3\\u002c4]`)), fiber.StatusRequestEntityTooLarge},
+		"Vercel, enqueued, with commas in the text": {"/chat", fmt.Sprintf(vercelWith, fmt.Sprintf(enqueued,
+			`"parts":[{"type":"text","text":"a, b, c, d, e, f, g, h, i, j"}]`)), fiber.StatusOK},
+		"Vercel, enqueued, above it with the body": {"/chat", fmt.Sprintf(vercelWith, fmt.Sprintf(enqueued, fmt.Sprintf(pending, `[0,1,2]`))), fiber.StatusRequestEntityTooLarge},
 		"MCP, above the default": {"/mcp", strings.Replace(callMessage, `"arguments"`,
 			`"x":[0`+strings.Repeat(",0", 100_000)+`],"arguments"`, 1), fiber.StatusRequestEntityTooLarge},
 	} {
@@ -3362,6 +3370,27 @@ func Test_ARequestCtxBuiltWithInit(t *testing.T) {
 	require.NoError(t, receive(t, closed, "OnClose"))
 }
 
+// The adaptor of net/http gives a request a stand-in for its connection, which the next one gets,
+// too: the stream leaves it alone, and is cut all the same. This one panics.
+func Test_AnOverdueStreamWithoutItsConnectionIsCut(t *testing.T) {
+	t.Parallel()
+
+	app := newApp("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
+		Timeout: time.Nanosecond, WriteTimeout: time.Nanosecond,
+	}))
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init2(struct{ net.Conn }{}, nil, true)
+	ctx.Request.Header.SetMethod(fiber.MethodPost)
+	ctx.Request.SetRequestURI("/agui")
+	ctx.Request.Header.SetContentType(fiber.MIMEApplicationJSON)
+	ctx.Request.SetBodyString(aguiBody)
+
+	require.NotPanics(t, func() {
+		app.Handler()(ctx)
+		require.Equal(t, sse.ErrWriteTimeout.Error(), string(ctx.Response.Body()))
+	})
+}
+
 // app.Test hands the body over once the handler is done, so these tests use a real socket.
 
 func listen(t *testing.T, app *fiber.App, wrap ...func(net.Listener) net.Listener) string {
@@ -3732,18 +3761,32 @@ func Test_TheEndOfAStreamToAClientThatStoppedReadingIsCut(t *testing.T) {
 }
 
 // slowConn delays every write, as a client that reads slowly but steadily does.
-type slowConn struct{ net.Conn }
+type slowConn struct {
+	net.Conn
+	deadline time.Time
+	last     *atomic.Pointer[time.Time] // the deadline of the last write
+}
 
-func (c slowConn) Write(p []byte) (int, error) {
+func (c *slowConn) SetWriteDeadline(deadline time.Time) error {
+	c.deadline = deadline
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func (c *slowConn) Write(p []byte) (int, error) {
+	deadline := c.deadline
+	c.last.Store(&deadline)
 	time.Sleep(10 * time.Millisecond)
 	return c.Conn.Write(p)
 }
 
-type slowListener struct{ net.Listener }
+type slowListener struct {
+	net.Listener
+	last atomic.Pointer[time.Time]
+}
 
-func (l slowListener) Accept() (net.Conn, error) {
+func (l *slowListener) Accept() (net.Conn, error) {
 	conn, err := l.Listener.Accept()
-	return slowConn{conn}, err
+	return &slowConn{Conn: conn, last: &l.last}, err
 }
 
 // No write takes as long as the write timeout, but all of them together take longer.
@@ -3751,7 +3794,7 @@ func Test_AnOverdueStreamToASlowClientIsCut(t *testing.T) {
 	t.Parallel()
 
 	// The answer is one event, which the server still writes when the run has completed.
-	oneEvent := ai.NewAgent[struct{}, string](answeringModel(strings.Repeat("y", 256<<10)))
+	oneEvent := ai.NewAgent[struct{}, string](answeringModel(strings.Repeat("y", 512<<10)))
 	for _, test := range []struct {
 		name         string
 		agent        *ai.Agent[struct{}, string]
@@ -3761,8 +3804,8 @@ func Test_AnOverdueStreamToASlowClientIsCut(t *testing.T) {
 		ended        error
 		cut          bool
 	}{
-		{name: "Timeout during the run", agent: talkativeAgent(), timeout: 100 * time.Millisecond, ended: context.DeadlineExceeded, cut: true},
-		{name: "Timeout after the run", agent: oneEvent, timeout: 100 * time.Millisecond},
+		{name: "Timeout during the run", agent: talkativeAgent(), timeout: 500 * time.Millisecond, ended: context.DeadlineExceeded, cut: true},
+		{name: "Timeout after the run", agent: oneEvent, timeout: 500 * time.Millisecond},
 		{name: "shutdown during the run", agent: talkativeAgent(), shutdown: true, ended: ai.ErrRunCancelled, cut: true},
 		{name: "shutdown after the run", agent: oneEvent, shutdown: true, cut: true},
 		{name: "WriteTimeout turned off", agent: slowAgent(), timeout: 100 * time.Millisecond, writeTimeout: -1, ended: context.DeadlineExceeded},
@@ -3772,11 +3815,16 @@ func Test_AnOverdueStreamToASlowClientIsCut(t *testing.T) {
 
 			ends := make(chan error, 1)
 			app := newApp("/agui", AGUI(test.agent, AGUIConfig[struct{}]{
-				Timeout: test.timeout, WriteTimeout: cmp.Or(test.writeTimeout, 200*time.Millisecond), CancelOnShutdown: test.shutdown,
+				Timeout: test.timeout, WriteTimeout: cmp.Or(test.writeTimeout, 500*time.Millisecond), CancelOnShutdown: test.shutdown,
 				OnRunEnd: func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
 			}))
-			url := listen(t, app, func(ln net.Listener) net.Listener { return slowListener{ln} })
+			var listener slowListener
+			url := listen(t, app, func(ln net.Listener) net.Listener {
+				listener.Listener = ln
+				return &listener
+			})
 			response, _ := openStream(t, url+"/agui", aguiBody)
+			_, _ = io.CopyN(io.Discard, response.Body, 4<<10) // The model has answered.
 			read := make(chan error, 1)
 			go func() {
 				_, err := io.Copy(io.Discard, response.Body)
@@ -3795,11 +3843,33 @@ func Test_AnOverdueStreamToASlowClientIsCut(t *testing.T) {
 			err := receive(t, read, "the end of the response")
 			if test.cut {
 				require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the client decided how long the stream went on")
+				require.LessOrEqual(t, time.Until(*listener.last.Load()), time.Duration(0), "the last write had more than the rest of the time")
 			} else {
 				require.NoError(t, err, "the stream was cut")
 			}
 		})
 	}
+}
+
+func Test_AnOverdueStreamIsCutBeforeItsRunEnds(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	agent := ai.NewAgent[struct{}, string](fakes.NewFunctionModel(func(
+		context.Context, []ai.ModelMessage, ai.ModelRequestParams,
+	) (*ai.ModelResponse, error) {
+		<-release // ignores its context
+		return textResponse("late"), nil
+	}))
+	app := newApp("/agui", AGUI(agent, AGUIConfig[struct{}]{
+		Timeout: 500 * time.Millisecond, WriteTimeout: 500 * time.Millisecond, HeartbeatInterval: time.Millisecond,
+	}))
+	url := listen(t, app, func(ln net.Listener) net.Listener { return &slowListener{Listener: ln} })
+	response, _ := openStream(t, url+"/agui", aguiBody)
+
+	_, err := io.Copy(io.Discard, response.Body)
+	close(release)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the connection stayed open until the run ended")
 }
 
 func Test_TimeoutLeavesTheClientOfARunThatIsSlowToEnd(t *testing.T) {

@@ -174,6 +174,9 @@ func MCP[Deps, Output any](agent *ai.Agent[Deps, Output], config ...MCPConfig[De
 		if err != nil {
 			return err
 		}
+		if err = limits.checkElements(arrayElements(body)); err != nil {
+			return err
+		}
 		// A request that a middleware gave up on, also while its body arrived, is never
 		// answered, so run nothing. The tool looks again once the SDK decoded the message.
 		request := c.Context()

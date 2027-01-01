@@ -9,7 +9,6 @@ import (
 	"io"
 	"iter"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +19,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/utils/v2"
+	"github.com/valyala/fasthttp"
 )
 
 const defaultHeartbeatInterval = 5 * time.Second
@@ -206,8 +206,8 @@ func Vercel[Deps, Output any](agent *ai.Agent[Deps, Output], config ...VercelCon
 		if err = limits.checkIDs(request.input.ID); err != nil {
 			return err
 		}
-		if pendingElements(request.input.Messages) > limits.maxArrayElements {
-			return errTooManyElements
+		if err = limits.checkPending(request.input.Messages, request.elements); err != nil {
+			return err
 		}
 		return stream(c, &cfg, request, &vercelProtocol, adapter.RunStream)
 	}
@@ -222,19 +222,43 @@ func (cfg *StreamConfig[Deps, A]) limits(contentTypes []string, maxBytes int64, 
 	return limits
 }
 
-// pendingElements counts, by their commas, the elements that arrayElements does not see
-// but the agent decodes: messages that an earlier run left pending, as JSON in a string
-// of the metadata, also in that of a message which was enqueued.
-func pendingElements(messages []vercel.UIMessage) (elements int) {
+// checkPending is checkElements for the elements of a body and those in strings of its
+// messages, which the agent decodes, too: what an earlier run left pending is JSON in the
+// metadata, also in that of an enqueued message, with each group of messages as JSON in a
+// string again.
+func (l requestLimits) checkPending(messages []vercel.UIMessage, elements int) error {
+	all := slices.Clip(messages)
 	for _, message := range messages {
-		elements += strings.Count(fmt.Sprint(message.Metadata[ai.PendingMessagesMetadataKey]), ",")
 		for _, part := range message.Parts {
 			if part.Type == string(vercel.ChunkDataEnqueuedMessages) {
-				elements += strings.Count(fmt.Sprint(part.Data), ",")
+				// As the adapter does it: it ignores an error, and what is enqueued in these.
+				var data struct {
+					Messages []vercel.UIMessage `json:"messages"`
+				}
+				encoded, _ := json.Marshal(part.Data)
+				_ = json.Unmarshal(encoded, &data)
+				all = append(all, data.Messages...)
 			}
 		}
 	}
-	return elements
+	for _, message := range all {
+		pending, isString := message.Metadata[ai.PendingMessagesMetadataKey].(string)
+		if !isString {
+			continue
+		}
+		elements += arrayElements(pending)
+		if err := l.checkElements(elements); err != nil {
+			return err
+		}
+		var groups []struct {
+			Messages string `json:"messages"`
+		}
+		_ = json.Unmarshal([]byte(pending), &groups) // The run fails with the error.
+		for _, group := range groups {
+			elements += arrayElements(group.Messages)
+		}
+	}
+	return l.checkElements(elements)
 }
 
 func heartbeatInterval(interval time.Duration) time.Duration {
@@ -577,7 +601,8 @@ func serveStream[Deps, A any](
 	}
 	// sse derives the context of the stream from that of the request: make it the run's.
 	c.SetContext(run.Context())
-	err := sse.New(config)(streamCtx{Ctx: c, body: streamBody{
+	err := sse.New(config)(streamCtx{Ctx: c, body: &streamBody{
+		request: c.RequestCtx(),
 		// A run that ended within Timeout had its context canceled before the deadline.
 		overdue: func() bool { return isClosed(shutdown) || errors.Is(run.Context().Err(), context.DeadlineExceeded) },
 		left:    config.WriteTimeout,
@@ -603,41 +628,59 @@ func serveStream[Deps, A any](
 // streamCtx is the request as the sse middleware sees it: body goes around what it sends.
 type streamCtx struct {
 	fiber.Ctx
-	body streamBody
+	body *streamBody
 }
 
 func (c streamCtx) SendStream(stream io.Reader, size ...int) error {
 	if inner, ok := stream.(io.ReadCloser); ok && c.body.left > 0 {
 		c.body.ReadCloser = inner
-		stream = &c.body
+		stream = c.body
 	}
 	return c.Ctx.SendStream(stream, size...)
 }
 
-// streamBody ends the response of an overdue stream once writing it has taken left in
-// total since then. The write timeout of sse starts again with every piece that the
-// client takes, and a run ends only when its events are written: a client that reads
-// slowly would decide how long a run that was cut off, or a shutdown, takes.
+// streamBody cuts the response of an overdue stream once writing the rest has taken left
+// in total. The write timeout of sse starts again with every piece that the client takes,
+// and a run ends only when its events are written: a client that reads slowly would decide
+// how long a run that was cut off, or a shutdown, takes.
 type streamBody struct {
 	io.ReadCloser
+	request *fasthttp.RequestCtx
 	overdue func() bool
 	left    time.Duration
-	// since is when the server began to write what it got last, zero if that does not count.
-	since time.Time
+	// due is when the write of what the last Read returned has used up left.
+	due atomic.Pointer[time.Time]
 }
 
 func (b *streamBody) Read(p []byte) (int, error) {
 	// The server is back for more, so it has written what the last Read returned.
-	if !b.since.IsZero() {
-		if b.left -= time.Since(b.since); b.left <= 0 {
+	if due := b.due.Load(); due != nil && b.overdue() {
+		if b.left = time.Until(*due); b.left <= 0 {
 			return 0, sse.ErrWriteTimeout
 		}
 	}
 	n, err := b.ReadCloser.Read(p)
-	if b.overdue() {
-		b.since = time.Now()
-	}
+	due := time.Now().Add(b.left)
+	b.due.Store(&due)
+	b.setWriteDeadline(due) // sse has just set one a whole timeout away
 	return n, err
+}
+
+// Close closes the connection at once if the time is up: what follows waits for the end of
+// the run, which can take long, and sse does so only once its own timeout has passed.
+func (b *streamBody) Close() error {
+	if due := b.due.Load(); due != nil && time.Until(*due) <= 0 && b.setWriteDeadline(*due) {
+		conn := b.request.Conn()
+		go func() { _ = conn.Close() }() // with TLS, it can block for seconds
+	}
+	return b.ReadCloser.Close()
+}
+
+// setWriteDeadline sets deadline on the connection if the stream has one, and reports
+// whether it has: behind the adaptor of net/http there is a stand-in, which the next
+// request gets, too, and a request that was answered with a timeout has lost it.
+func (b *streamBody) setWriteDeadline(deadline time.Time) bool {
+	return b.request.ConnRequestNum() > 0 && b.request.SetWriteDeadline(deadline) == nil
 }
 
 // supervised is the run whose end a stream reports: a supervisedRun, or the fake of a test.
