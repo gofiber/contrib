@@ -305,3 +305,5 @@ var ConfigDefault = Config{
     CacheAge: 3600, // Default to 1 hour
 }
 ```
+
+Each of these fields that a `Config` leaves unset, `Next` included, is taken from `ConfigDefault`.

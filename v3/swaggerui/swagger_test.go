@@ -908,3 +908,15 @@ func TestMethods(t *testing.T) {
 	// Routes on other paths keep their methods
 	require.Equal(t, fiber.StatusOK, performRequest(fiber.MethodPost, "/tasks", app).StatusCode)
 }
+
+func TestNextFromConfigDefault(t *testing.T) {
+	original := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = original })
+	ConfigDefault.Next = func(fiber.Ctx) bool { return true }
+
+	app := fiber.New()
+	app.Use(New(Config{Title: "Billing"}))
+
+	status, _ := getBody(t, app, "/docs")
+	require.Equal(t, fiber.StatusNotFound, status)
+}

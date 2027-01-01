@@ -132,6 +132,9 @@ func New(config ...Config) fiber.Handler {
 		cfg = config[0]
 
 		// Set default values
+		if cfg.Next == nil {
+			cfg.Next = ConfigDefault.Next
+		}
 		if len(cfg.BasePath) == 0 {
 			cfg.BasePath = ConfigDefault.BasePath
 		}
