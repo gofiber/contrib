@@ -2,6 +2,7 @@ package zap
 
 import (
 	"io"
+	"net/textproto"
 	"os"
 	"reflect"
 	"slices"
@@ -237,11 +238,7 @@ func New(config ...Config) fiber.Handler {
 					fields = append(fields, zap.String("error", chainErr.Error()))
 				}
 			case "reqHeaders":
-				for header, values := range c.GetReqHeaders() {
-					if len(values) == 0 {
-						continue
-					}
-
+				for header, values := range requestHeaders(c.Request()) {
 					sanitized := sanitizeHeaderValues(header, values)
 
 					if len(sanitized) == 1 {
@@ -326,6 +323,18 @@ func copyRequestLine(dst map[string]string, c fiber.Ctx, fields []string) {
 			dst[field] = c.Method()
 		}
 	}
+}
+
+// requestHeaders merges the lines of each header under its canonical name, as Fiber does by default: with
+// DisableHeaderNormalizing, one sent as "ip" or "level" would pass for that field of the entry.
+func requestHeaders(req *fasthttp.Request) map[string][]string {
+	headers := make(map[string][]string)
+	for name, value := range req.Header.All() {
+		header := textproto.CanonicalMIMEHeaderKey(string(name))
+		headers[header] = append(headers[header], string(value))
+	}
+
+	return headers
 }
 
 // bodyStreamed reports whether the body is a stream, or a form that was read off one:

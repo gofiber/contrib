@@ -77,6 +77,10 @@ answers it after the logger has run, so `resBody` is empty and `bytesSent` is `0
 A multipart form that fasthttp pre-parsed within `BodyLimit` is marshaled back for
 `body`, as in Fiber's logger; use `SkipBody` to leave it out. `body` does not
 decode a `Content-Encoding`: such a body is logged as received.
+`reqHeaders` logs every request header as a field of its own, under its canonical
+name such as `User-Agent`. Start the names of your own fields, and the keys of a
+JSON encoder, with a lower-case letter, so that no header can have the same name,
+and read the entries with a parser that respects case.
 
 ### Example
 

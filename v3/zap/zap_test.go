@@ -505,6 +505,34 @@ func Test_Req_Headers(t *testing.T) {
 	assert.Equal(t, expected, logs.All()[0].ContextMap())
 }
 
+// With DisableHeaderNormalizing headers keep the spelling they were sent in, and "ip" would pass for that field.
+func Test_Req_Headers_CanonicalNames(t *testing.T) {
+	app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+	logger, logs := setupLogsCapture()
+
+	app.Use(New(Config{
+		Logger: logger,
+		Fields: []string{"ip", "reqHeaders"},
+	}))
+
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header = http.Header{
+		"ip":            {"192.0.2.1"},
+		"X-Tag":         {"a"},
+		"x-tag":         {"b"},
+		"authorization": {"secret"},
+	}
+	_, err := app.Test(req)
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]any{
+		"ip":            "0.0.0.0",
+		"Host":          "example.com",
+		"Ip":            "192.0.2.1",
+		"X-Tag":         []any{"a", "b"},
+		"Authorization": "[REDACTED]",
+	}, logs.All()[0].ContextMap())
+}
+
 // go test -run Test_LoggerLevelsAndMessages
 func Test_LoggerLevelsAndMessages(t *testing.T) {
 	app := fiber.New()
