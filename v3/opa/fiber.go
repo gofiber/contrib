@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
@@ -65,7 +66,7 @@ func New(cfg Config) fiber.Handler {
 		}
 		if len(cfg.IncludeHeaders) > 0 {
 			canonical := !c.App().Config().DisableHeaderNormalizing
-			headers := make(map[string]string)
+			headers := make(map[string]any)
 			for _, header := range cfg.IncludeHeaders {
 				// Readers pick different lines of a repeated field, so it is refused; Cookie lines form one list.
 				if lines := c.GetAll(header); len(lines) > 1 || headerLines(c, header, canonical) > 1 {
@@ -80,6 +81,7 @@ func New(cfg Config) fiber.Handler {
 			}
 			input["headers"] = headers
 		}
+		input, _ = copyStrings(input).(map[string]any)
 		allowed, err := evaluate(c, query, input, c.Method())
 		if err != nil {
 			// OPA errors can quote values the policy computed, so they go to the log, not the client.
@@ -183,7 +185,7 @@ func routerInputs(c fiber.Ctx, input map[string]any, method string) []map[string
 // routerPaths returns the other spellings of c.Path() the router works with: slash-trimmed,
 // which route params are cut from, and that case-folded, which routes match on.
 func routerPaths(c fiber.Ctx) []string {
-	path := c.Path()
+	path := utils.CopyString(c.Path())
 	cfg := c.App().Config()
 	var paths []string
 
@@ -233,6 +235,31 @@ func defaultInput(ctx fiber.Ctx) (map[string]any, error) {
 		"path":   ctx.Path(),
 	}
 	return input, nil
+}
+
+// copyStrings returns v with a copy of each string in it: OPA keeps some, for example as keys of its caches, while
+// those of a request change with the next one. Maps and slices of other types reach OPA as JSON, which copies.
+func copyStrings(v any) any {
+	switch v := v.(type) {
+	case string:
+		return utils.CopyString(v)
+	case []any:
+		v = slices.Clone(v)
+		for i, value := range v {
+			v[i] = copyStrings(value)
+		}
+		return v
+	case map[string]any:
+		if v == nil {
+			return v // null, which an empty map is not
+		}
+		copied := make(map[string]any, len(v))
+		for key, value := range v {
+			copied[utils.CopyString(key)] = copyStrings(value)
+		}
+		return copied
+	}
+	return v
 }
 
 // headerLines counts the lines of a header in any letter case, empty ones included.

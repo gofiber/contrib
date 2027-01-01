@@ -11,6 +11,9 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/utils/v2"
+	"github.com/open-policy-agent/opa/v1/ast"
+	"github.com/open-policy-agent/opa/v1/rego"
+	"github.com/open-policy-agent/opa/v1/types"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -753,5 +756,59 @@ allow if {
 		assert.NoError(t, err)
 		assert.Equal(t, fiber.StatusMethodNotAllowed, resp.StatusCode, tC.desc)
 		assert.Equal(t, tC.want, resp.Header.Values("Allow"), tC.desc)
+	}
+}
+
+func TestOpaInputOutlivesTheRequest(t *testing.T) {
+	var kept []ast.Value
+	rego.RegisterBuiltin1(&rego.Function{Name: "test.keep", Decl: types.NewFunction(types.Args(types.A), types.B)},
+		func(_ rego.BuiltinContext, input *ast.Term) (*ast.Term, error) {
+			kept = append(kept, input.Value)
+			return ast.BooleanTerm(true), nil
+		})
+
+	app := fiber.New()
+	app.Use(New(Config{
+		RegoQuery:          "data.example.authz.allow",
+		RegoPolicy:         bytes.NewBufferString("package example.authz\n\nallow if test.keep(input)\n"),
+		IncludeQueryString: true,
+		IncludeHeaders:     []string{"X-User"},
+		InputCreationMethod: func(c fiber.Ctx) (map[string]any, error) {
+			user := c.Get("X-User")
+			return map[string]any{
+				"path":   c.Path(),
+				"nested": map[string]any{user: []any{user, nil}},
+				"typed":  map[string][]string{user: {user}},
+				"none":   map[string]any(nil),
+			}, nil
+		},
+	}))
+	app.Get("/*", func(ctx fiber.Ctx) error {
+		// The next request on this context writes to the same buffers.
+		query := ctx.Request().URI().QueryArgs()
+		for _, buffer := range [][]byte{utils.UnsafeBytes(ctx.Path()), ctx.Request().Header.Peek("X-User"), query.Peek("n")} {
+			copy(buffer, "########")
+		}
+		for name := range query.All() {
+			copy(name, "########")
+		}
+		return ctx.SendStatus(200)
+	})
+
+	r := httptest.NewRequest("GET", "/first/?n=1", nil)
+	r.Header.Set("X-User", "alice")
+	resp, err := app.Test(r, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+	assert.NoError(t, err)
+	assert.Equal(t, 200, resp.StatusCode)
+	assert.Len(t, kept, 2)
+	for i, input := range kept {
+		assert.JSONEq(t, `{
+			"path": "`+[]string{"/first/", "/first"}[i]+`",
+			"nested": {"alice": ["alice", null]},
+			"typed": {"alice": ["alice"]},
+			"none": null,
+			"query": {"n": ["1"]},
+			"headers": {"X-User": "alice"}
+		}`, input.String())
 	}
 }
