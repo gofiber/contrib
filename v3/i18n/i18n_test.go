@@ -429,6 +429,9 @@ func TestLocalizeAcceptLanguageHeader(t *testing.T) {
 		strings.Repeat("nl,", 31) + "zh":      "你好",
 		strings.Repeat("nl,", 32) + "zh":      "hello", // only the first 32 languages count
 		strings.Repeat(" ,", 100) + "zh-CN":   "你好",    // blank entries are none
+		"zh-CN en;q=0.9":                      "你好",    // a blank for a comma
+		strings.Repeat("nl ", 32) + "zh":      "hello",
+		"en; q=0.1, zh":                       "你好",
 	} {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
 		require.NoError(t, err)

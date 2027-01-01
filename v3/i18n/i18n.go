@@ -109,7 +109,11 @@ func (c *Config) requestLocalizer(ctx fiber.Ctx, lang string) *i18n.Localizer {
 
 // matchLocalizer returns the localizer for the best match of a browser's list such as "zh-CN,zh;q=0.9,en;q=0.8".
 func (c *Config) matchLocalizer(lang string) *i18n.Localizer {
-	tags, _, _ := language.ParseAcceptLanguage(firstLanguages(lang)) // a malformed list has no tags
+	tags, _, err := language.ParseAcceptLanguage(firstLanguages(lang))
+	if err != nil {
+		// A blank may stand for a comma, as it does for nginx when it compares two lists for its cache.
+		tags, _, _ = language.ParseAcceptLanguage(firstLanguages(strings.Join(strings.Fields(lang), ",")))
+	}
 	_, index, _ := c.matcher.Match(append(tags, c.DefaultLanguage)...)
 	// A localizer matches its languages anew for every message, so this one gets the best match only.
 	return i18n.NewLocalizer(c.bundle, c.bundle.LanguageTags()[index].String())
