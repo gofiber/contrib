@@ -160,7 +160,7 @@ func evaluate(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any, m
 
 // routerInputs returns input and a copy of it for each other reading of the request: with each other path spelling,
 // if input carries c.Path(), with GET for HEAD, which the router answers with GET handlers unless
-// DisableHeadAutoRegister, and with the host that Domain routes match on.
+// DisableHeadAutoRegister, and with the host and cookies as Fiber reads them.
 func routerInputs(c fiber.Ctx, input map[string]any, method string) []map[string]any {
 	inputs := []map[string]any{input}
 	if input["path"] == c.Path() {
@@ -188,7 +188,8 @@ func with(input, values map[string]any) map[string]any {
 	return input
 }
 
-// servedValues returns the values of input that hold the host as it was sent, with the host Domain routes match on.
+// servedValues returns the values of input that hold the host or the cookies as they were sent, with the host Domain
+// routes match on and the cookies as handlers read them.
 func servedValues(c fiber.Ctx, input map[string]any) map[string]any {
 	host := utils.CopyString(utilsstrings.ToLower(utils.TrimRight(c.Hostname(), '.')))
 	sent := []any{c.Get(fiber.HeaderHost), c.Host(), c.Hostname()}
@@ -200,14 +201,31 @@ func servedValues(c fiber.Ctx, input map[string]any) map[string]any {
 	}
 	headers, _ := input["headers"].(map[string]any)
 	for name, value := range headers {
-		// From any peer: one that is not trusted is routed by Host, whatever X-Forwarded-Host it sends.
-		forwarded := utils.EqualFold(name, fiber.HeaderXForwardedHost) && c.App().Config().TrustProxy
-		if value != host && (forwarded || utils.EqualFold(name, fiber.HeaderHost)) {
-			headers = with(headers, map[string]any{name: host})
+		read := value
+		switch {
+		case utils.EqualFold(name, fiber.HeaderHost),
+			// From any peer: one that is not trusted is routed by Host, whatever X-Forwarded-Host it sends.
+			utils.EqualFold(name, fiber.HeaderXForwardedHost) && c.App().Config().TrustProxy:
+			read = host
+		case utils.EqualFold(name, fiber.HeaderCookie):
+			read = readCookies(c)
+		}
+		if read != value {
+			headers = with(headers, map[string]any{name: read})
 			served["headers"] = headers
 		}
 	}
 	return served
+}
+
+// readCookies returns the Cookie header as handlers read it with c.Cookies: names and values are trimmed, the quotes
+// around a value are gone, and so are cookies with any other quote or a backslash.
+func readCookies(c fiber.Ctx) string {
+	var cookies []string
+	for name, value := range c.Request().Header.Cookies() {
+		cookies = append(cookies, string(name)+"="+string(value))
+	}
+	return strings.Join(cookies, "; ")
 }
 
 // routerPaths returns the other spellings of c.Path() the router works with: slash-trimmed,
