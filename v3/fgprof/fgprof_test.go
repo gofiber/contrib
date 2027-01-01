@@ -286,3 +286,19 @@ func Test_Fgprof_Method(t *testing.T) {
 		assert.Equal(t, "no-store", resp.Header.Get(fiber.HeaderCacheControl), method)
 	}
 }
+
+// go test -run Test_Fgprof_Refused_Request
+func Test_Fgprof_Refused_Request(t *testing.T) {
+	passedOn := false
+	app := fiber.New(fiber.Config{BodyLimit: 1})
+	app.Use(New(), func(c fiber.Ctx) error {
+		passedOn = true
+		return c.Next()
+	})
+
+	// For a request the server could not read, Test returns the read error and no response
+	req := httptest.NewRequest(fiber.MethodGet, "/debug/fgprof?seconds=1", strings.NewReader("too large"))
+	_, err := app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
+	assert.Error(t, err)
+	assert.True(t, passedOn)
+}

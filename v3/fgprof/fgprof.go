@@ -3,6 +3,7 @@ package fgprof
 import (
 	"math"
 	"net/http"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -77,7 +78,8 @@ func New(conf ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		if c.Path() == fgProfPath {
+		// No route guarding the profile ran for a refused request, and Fiber would drop the profile.
+		if c.Path() == fgProfPath && !refused(c) {
 			// A profile is live, and maybe meant for this client only: no cache may replay it.
 			c.Set(fiber.HeaderCacheControl, "no-store")
 
@@ -90,4 +92,18 @@ func New(conf ...Config) fiber.Handler {
 		}
 		return c.Next()
 	}
+}
+
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refused reports whether the server refused this request while reading it. Fiber runs the Use
+// chain for such a request all the same, with the routes skipped, discards the error and the body
+// the chain produced, and sends its own answer with the headers the chain left.
+func refused(c fiber.Ctx) (marked bool) {
+	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		marked = marked || (key != nil && reflect.TypeOf(key).PkgPath() == replayPackage)
+	})
+	return marked
 }
