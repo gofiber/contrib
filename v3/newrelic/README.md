@@ -18,6 +18,8 @@ The host and the URL of a transaction are reported with the port the client sent
 
 When a handler returns an error, the recorded status is the code of the `*fiber.Error` it is or wraps, and `500` for any other error, as Fiber's default `ErrorHandler` answers it. The middleware records it before the app's `ErrorHandler` runs, so if yours maps errors to other statuses, set `ErrorStatusCodeHandler` to map them the same way.
 
+A request that timed out, as in Fiber's `timeout` middleware, is recorded with the status the client got. `ErrorStatusCodeHandler` is not called for it, as its handler may still be using `c`.
+
 An error returned by a handler is noticed with copies of its message, class and attributes, as the agent keeps them until its next harvest and they may come from request values such as `c.Get(...)`. In an `ErrorGroupCallback`, `ErrorInfo.Error` therefore wraps the handler's error; match it with `errors.Is` or `errors.As`.
 
 **Compatible with Fiber v3.**

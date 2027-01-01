@@ -1,13 +1,17 @@
 package newrelic
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
 	"github.com/newrelic/go-agent/v3/newrelic"
 	"github.com/stretchr/testify/assert"
@@ -647,8 +651,8 @@ func TestNoticedErrorOutlivesRequest(t *testing.T) {
 	assert.NotPanics(t, func() { _ = map[error]bool{noticed[0].Error: true} })
 }
 
-// newReportingApp returns an app whose GET / answers with handlerErr, and what New Relic got of it.
-func newReportingApp(t *testing.T, handlerErr error) (*fiber.App, *newrelic.ErrorInfo) {
+// newAgent returns an agent that stays off the network, and the last error it got.
+func newAgent(t *testing.T) (*newrelic.Application, *newrelic.ErrorInfo) {
 	t.Helper()
 
 	reported := new(newrelic.ErrorInfo)
@@ -665,6 +669,14 @@ func newReportingApp(t *testing.T, handlerErr error) (*fiber.App, *newrelic.Erro
 	assert.NoError(t, err)
 	t.Cleanup(func() { nrApp.Shutdown(0) })
 
+	return nrApp, reported
+}
+
+// newReportingApp returns an app whose GET / answers with handlerErr, and what New Relic got of it.
+func newReportingApp(t *testing.T, handlerErr error) (*fiber.App, *newrelic.ErrorInfo) {
+	t.Helper()
+
+	nrApp, reported := newAgent(t)
 	app := fiber.New()
 	app.Use(New(Config{Application: nrApp}))
 	app.Get("/", func(fiber.Ctx) error { return handlerErr })
@@ -705,6 +717,63 @@ func TestNilPointerErrorDoesNotPanic(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
 			assert.Equal(t, "500", noticed.GetHttpResponseCode())
+		})
+	}
+}
+
+// A timed-out handler goes on using its request: the status is not read from it, and no callback gets c.
+func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
+	for name, tt := range map[string]struct {
+		byHand, panics bool // in an app run by hand, timeout.New abandons that app's Ctx only
+		reported       string
+	}{
+		"same app":                      {reported: "504"},
+		"app run by hand":               {byHand: true, reported: "504"},
+		"app run by hand, then a panic": {byHand: true, panics: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var contextErr error
+			answered, done := make(chan struct{}), make(chan struct{})
+			handler := timeout.New(func(c fiber.Ctx) error {
+				defer close(done)
+				<-c.Context().Done()
+				c.Status(http.StatusTeapot)
+				<-answered
+				contextErr = c.Context().Err()
+				return nil
+			}, timeout.Config{
+				Timeout:   10 * time.Millisecond,
+				OnTimeout: func(c fiber.Ctx) error { return c.SendStatus(http.StatusGatewayTimeout) },
+			})
+			if tt.byHand {
+				inner := fiber.New()
+				inner.Get("/", handler)
+				handler = func(c fiber.Ctx) error {
+					inner.Handler()(c.RequestCtx())
+					return nil
+				}
+			}
+
+			nrApp, reported := newAgent(t)
+			called := false
+			app := fiber.New()
+			app.Use(recoverer.New(), New(Config{Application: nrApp, ErrorStatusCodeHandler: func(c fiber.Ctx, err error) int {
+				called = true
+				return DefaultErrorStatusCodeHandler(c, err)
+			}}))
+			if tt.panics {
+				app.Use(func(c fiber.Ctx) error { panic(c.Next()) })
+			}
+			app.Get("/", handler)
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+			close(answered)
+			<-done
+			assert.NoError(t, err)
+			assert.Equal(t, http.StatusGatewayTimeout, resp.StatusCode)
+			assert.Equal(t, tt.reported, reported.Class)
+			assert.False(t, called, "ErrorStatusCodeHandler got c")
+			assert.ErrorIs(t, contextErr, context.DeadlineExceeded, "the handler lost its deadline")
 		})
 	}
 }

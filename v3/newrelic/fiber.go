@@ -35,7 +35,8 @@ type Config struct {
 	TransportType string
 	// Application field is required to use an existing newrelic application
 	Application *newrelic.Application
-	// ErrorStatusCodeHandler is executed when an error is returned from handler
+	// ErrorStatusCodeHandler is executed when an error is returned from handler,
+	// but not for a request that timed out, whose handler may still be using c.
 	// Optional. Default: DefaultErrorStatusCodeHandler
 	ErrorStatusCodeHandler func(c fiber.Ctx, err error) int
 	// Next defines a function to skip this middleware when returned true.
@@ -110,11 +111,21 @@ func New(cfg Config) fiber.Handler {
 		fiber.StoreInContext(c, transactionKey, txn)
 		c.SetContext(newrelic.NewContext(c.Context(), txn))
 
+		defer timedOutStatus(c) // the chain may panic after a timeout
 		handlerErr := c.Next()
-		statusCode := c.RequestCtx().Response.StatusCode()
+		timedOut := timedOutStatus(c)
+
+		var statusCode int
+		switch {
+		case timedOut != 0:
+			statusCode = timedOut
+		case handlerErr != nil:
+			statusCode = cfg.ErrorStatusCodeHandler(c, handlerErr)
+		default:
+			statusCode = c.RequestCtx().Response.StatusCode()
+		}
 
 		if handlerErr != nil {
-			statusCode = cfg.ErrorStatusCodeHandler(c, handlerErr)
 			txn.NoticeError(newNoticedError(handlerErr))
 		}
 
@@ -122,6 +133,22 @@ func New(cfg Config) fiber.Handler {
 
 		return handlerErr
 	}
+}
+
+// timedOutStatus returns 0, or the status of what fasthttp sends for a request a timeout gave up on.
+// The request and the response on c then stay with the handler, which may still be using them.
+func timedOutStatus(c fiber.Ctx) int {
+	// An atomic load: a timeout.New in front may be storing the response right now.
+	response := c.RequestCtx().LastTimeoutErrorResponse()
+	if response == nil {
+		return 0
+	}
+
+	// A timeout.New in an app run on c.RequestCtx() abandons that app's Ctx only. Fiber would
+	// release this one, and with it clear the context the handler still uses.
+	c.Abandon()
+
+	return response.StatusCode()
 }
 
 // noticedError copies what the agent keeps from an error until its harvest: text, class and attributes.
