@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -661,6 +662,11 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 		return writePollingError(c, 1)
 	}
 
+	if !cheapToDecode(c) {
+		c.Set(fiber.HeaderAcceptEncoding, "gzip, deflate")
+		return writePollingError(c, 3)
+	}
+
 	src := c.Body()
 	if PollingMaxBufferSize > 0 && len(src) > PollingMaxBufferSize {
 		// Tear the session down: matching the WebSocket SetReadLimit
@@ -741,4 +747,21 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 	c.Set(fiber.HeaderContentType, "text/html")
 	c.Set(fiber.HeaderCacheControl, "no-store")
 	return c.Status(http.StatusOK).SendString("ok")
+}
+
+// cheapToDecode reports whether c.Body() has at most one gzip or deflate coding to undo.
+// BodyLimit bounds the size of the result, not the work: br can be slow for its size, and codings add up.
+func cheapToDecode(c fiber.Ctx) bool {
+	codings := 0
+	list := strings.ToLower(strings.Join(c.GetAll(fiber.HeaderContentEncoding), ","))
+	for coding := range strings.SplitSeq(list, ",") {
+		switch utils.TrimSpace(coding) {
+		case "", fiber.StrIdentity:
+		case fiber.StrGzip, "x-gzip", fiber.StrDeflate:
+			codings++
+		default:
+			return false
+		}
+	}
+	return codings <= 1
 }

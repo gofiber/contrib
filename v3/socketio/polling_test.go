@@ -1877,6 +1877,47 @@ func TestPollingMaxBufferSizeCountsDecodedBody(t *testing.T) {
 	}
 }
 
+// A POST body may have one gzip or deflate coding. Others are refused before
+// they are decoded, and the session goes on.
+func TestPollingContentEncoding(t *testing.T) {
+	resetSIOGlobals(t)
+
+	var events atomic.Int32
+	On("n", func(*EventPayload) { events.Add(1) })
+	_, c, td := newPollingTestServer(t, func(_ *Websocket) {})
+	defer td()
+	sid, _, _ := pollOpen(t, c)
+	pollPost(t, c, sid, []byte("40"))
+
+	plain := []byte(`42["n"]`)
+	gzipped := fasthttp.AppendGzipBytes(nil, plain)
+	for _, tt := range []struct {
+		codings    []string // one header line each
+		body       []byte
+		wantStatus int
+		wantAccept string
+	}{
+		{[]string{"br"}, fasthttp.AppendBrotliBytes(nil, plain), 400, "gzip, deflate"},
+		{[]string{"gzip", "gzip"}, fasthttp.AppendGzipBytes(nil, gzipped), 400, "gzip, deflate"},
+		{[]string{"identity, ,X-Gzip"}, gzipped, 200, ""},
+		{[]string{"deflate"}, fasthttp.AppendDeflateBytes(nil, plain), 200, ""},
+	} {
+		req, err := http.NewRequest(http.MethodPost, "http://test/?EIO=4&transport=polling&sid="+sid, bytes.NewReader(tt.body))
+		require.NoError(t, err)
+		req.Header["Content-Encoding"] = tt.codings
+		res, err := c.Do(req)
+		require.NoError(t, err)
+		body, err := io.ReadAll(res.Body)
+		require.NoError(t, err)
+		require.NoError(t, res.Body.Close())
+
+		require.Equal(t, tt.wantStatus, res.StatusCode, tt.codings)
+		require.Equal(t, tt.wantAccept, res.Header.Get("Accept-Encoding"), tt.codings)
+		require.Equal(t, tt.wantStatus == 400, strings.Contains(string(body), `"code":3`), tt.codings)
+	}
+	require.EqualValues(t, 2, events.Load())
+}
+
 // TestPollingErrorBodyAllCodes covers the pollingErrorBody mapping for
 // every documented engine.io error code.
 func TestPollingErrorBodyAllCodes(t *testing.T) {
