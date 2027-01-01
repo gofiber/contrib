@@ -18,7 +18,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	fiberredis "github.com/gofiber/storage/redis/v3"
-	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
 // IDGenerator generates instance IDs.
@@ -312,25 +312,47 @@ func probeTransport(ctx context.Context, base http.RoundTripper) http.RoundTripp
 	}
 	transport := shared.Clone()
 	transport.DisableKeepAlives = true
-	transport.MaxResponseHeaderBytes = probeMaxHeaderBytes
+	if limit := transport.MaxResponseHeaderBytes; limit <= 0 || limit > probeMaxHeaderBytes {
+		transport.MaxResponseHeaderBytes = probeMaxHeaderBytes
+	}
 	if shared.TLSNextProto["h2"] != nil {
 		// The dial function would turn HTTP/2 off, and the copied entry may put
 		// connections into a pool that the application uses.
 		transport.ForceAttemptHTTP2, transport.TLSNextProto = true, nil
 	}
+	legacyDial, legacyDialTLS := shared.Dial, shared.DialTLS //nolint:staticcheck // Deprecated, but still in effect.
 	dial := shared.DialContext
-	if dial == nil {
+	if dial == nil && legacyDial == nil {
 		dial = new(net.Dialer).DialContext
 	}
-	transport.DialContext = func(_ context.Context, network, address string) (net.Conn, error) {
-		conn, err := dial(ctx, network, address)
-		if err != nil {
-			return nil, err
+	transport.DialContext = probeDial(ctx, dial, legacyDial)
+	transport.DialTLSContext = probeDial(ctx, shared.DialTLSContext, legacyDialTLS)
+	return transport
+}
+
+type dialFunc = func(ctx context.Context, network, address string) (net.Conn, error)
+
+// probeDial returns dial, or else the deprecated hook legacy, for connections that
+// close when ctx ends. It returns nil if there is neither.
+func probeDial(ctx context.Context, dial dialFunc, legacy func(network, address string) (net.Conn, error)) dialFunc {
+	if dial == nil {
+		if legacy == nil {
+			return nil
 		}
-		context.AfterFunc(ctx, func() { _ = conn.Close() })
+		dial = func(_ context.Context, network, address string) (net.Conn, error) { return legacy(network, address) }
+	}
+	return func(_ context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil || conn == nil {
+			return conn, err
+		}
+		raw := conn
+		if secured, ok := conn.(interface{ NetConn() net.Conn }); ok {
+			raw = secured.NetConn() // Closing the TLS connection would wait for the write, too.
+		}
+		context.AfterFunc(ctx, func() { _ = raw.Close() })
 		return conn, nil
 	}
-	return transport
 }
 
 func registerShutdownHook(app *fiber.App, u *runtime) {
@@ -446,19 +468,20 @@ func dashboardPath(c fiber.Ctx, uiPath string) string {
 	// The router ignores a slash at the end of a pattern, and that of a mounted
 	// sub-app always has one.
 	mount := strings.TrimSuffix(strings.TrimRight(c.FullPath(), "/"), "/*")
+	if mount == "" {
+		return uiPath
+	}
+	prefix, page := mount, uiPath
+	if !c.App().Config().CaseSensitive { // The router compares like this.
+		prefix, page = utilsstrings.ToLower(mount), utilsstrings.ToLower(uiPath)
+	}
 	switch {
 	case strings.ContainsAny(mount, `:*+\`), // not a literal path
-		containsPath(mount, uiPath),
-		uiPath != "" && utils.EqualFold(mount, uiPath+"/api/status"): // for the JSON alone
+		strings.HasPrefix(page+"/", prefix+"/"),
+		page != "" && prefix == page+"/api/status": // for the JSON alone
 		return uiPath
 	}
 	return mount + uiPath
-}
-
-// containsPath compares like the router, which ignores case by default.
-func containsPath(mount, path string) bool {
-	mount, path = mount+"/", path+"/"
-	return len(path) >= len(mount) && utils.EqualFold(path[:len(mount)], mount)
 }
 
 func (u *runtime) serveStatusJSON(c fiber.Ctx) error {

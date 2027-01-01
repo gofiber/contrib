@@ -108,10 +108,10 @@ replica saw the endpoint up.
 
 Every probe opens a connection of its own, with the settings of
 `http.DefaultTransport`, and closes it when the probe ends, so the reported
-duration includes connecting. If the application has replaced
-`http.DefaultTransport` with something other than an `*http.Transport`, probes
-use that as it is. A target that stops reading can then hold up a probe, and the
-shutdown, beyond `Timeout`.
+duration includes connecting. A response with more than 256 KB of headers counts
+as a failed request. If the application has replaced `http.DefaultTransport` with
+something other than an `*http.Transport`, probes use that as it is. A target
+that stops reading can then hold up a probe, and the shutdown, beyond `Timeout`.
 
 The first probe runs when `New` is called, before `app.Listen` has opened the
 port. Endpoints pointing at the app's own routes therefore miss their first

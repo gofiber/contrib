@@ -697,17 +697,19 @@ func TestHandlerServesOnePathPerMount(t *testing.T) {
 	for _, tt := range []struct {
 		mount, uiPath     string
 		served, notServed []string
+		caseSensitive     bool
 	}{
-		{"/api", "", []string{"/api/uptime", "/api/uptime/", "/api/uptime/api/status"}, []string{"/api//uptime", "/api//uptime/api/status"}},
-		{"/api/", "", []string{"/api/uptime"}, []string{"/api//uptime"}},
-		{"/api", "/api/uptime", []string{"/api/uptime", "/api/uptime/api/status"}, []string{"/api/api/uptime", "/api//api/uptime"}},
-		{"/Api", "/api/uptime", []string{"/api/uptime"}, []string{"/Api/api/uptime", "/Api//api/uptime"}},
-		{"/uptime", "", []string{"/uptime", "/uptime/api/status"}, []string{"/uptime/uptime"}},
-		{"/up", "", []string{"/up/uptime"}, []string{"/uptime"}},
-		{"/uptime/api/status", "", []string{"/uptime/api/status"}, []string{"/uptime/api/status/uptime"}},
-		{"/ops/:region", "/ops/eu/uptime", []string{"/ops/eu/uptime"}, []string{"/ops/:region/ops/eu/uptime"}},
-		{"/", "/", []string{"/", "/api/status"}, []string{"//api/status"}},
-		{"/api", "/", []string{"/api", "/api/", "/api/api/status"}, []string{"/api/status", "/api//api/status"}},
+		{"/api", "", []string{"/api/uptime", "/api/uptime/", "/api/uptime/api/status"}, []string{"/api//uptime", "/api//uptime/api/status"}, false},
+		{"/api/", "", []string{"/api/uptime"}, []string{"/api//uptime"}, false},
+		{"/api", "/api/uptime", []string{"/api/uptime", "/api/uptime/api/status"}, []string{"/api/api/uptime", "/api//api/uptime"}, false},
+		{"/Api", "/api/uptime", []string{"/api/uptime"}, []string{"/Api/api/uptime", "/Api//api/uptime"}, false},
+		{"/uptime", "", []string{"/uptime", "/uptime/api/status"}, []string{"/uptime/uptime"}, false},
+		{"/up", "", []string{"/up/uptime"}, []string{"/uptime"}, false},
+		{"/uptime/api/status", "", []string{"/uptime/api/status"}, []string{"/uptime/api/status/uptime"}, false},
+		{"/ops/:region", "/ops/eu/uptime", []string{"/ops/eu/uptime"}, []string{"/ops/:region/ops/eu/uptime"}, false},
+		{"/", "/", []string{"/", "/api/status"}, []string{"//api/status"}, false},
+		{"/api", "/", []string{"/api", "/api/", "/api/api/status"}, []string{"/api/status", "/api//api/status"}, false},
+		{"/api", "/API/uptime", []string{"/api/API/uptime"}, []string{"/API/uptime", "/api/uptime"}, true},
 	} {
 		handler := newSnapshotUptimeWithConfig(newSnapshotStore(), Config{
 			ServiceID:      "api",
@@ -717,7 +719,7 @@ func TestHandlerServesOnePathPerMount(t *testing.T) {
 		subApp := fiber.New()
 		subApp.Use(handler)
 		for name, mounted := range map[string]any{"prefix": handler, "sub-app": subApp} {
-			app := fiber.New()
+			app := fiber.New(fiber.Config{CaseSensitive: tt.caseSensitive})
 			app.Use(tt.mount, mounted)
 			for status, paths := range map[int][]string{fiber.StatusOK: tt.served, fiber.StatusNotFound: tt.notServed} {
 				for _, path := range paths {
@@ -1859,14 +1861,18 @@ func TestEndpointProbeClosesStuckConnection(t *testing.T) {
 
 	server := httptest.NewTLSServer(nil)
 	t.Cleanup(server.Close)
-	for _, shutdown := range []bool{false, true} {
-		t.Run(fmt.Sprintf("shutdown %t", shutdown), func(t *testing.T) {
+	for _, tt := range []struct {
+		dialFunc string
+		shutdown bool
+	}{{"DialContext", false}, {"DialContext", true}, {"Dial", false}, {"DialTLSContext", false}, {"DialTLS", false}} {
+		t.Run(fmt.Sprintf("%s shutdown %t", tt.dialFunc, tt.shutdown), func(t *testing.T) {
 			t.Parallel()
 
 			connected, closed := make(chan struct{}), make(chan struct{})
-			transport := server.Client().Transport.(*http.Transport).Clone()
-			transport.ForceAttemptHTTP2 = true
-			transport.DialContext = func(context.Context, string, string) (net.Conn, error) {
+			config := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			config.NextProtos = []string{"h2"}
+			config.ServerName = "example.com"
+			dial := func(string, string) (net.Conn, error) {
 				near, far := net.Pipe() // has no buffer
 				t.Cleanup(func() { _ = far.Close() })
 				go func() {
@@ -1880,10 +1886,25 @@ func TestEndpointProbeClosesStuckConnection(t *testing.T) {
 				}()
 				return near, nil
 			}
+			dialTLS := func(network, address string) (net.Conn, error) {
+				conn, err := dial(network, address)
+				return tls.Client(conn, config), err
+			}
+			transport := &http.Transport{TLSClientConfig: config, ForceAttemptHTTP2: true}
+			switch tt.dialFunc {
+			case "DialContext":
+				transport.DialContext = func(_ context.Context, network, address string) (net.Conn, error) { return dial(network, address) }
+			case "Dial":
+				transport.Dial = dial
+			case "DialTLSContext":
+				transport.DialTLSContext = func(_ context.Context, network, address string) (net.Conn, error) { return dialTLS(network, address) }
+			case "DialTLS":
+				transport.DialTLS = dialTLS
+			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			timeout := 250 * time.Millisecond
-			if shutdown {
+			if tt.shutdown {
 				timeout = time.Minute
 				go func() {
 					<-connected
@@ -1904,13 +1925,24 @@ func TestEndpointProbeClosesStuckConnection(t *testing.T) {
 func TestEndpointProbeLimitsResponseHeaders(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Location", "/"+strings.Repeat("a", probeMaxHeaderBytes))
-		w.WriteHeader(http.StatusFound)
-	}))
-	t.Cleanup(server.Close)
-	probe := newEndpointProbe(EndpointConfig{ID: "health", URL: server.URL, Timeout: 5 * time.Second})
-	requireEqual(t, false, new(runtime).probeEndpoint(context.Background(), probe))
+	for _, tt := range []struct {
+		configured int64
+		size       int
+		up         bool
+	}{
+		{0, 100 << 10, true},
+		{0, probeMaxHeaderBytes, false},
+		{1 << 20, probeMaxHeaderBytes, false},
+		{8 << 10, 100 << 10, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Long", strings.Repeat("a", tt.size))
+		}))
+		t.Cleanup(server.Close)
+		u := &runtime{httpClient: &http.Client{Transport: &http.Transport{MaxResponseHeaderBytes: tt.configured}}}
+		probe := newEndpointProbe(EndpointConfig{ID: "health", URL: server.URL, Timeout: 5 * time.Second})
+		requireEqual(t, tt.up, u.probeEndpoint(context.Background(), probe))
+	}
 }
 
 // A transport that uses HTTP/2 only because it is a plain one must not lose it.
