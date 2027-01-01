@@ -86,6 +86,7 @@ All tunables are package-level variables; override before the first connection i
 | `MaxEventNameLength`   | `256`              | Max length of an inbound SIO event name.                                      |
 | `MaxNamespaceLength`   | `256`              | Max length of the namespace a SIO CONNECT may bind to a session.              |
 | `MaxEventArgs`         | `256`              | Max elements (event name included) in an inbound SIO EVENT or ACK array.      |
+| `MaxJSONDepth`         | `128`              | Max nesting of arrays and objects in the SIO CONNECT auth and in an inbound SIO EVENT or ACK array. |
 | `CloseTimeout`         | `5s`               | One budget for the whole tear-down after `Close`: waiting for a slot in a saturated send queue, reading for the peer's Close frame and letting a stalled write finish all share it. Zero closes the socket as soon as the frames are queued. |
 | `WriteTimeout`         | `0` (disabled)     | Deadline for a single WebSocket frame write by the send goroutine; a peer that stops reading is otherwise only detected by the heartbeat. |
 | `OutboundAckTimeout`   | `30s`              | Default ack deadline for `EmitWithAck`.                                       |
@@ -184,6 +185,7 @@ These package-level variables can be overridden before the first connection is a
 | `MaxEventNameLength`| `256`              | Maximum length of an inbound Socket.IO event name.                                                   |
 | `MaxNamespaceLength`| `256`              | Maximum length in bytes of the namespace a Socket.IO CONNECT may bind to a session; longer ones get CONNECT_ERROR. |
 | `MaxEventArgs`      | `256`              | Maximum number of elements, event name included, in an inbound Socket.IO EVENT or ACK array.         |
+| `MaxJSONDepth`      | `128`              | Maximum nesting of arrays and objects in the Socket.IO CONNECT auth and in an inbound Socket.IO EVENT or ACK array. |
 | `OutboundAckTimeout`| `30 * time.Second` | Default timeout used by `EmitWithAck` when no per-call timeout is supplied.                          |
 | `DropFramesOnOverflow` | `false`         | If true, saturated outbound queues drop the offending frame and fire `EventError`.                   |
 | `RetrySendTimeout`  | `20 * time.Millisecond` | Deprecated: no effect; the send goroutine writes each frame exactly once.                       |

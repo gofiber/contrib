@@ -1505,6 +1505,56 @@ func TestSocketIOPollingSessionReleasesOnDisconnect(t *testing.T) {
 // codec
 // ---------------------------------------------------------------------------
 
+func TestMaxJSONDepth(t *testing.T) {
+	nested := func(levels int) string { return strings.Repeat("[", levels) + strings.Repeat("]", levels) }
+	// Neither brackets in a string nor values next to each other add a level.
+	flat := `"` + strings.Repeat(`[\"{`, MaxJSONDepth) + `",[` + strings.Repeat(`[],`, MaxJSONDepth) + `{}]`
+	for _, tt := range []struct {
+		levels int
+		err    error
+	}{{MaxJSONDepth, nil}, {MaxJSONDepth + 1, ErrJSONTooDeep}} {
+		_, _, err := parseSIOEvent([]byte(`["e",` + flat + `,` + nested(tt.levels-1) + `]`))
+		require.ErrorIs(t, err, tt.err)
+		auth := `{"a":[` + flat + `],"b":` + nested(tt.levels-1) + `}`
+		require.Equal(t, tt.err == nil, isValidAuthPayload([]byte(auth)))
+	}
+	require.Equal(t, `42["e",`+nested(9000)+`]`, string(buildSIOEvent(nil, "e", []byte(nested(9000)))), "emits are not limited")
+}
+
+// Since Go 1.27 json.Valid takes stack for every level of nesting, and a
+// goroutine that serves a connection would keep it.
+func TestDeepJSONDoesNotGrowStack(t *testing.T) {
+	deep := strings.Repeat("[", 9999) + strings.Repeat("]", 9999)
+	for name, validate := range map[string]func(){
+		"auth":  func() { isValidAuthPayload([]byte(`{"a":` + deep[:8000])) },
+		"event": func() { _, _, _ = parseSIOEvent([]byte(deep)) },
+		"ack":   func() { _, _ = parseSIOAckArgs([]byte(deep)) },
+		"emit":  func() { buildSIOEvent(nil, "e", []byte(deep)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			const connections = 32
+			validated, release := make(chan struct{}), make(chan struct{})
+			defer close(release)
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			for range connections {
+				go func() {
+					validate()
+					validated <- struct{}{}
+					<-release
+				}()
+			}
+			for range connections {
+				<-validated
+			}
+			runtime.GC()
+			runtime.ReadMemStats(&after)
+			require.Less(t, int64(after.StackInuse)-int64(before.StackInuse), int64(connections*256<<10))
+		})
+	}
+}
+
 func TestSplitJSONArray(t *testing.T) {
 	cases := []struct {
 		in   string

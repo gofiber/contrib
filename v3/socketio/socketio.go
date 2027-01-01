@@ -159,8 +159,8 @@ var (
 	// rejected with CONNECT_ERROR before any user code runs.
 	ErrInvalidNamespace = errors.New("socketio: invalid namespace in SIO CONNECT")
 	// ErrInvalidAuthPayload is returned from the SIO CONNECT handshake
-	// when the auth field is malformed JSON, exceeds MaxAuthPayload, or
-	// is not a JSON object per socket.io-protocol v5.
+	// when the auth field is malformed JSON, exceeds MaxAuthPayload or
+	// MaxJSONDepth, or is not a JSON object per socket.io-protocol v5.
 	ErrInvalidAuthPayload = errors.New("socketio: invalid auth payload in SIO CONNECT")
 	// ErrHeartbeatTimeout is the disconnection cause delivered to
 	// EventDisconnect when no client PONG arrives within
@@ -193,6 +193,10 @@ var (
 	// array holds more elements than MaxEventArgs; an ACK array over the
 	// limit is dropped silently, like any other malformed ACK.
 	ErrTooManyArgs = errors.New("socketio: packet exceeds MaxEventArgs")
+	// ErrJSONTooDeep is surfaced via EventError when an inbound EVENT array
+	// nests deeper than MaxJSONDepth; an ACK array over the limit is dropped
+	// silently, like any other malformed ACK.
+	ErrJSONTooDeep = errors.New("socketio: packet exceeds MaxJSONDepth")
 
 	errInvalidUTF8 = errors.New("socketio: text message is not valid UTF-8")
 )
@@ -295,6 +299,12 @@ var (
 	// comfortably above any legitimate argument list. Set to zero to
 	// disable the bound (not recommended).
 	MaxEventArgs = 256
+	// MaxJSONDepth caps how deep arrays and objects may nest in the auth
+	// payload of a SIO CONNECT and in an inbound EVENT or ACK array, itself
+	// included. Decoding JSON takes stack for each level, which a connection
+	// then holds on to. Emitted arguments are not limited. Set to zero to
+	// disable the bound (not recommended).
+	MaxJSONDepth = 128
 	// SendQueueSize is the buffered capacity of the per-connection
 	// outbound frame queue. Tune it before connections are accepted;
 	// existing sockets retain the size in effect at New() time.
