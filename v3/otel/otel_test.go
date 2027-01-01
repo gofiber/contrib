@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -3627,6 +3628,72 @@ func TestMiddleware_StreamedRequestIgnoresDeclaredLength(t *testing.T) {
 
 	require.Zero(t, observations,
 		"streamed request reported a body size; the declared length is not a measurement")
+}
+
+// fasthttp leaves a form with such a boundary in the body; parsed here, it would get past the handler's limit.
+func TestMiddleware_BufferedFormIsLeftToTheHandler(t *testing.T) {
+	t.Parallel()
+
+	app, sr := newTracedApp(t, fiber.Config{})
+	app.Post("/upload", func(c fiber.Ctx) error {
+		if _, err := c.Request().MultipartFormWithLimit(1024); errors.Is(err, fasthttp.ErrBodyTooLarge) {
+			return fiber.ErrRequestEntityTooLarge
+		}
+		return nil
+	})
+
+	form := "--a*b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\n" + strings.Repeat("A", 2048) + "\r\n--a*b--\r\n"
+	request := httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader(form))
+	request.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=a*b")
+	resp, err := app.Test(request)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
+
+	spans := sr.Ended()
+	require.Len(t, spans, 1)
+	assert.Contains(t, spans[0].Attributes(), semconv.HTTPRequestBodySize(len(form)))
+}
+
+// A form parsed off a stream is all that is left of the body, and Body would write it back with its files.
+// Not parallel: it reads the allocations of the whole process.
+func TestMiddleware_ParsedFormIsNotWrittenBack(t *testing.T) {
+	const fileSize = 1 << 20
+	form := "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n" +
+		strings.Repeat("A", fileSize) + "\r\n--b--\r\n"
+
+	for name, chunked := range map[string]bool{"known length": false, "chunked": true} {
+		t.Run(name, func(t *testing.T) {
+			// The app in front reads the request and runs the traced one, whose own setting tells nothing about it.
+			host, sr := newTracedApp(t, fiber.Config{StreamRequestBody: !chunked})
+			var before, after runtime.MemStats
+			front := fiber.New(fiber.Config{StreamRequestBody: true})
+			front.Use(func(c fiber.Ctx) error {
+				_ = c.FormValue("token")
+				runtime.ReadMemStats(&before)
+				host.Handler()(c.RequestCtx())
+				runtime.ReadMemStats(&after)
+				return nil
+			})
+
+			request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form))
+			request.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=b")
+			if chunked {
+				request.ContentLength, request.TransferEncoding = -1, []string{"chunked"}
+			}
+			_, err := front.Test(request)
+			require.NoError(t, err)
+			assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(fileSize))
+
+			spans := sr.Ended()
+			require.Len(t, spans, 1)
+			attrs := spanAttrs(spans[0])
+			size, known := attrs.Value(semconv.HTTPRequestBodySizeKey)
+			assert.Equal(t, !chunked, known)
+			if known {
+				assert.Equal(t, int64(len(form)), size.AsInt64())
+			}
+		})
+	}
 }
 
 // fasthttp rejects these with the body unread, and Fiber still runs the Use chain for them.

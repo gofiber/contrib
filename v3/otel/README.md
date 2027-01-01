@@ -273,8 +273,9 @@ payload only when its size is known, and are left out otherwise rather than
 recorded as zero bytes, which would drag the reported percentiles down. That is
 the case for a stream of unannounced length, such as `c.SendStreamWriter` or
 `c.SendStream` without a size, whose length is only known once fasthttp has
-written it. A pre-parsed multipart form is measured by its `Content-Length`,
-since reading the body back would re-marshal every uploaded file into memory.
+written it. A parsed multipart form is measured by its `Content-Length`, since
+reading the body back would re-marshal every uploaded file into memory; one that
+was sent chunked and parsed by middleware before this one has no known size.
 
 Under `fiber.Config{StreamRequestBody: true}`, request bodies reach the handler
 as streams and are left out of `http.server.request.body.size`: fasthttp
