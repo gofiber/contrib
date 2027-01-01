@@ -757,15 +757,17 @@ func TestPollingCloseDeliversDisconnect(t *testing.T) {
 		t.Fatal("long-poll did not return after Close")
 	}
 
-	// Subsequent GET reports unknown sid.
+	// The next GET gets the EIO CLOSE, later ones report unknown sid.
+	body, _ := pollGet(t, c, sid)
+	require.Equal(t, "1", string(body))
 	body, status := pollGet(t, c, sid)
 	require.Equal(t, http.StatusBadRequest, status)
 	require.Contains(t, string(body), `"code":1`)
 }
 
 // TestPollQueueEnqueueTerminalBypassesCap pins the pollQueue contract for
-// the packets that end a session: they are appended past
-// PollQueueMaxFrames, together, and are a no-op once the queue is closed.
+// the packet that ends a session: it is appended past PollQueueMaxFrames,
+// nothing follows it, and it is a no-op once the queue is closed.
 func TestPollQueueEnqueueTerminalBypassesCap(t *testing.T) {
 	prevCap := PollQueueMaxFrames
 	PollQueueMaxFrames = 2
@@ -775,16 +777,17 @@ func TestPollQueueEnqueueTerminalBypassesCap(t *testing.T) {
 	require.Equal(t, enqueueOK, q.enqueue([]byte("a")))
 	require.Equal(t, enqueueOK, q.enqueue([]byte("b")))
 	require.Equal(t, enqueueRejectedDisconnect, q.enqueue([]byte("c")))
-	q.enqueueTerminal([]byte("41"), []byte("1"))
+	q.enqueueTerminal([]byte("41"))
+	require.Equal(t, enqueueOK, q.enqueue([]byte("late")), "frames after the terminal packet are dropped")
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	frames, closed := q.drain(ctx, 0)
 	require.False(t, closed)
-	require.Equal(t, [][]byte{[]byte("a"), []byte("b"), []byte("41"), []byte("1")}, frames)
+	require.Equal(t, [][]byte{[]byte("a"), []byte("b"), []byte("41")}, frames)
 
 	q.close()
-	q.enqueueTerminal([]byte("41"), []byte("1"))
+	q.enqueueTerminal([]byte("41"))
 	frames, closed = q.drain(ctx, 0)
 	require.True(t, closed)
 	require.Nil(t, frames)
@@ -849,56 +852,10 @@ func TestPollingCloseTerminalPacketsSurviveFullQueue(t *testing.T) {
 	require.Equal(t, "41", frames[PollQueueMaxFrames])
 }
 
-// TestPollQueueDrainReservesTerminalPackets pins the byte-cap rule once
-// the packets that end a session are queued: the drain that carries them
-// takes the ordinary prefix that fits beside them and drops the rest,
-// because the sid is released right after and a second drain never comes.
-func TestPollQueueDrainReservesTerminalPackets(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	q := newPollQueue()
-	q.enqueue(bytes.Repeat([]byte("a"), 100))
-	q.enqueue(bytes.Repeat([]byte("b"), 100))
-	q.enqueue(bytes.Repeat([]byte("c"), 100))
-	q.enqueueTerminal([]byte("41"), []byte("1"))
-	require.Equal(t, enqueueOK, q.enqueue([]byte("late")), "frames after the terminal packets are dropped")
-	q.close()
-
-	// 150 bytes hold one 100-byte frame plus the terminal packets and
-	// their separators; the second frame no longer fits and is dropped
-	// together with the third.
-	frames, closed := q.drain(ctx, 150)
-	require.True(t, closed)
-	require.Len(t, frames, 3)
-	require.Len(t, frames[0], 100)
-	require.Equal(t, "41", string(frames[1]))
-	require.Equal(t, "1", string(frames[2]))
-	frames, closed = q.drain(ctx, 150)
-	require.True(t, closed)
-	require.Nil(t, frames)
-
-	// A cap smaller than the first ordinary frame delivers the terminal
-	// packets alone instead of the oversized frame alone.
-	q = newPollQueue()
-	q.enqueue(bytes.Repeat([]byte("a"), 100))
-	q.enqueueTerminal([]byte("41"), []byte("1"))
-	frames, _ = q.drain(ctx, 10)
-	require.Equal(t, [][]byte{[]byte("41"), []byte("1")}, frames)
-
-	// Without a cap everything goes, in order.
-	q = newPollQueue()
-	q.enqueue([]byte("x"))
-	q.enqueueTerminal([]byte("41"), []byte("1"))
-	frames, _ = q.drain(ctx, 0)
-	require.Equal(t, [][]byte{[]byte("x"), []byte("41"), []byte("1")}, frames)
-}
-
-// TestPollingCloseTerminalPacketsWithinBufferCap verifies that after Close
-// on a polling session whose EventClose listener queued more than a
-// long-poll can carry, the drain that ends the session still delivers
-// SIO DISCONNECT within the cap.
-func TestPollingCloseTerminalPacketsWithinBufferCap(t *testing.T) {
+// TestPollingCloseDeliversMoreThanOnePoll verifies that after Close on a
+// polling session whose EventClose listener queued more than a long-poll
+// can carry, the next ones deliver the rest and SIO DISCONNECT behind it.
+func TestPollingCloseDeliversMoreThanOnePoll(t *testing.T) {
 	resetSIOGlobals(t)
 
 	var captured atomic.Pointer[Websocket]
@@ -921,12 +878,15 @@ func TestPollingCloseTerminalPacketsWithinBufferCap(t *testing.T) {
 	kws := captured.Load()
 	kws.Close()
 
-	// The drain a long-poll performs, with a cap no farewell frame fits in.
+	// The drains that long-polls perform, with a cap no farewell frame fits in.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	frames, closed := kws.pollQ.drain(ctx, 256)
-	require.True(t, closed)
-	require.Equal(t, [][]byte{[]byte("41")}, frames)
+	event := `42["message",` + string(farewell) + "]"
+	for _, want := range []string{event, event, event, "41"} {
+		frames, closed := kws.pollQ.drain(ctx, 256)
+		require.True(t, closed)
+		require.Equal(t, [][]byte{[]byte(want)}, frames)
+	}
 }
 
 // TestPollQueueDrainSemantics covers the pollQueue primitive directly:
@@ -994,6 +954,55 @@ func TestPollQueueDrainSemantics(t *testing.T) {
 	require.Empty(t, frames)
 }
 
+// A refused client polls again once its CONNECT was answered, when the session
+// has ended. It still gets what was queued, and the end in a payload of its own.
+func TestPollingRefusedClientGetsReason(t *testing.T) {
+	resetSIOGlobals(t)
+	On(EventConnect, func(p *EventPayload) { p.Kws.Close() })
+	_, c, td := newPollingTestServer(t, func(*Websocket) {})
+	defer td()
+	for connect, reason := range map[string]string{
+		"40[1]":      `44{"message":"Invalid auth payload"}`,
+		"40/bad ns,": `44/bad ns,{"message":"Invalid namespace"}`,
+		"40":         "41",
+	} {
+		sid, _, _ := pollOpen(t, c)
+		_, _ = pollPost(t, c, sid, []byte(connect))
+
+		// Nothing but a GET finds the session any more, and nobody waits for it.
+		require.Empty(t, pool.all())
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		require.NoError(t, Shutdown(ctx))
+		cancel()
+		_, status := pollPost(t, c, sid, []byte("3"))
+		require.Equal(t, http.StatusBadRequest, status)
+
+		body, _ := pollGet(t, c, sid)
+		packets := strings.Split(string(body), "\x1e")
+		require.Equal(t, reason, packets[len(packets)-1])
+		body, _ = pollGet(t, c, sid)
+		require.Equal(t, "1", string(body))
+		_, status = pollGet(t, c, sid)
+		require.Equal(t, http.StatusBadRequest, status)
+	}
+
+	// An error, here a packet before the CONNECT, leaves nothing to fetch.
+	sid, _, _ := pollOpen(t, c)
+	_, _ = pollPost(t, c, sid, []byte("3"))
+	_, ok := getEIOSession(sid)
+	require.False(t, ok)
+
+	prev := CloseTimeout
+	CloseTimeout = 20 * time.Millisecond
+	defer func() { CloseTimeout = prev }()
+	sid, _, _ = pollOpen(t, c)
+	_, _ = pollPost(t, c, sid, []byte("40"))
+	require.Eventually(t, func() bool {
+		_, ok := getEIOSession(sid)
+		return !ok
+	}, time.Second, time.Millisecond, "a client that stays away must not keep the session")
+}
+
 // TestPollingConnectInvalidNamespace verifies that a polling CONNECT
 // with a malformed namespace yields a CONNECT_ERROR frame to an
 // in-flight long-poll and tears the session down.
@@ -1005,9 +1014,8 @@ func TestPollingConnectInvalidNamespace(t *testing.T) {
 	sid, _, _ := pollOpen(t, c)
 
 	// Start the long-poll BEFORE POST so the CONNECT_ERROR enqueued by
-	// the dispatch path is delivered to a live GET; otherwise
-	// disconnected() removes the session from the pool before the next
-	// GET can attach.
+	// the dispatch path is delivered to a live GET. For one that comes
+	// later see TestPollingRefusedClientGetsReason.
 	pollResult := make(chan []byte, 1)
 	go func() {
 		body, _ := pollGet(t, c, sid)
@@ -1027,9 +1035,9 @@ func TestPollingConnectInvalidNamespace(t *testing.T) {
 		t.Fatal("long-poll did not return after invalid CONNECT")
 	}
 
-	// Subsequent GET sees unknown sid: the session was torn down.
-	_, status := pollGet(t, c, sid)
-	require.Equal(t, http.StatusBadRequest, status)
+	// Subsequent GET gets the EIO CLOSE: the session was torn down.
+	body, _ := pollGet(t, c, sid)
+	require.Equal(t, "1", string(body))
 }
 
 // TestPollingConnectOversizeNamespace verifies that a namespace one byte over
@@ -1063,8 +1071,8 @@ func TestPollingConnectOversizeNamespace(t *testing.T) {
 	}
 	require.Zero(t, connected.Load(), "New callback ran for a rejected CONNECT")
 
-	_, status := pollGet(t, c, sid)
-	require.Equal(t, http.StatusBadRequest, status)
+	body, _ := pollGet(t, c, sid)
+	require.Equal(t, "1", string(body))
 }
 
 // TestPollingConnectInvalidAuth verifies that a polling CONNECT with a

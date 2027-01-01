@@ -251,8 +251,10 @@ var (
 	// EOF arrives, so the SIO DISCONNECT packet is never lost to a TCP
 	// reset; the socket is closed regardless once CloseTimeout elapses.
 	// It also bounds how long Close waits for a saturated send queue to
-	// accept the closing frames. Set to zero to close the socket as soon
-	// as the frames are queued. Read once per Close call.
+	// accept the closing frames, and how long a polling session that was
+	// closed or refused waits for the GETs that fetch what is left. Set to
+	// zero to close the socket as soon as the frames are queued. Read once
+	// per Close call.
 	CloseTimeout = 5 * time.Second
 	// WriteTimeout bounds a single WebSocket frame write by the send
 	// goroutine. A peer that stops reading is otherwise only detected by
@@ -814,7 +816,8 @@ func (p *safePool) reset() {
 	p.Unlock()
 }
 
-// eioSessions indexes live sessions by eioSID, separate from the pool's UUID keys.
+// eioSessions indexes sessions by eioSID, separate from the pool's UUID keys: live ones, and ended
+// polling sessions that the client has yet to fetch the rest of.
 var eioSessions = struct {
 	sync.RWMutex
 	m map[string]*Websocket
@@ -827,8 +830,12 @@ func (kws *Websocket) registerEIOSession() {
 }
 
 func (kws *Websocket) releaseEIOSession() {
+	releaseEIOSID(kws.eioSID)
+}
+
+func releaseEIOSID(sid string) {
 	eioSessions.Lock()
-	delete(eioSessions.m, kws.eioSID)
+	delete(eioSessions.m, sid)
 	eioSessions.Unlock()
 }
 
@@ -1955,6 +1962,12 @@ func (kws *Websocket) writeConnectError(namespace []byte, jsonMessage string) {
 	kws.write(TextMessage, buildSIOConnectError(namespace, jsonMessage))
 }
 
+// refusePolling answers a CONNECT that ends the session.
+func (kws *Websocket) refusePolling(namespace []byte, jsonMessage string, err error) {
+	kws.pollQ.enqueueTerminal(buildSIOConnectError(namespace, jsonMessage))
+	kws.disconnected(err)
+}
+
 // IsAlive reports whether the connection is still considered active and able
 // to deliver outbound frames. Lock-free.
 func (kws *Websocket) IsAlive() bool {
@@ -2576,10 +2589,11 @@ func (kws *Websocket) handleSIOPacket(payload []byte) {
 		// handshake() does for WebSocket sessions.
 		ns, auth := extractSIOConnect(payload[1:])
 		if !isValidNamespace(ns) {
-			kws.writeConnectError(ns, `{"message":"Invalid namespace"}`)
 			if kws.pollQ != nil {
-				kws.disconnected(ErrInvalidNamespace)
+				kws.refusePolling(ns, `{"message":"Invalid namespace"}`, ErrInvalidNamespace)
+				return
 			}
+			kws.writeConnectError(ns, `{"message":"Invalid namespace"}`)
 			return
 		}
 		if kws.pollQ != nil && !kws.connectFired.Load() {
@@ -2634,8 +2648,7 @@ func (kws *Websocket) handleSIOPacket(payload []byte) {
 func (kws *Websocket) connectPolling(ns, auth []byte) {
 	if !isValidAuthPayload(auth) {
 		logf("warn", "invalid_auth_payload", "uuid", kws.UUID, "namespace", string(ns), "size", len(auth))
-		kws.writeConnectError(ns, `{"message":"Invalid auth payload"}`)
-		kws.disconnected(ErrInvalidAuthPayload)
+		kws.refusePolling(ns, `{"message":"Invalid auth payload"}`, ErrInvalidAuthPayload)
 		return
 	}
 	// Stop false means the handshake deadline fired first and owns the tear-down.
@@ -2683,7 +2696,7 @@ func (kws *Websocket) disconnected(err error) {
 
 // end is the half of disconnected that takes effect at once; only the first call runs it.
 func (kws *Websocket) end(err error) bool {
-	first := false
+	first, explained := false, false
 	kws.once.Do(func() {
 		first = true
 		kws.setAlive(false)
@@ -2701,7 +2714,7 @@ func (kws *Websocket) end(err error) bool {
 			// already in the buffer are still drainable; subsequent
 			// enqueues become no-ops. finishRun follows its events.
 			kws.markDraining()
-			kws.pollQ.close()
+			explained = kws.pollQ.close()
 		case kws.Conn == nil:
 		default:
 			// A WebSocket session still owns its socket until finishRun,
@@ -2723,7 +2736,15 @@ func (kws *Websocket) end(err error) bool {
 	// draining set above, so it is in at least one of the two sets at any
 	// time.
 	pool.delete(kws.GetUUID())
-	kws.releaseEIOSession()
+	if explained {
+		// The client has yet to fetch why, with a GET that may be on its
+		// way. The timer gets the sid alone, so that it does not hold the
+		// session once all of it is delivered.
+		sid := kws.eioSID
+		time.AfterFunc(time.Duration(kws.closeGrace.Load()), func() { releaseEIOSID(sid) })
+	} else {
+		kws.releaseEIOSession()
+	}
 	return true
 }
 

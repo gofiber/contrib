@@ -74,11 +74,10 @@ type pollQueue struct {
 	mu     sync.Mutex
 	frames [][]byte
 	closed bool
-	// terminal counts the trailing frames that end the session (SIO
-	// DISCONNECT, queued by Close). They stay at the tail: enqueue drops
-	// ordinary frames once they are queued, and drain carries them
-	// whatever the byte cap.
-	terminal int
+	// terminal is set once the packet is queued that tells the client why
+	// the session ends, SIO DISCONNECT or CONNECT_ERROR. It stays the last:
+	// enqueue drops ordinary frames from then on.
+	terminal bool
 	// head is the session's eventHead, for the frames that lack it.
 	head []byte
 	// notify is closed by the next signalLocked call after a successful
@@ -109,8 +108,8 @@ type enqueueResult int
 
 const (
 	// enqueueOK indicates the frame was buffered (or silently dropped
-	// because the queue was already closed or the packets that end the
-	// session were already queued, to match post-disconnect best-effort
+	// because the queue was already closed or the packet that ends the
+	// session was already queued, to match post-disconnect best-effort
 	// semantics).
 	enqueueOK enqueueResult = iota
 	// enqueueDroppedQueueFull indicates the queue is full and
@@ -129,7 +128,7 @@ const (
 func (q *pollQueue) enqueue(frame []byte) enqueueResult {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed || q.terminal > 0 {
+	if q.closed || q.terminal {
 		return enqueueOK
 	}
 	if PollQueueMaxFrames > 0 && len(q.frames) >= PollQueueMaxFrames {
@@ -143,35 +142,32 @@ func (q *pollQueue) enqueue(frame []byte) enqueueResult {
 	return enqueueOK
 }
 
-// enqueueTerminal appends the packets that end a session, SIO DISCONNECT
-// for Close, past PollQueueMaxFrames: they are small fixed frames, and a
-// peer that drained a queue an EventClose listener filled must still
-// learn the session is over rather than meet an unknown sid on its next
-// poll. They land together, so one drain delivers them all, and drain keeps
-// them inside its byte cap. A no-op once the queue is closed or they are
-// already queued.
-func (q *pollQueue) enqueueTerminal(frames ...[]byte) {
+// enqueueTerminal appends the packet that tells the client why the session
+// ends, past PollQueueMaxFrames: it is a small frame, and a peer that drained
+// a queue an EventClose listener filled must still learn the session is over
+// rather than meet an unknown sid on its next poll. A no-op once the queue is
+// closed or such a packet is already queued.
+func (q *pollQueue) enqueueTerminal(frame []byte) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed || q.terminal > 0 {
+	if q.closed || q.terminal {
 		return
 	}
-	q.frames = append(q.frames, frames...)
-	q.terminal = len(frames)
+	q.frames = append(q.frames, frame)
+	q.terminal = true
 	q.signalLocked()
 }
 
 // close releases any blocked drain and marks the queue terminal: future
 // enqueue calls become no-ops, and a drain that finds an empty buffer
-// returns the closed flag. Idempotent.
-func (q *pollQueue) close() {
+// returns the closed flag. Idempotent. It reports whether a terminal packet
+// tells the client why.
+func (q *pollQueue) close() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed {
-		return
-	}
 	q.closed = true
 	q.signalLocked()
+	return q.terminal
 }
 
 // drain blocks until at least one frame is available, ctx is done, or
@@ -180,32 +176,17 @@ func (q *pollQueue) close() {
 // frame larger than maxBytes is emitted alone rather than blocking
 // forever. The closed flag indicates the session has terminated.
 //
-// Once the packets that end the session are queued, the drain that finds
-// them carries them whatever else is buffered: the sid is released right
-// after Close, so a second drain never comes. They are reserved out of
-// the byte cap first and the ordinary prefix that still fits goes ahead
-// of them; the rest is dropped.
-//
 // On ctx expiry returns (nil, false). On close with empty buffer returns
 // (nil, true).
 func (q *pollQueue) drain(ctx context.Context, maxBytes int) ([][]byte, bool) {
 	for {
 		q.mu.Lock()
 		if len(q.frames) > 0 {
-			ordinary, budget := q.frames, maxBytes
-			var terminal [][]byte
-			if q.terminal > 0 {
-				ordinary = q.frames[:len(q.frames)-q.terminal]
-				terminal = q.frames[len(q.frames)-q.terminal:]
-				for _, f := range terminal {
-					budget -= len(f) + 1
-				}
-			}
 			taken := make([][]byte, 0, len(q.frames))
 			var size int
 			i := 0
-			for ; i < len(ordinary); i++ {
-				f := ordinary[i]
+			for ; i < len(q.frames); i++ {
+				f := q.frames[i]
 				add := len(f)
 				if isShared(f) {
 					add += len(q.head)
@@ -213,19 +194,11 @@ func (q *pollQueue) drain(ctx context.Context, maxBytes int) ([][]byte, bool) {
 				if i > 0 {
 					add++
 				}
-				if maxBytes > 0 && size+add > budget && (len(taken) > 0 || terminal != nil) {
+				if maxBytes > 0 && size+add > maxBytes && len(taken) > 0 {
 					break
 				}
 				taken = append(taken, f)
 				size += add
-			}
-			if terminal != nil {
-				if dropped := len(ordinary) - i; dropped > 0 {
-					logf("warn", "poll_close_drop", "dropped", dropped, "cap", maxBytes)
-				}
-				taken = append(taken, terminal...)
-				i = len(q.frames)
-				q.terminal = 0
 			}
 			// Truncate in place to retain the backing array across
 			// drain cycles. nil out the slots we are dropping so the
@@ -642,6 +615,13 @@ func drainPolling(c fiber.Ctx, kws *Websocket) error {
 	}
 	body := encodePollingFrames(frames)
 	if len(body) == 0 {
+		if closed && kws.pollQ.terminal {
+			// Why has been delivered, so here is the end. Never in one
+			// payload: socket.io-client acts on an EIO CLOSE before the
+			// packets in front of it, as on a lost transport.
+			kws.releaseEIOSession()
+			return c.Send([]byte{eioClose})
+		}
 		if closed {
 			// Session terminated and nothing left to deliver. Match the
 			// engine.io reference: report unknown sid so the client
