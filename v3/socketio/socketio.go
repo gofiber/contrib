@@ -670,6 +670,10 @@ type Websocket struct {
 	// sessions. Non-nil identifies a polling session; nil means the
 	// session is bound to the WebSocket transport. See polling.go.
 	pollQ *pollQueue
+	// pollEndpoint is where the polling session was opened, and pollGuard what
+	// the handler there checks. Each of its requests has to match both.
+	pollEndpoint pollingEndpoint
+	pollGuard    *pollingGuard
 	// pollGate ensures at most one concurrent long-poll GET per polling
 	// session. Engine.IO mandates a single in-flight poll per sid; a
 	// second GET while another is blocked is rejected with HTTP 400 and

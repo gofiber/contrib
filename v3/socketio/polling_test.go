@@ -2619,17 +2619,21 @@ func TestPollingUUIDIsNotSessionID(t *testing.T) {
 // session and returns the sid in place of the body.
 func pollAs(t *testing.T, app *fiber.App, method, sid, body, origin string, header ...string) (int, string) {
 	t.Helper()
-	target := "/?EIO=4&transport=polling"
+	return pollAt(t, app, "/", method, sid, body, append(header, fiber.HeaderOrigin, origin)...)
+}
+
+func pollAt(t *testing.T, app *fiber.App, target, method, sid, body string, header ...string) (int, string) {
+	t.Helper()
+	target += "?EIO=4&transport=polling"
 	if sid != "" {
 		target += "&sid=" + sid
 	}
 	req, err := http.NewRequest(method, target, strings.NewReader(body))
 	require.NoError(t, err)
-	if origin != "" {
-		req.Header.Set(fiber.HeaderOrigin, origin)
-	}
 	for i := 0; i+1 < len(header); i += 2 {
-		req.Header.Set(header[i], header[i+1])
+		if header[i+1] != "" {
+			req.Header.Set(header[i], header[i+1])
+		}
 	}
 	resp, err := app.Test(req)
 	require.NoError(t, err)
@@ -2676,6 +2680,45 @@ func TestPollingHonorsConfigNext(t *testing.T) {
 	}
 	require.EqualValues(t, 1, callbacks.Load())
 	require.EqualValues(t, 1, events.Load())
+}
+
+// All sessions of the process share one table, but a sid must not take a client
+// past the checks of the endpoint that issued it.
+func TestPollingSidStaysAtItsEndpoint(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	newHandler := func(config ...fws.Config) fiber.Handler { return New(func(*Websocket) {}, config...) }
+	shared := newHandler()
+	app, other := fiber.New(), fiber.New()
+	app.All("/shared", shared)
+	other.All("/shared", shared)
+	skipping := fws.Config{Next: func(c fiber.Ctx) bool { return c.Get("X-Skip") != "" }}
+	app.All("/chain", newHandler(skipping), shared)
+	app.Get("/methods", newHandler(skipping))
+	app.Post("/methods", newHandler(skipping))
+
+	for _, tt := range []struct {
+		opened string
+		app    *fiber.App
+		sentTo string
+		skip   string
+		want   int
+	}{
+		{"http://a.example/shared", app, "http://a.example/shared", "", http.StatusOK},
+		{"http://a.example/shared", other, "http://a.example/shared", "", http.StatusBadRequest},
+		{"http://a.example/shared", app, "http://b.example/shared", "", http.StatusBadRequest},
+		{"http://a.example/shared", app, "http://a.example/methods", "", http.StatusBadRequest},
+		{"http://a.example/chain", app, "http://a.example/chain", "", http.StatusOK},
+		{"http://a.example/chain", app, "http://a.example/chain", "1", http.StatusBadRequest},
+		{"http://a.example/methods", app, "http://a.example/methods", "", http.StatusOK},
+	} {
+		_, sid := pollAt(t, app, tt.opened, http.MethodGet, "", "")
+		status, _ := pollAt(t, tt.app, tt.sentTo, http.MethodPost, sid, "40", "X-Skip", tt.skip)
+		require.Equal(t, tt.want, status, "%s, then %s %s", tt.opened, tt.sentTo, tt.skip)
+	}
 }
 
 // A Next or a middleware that lets only upgrades through keeps a route for

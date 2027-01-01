@@ -306,7 +306,7 @@ func writePollingError(c fiber.Ctx, code int) error {
 // Engine.IO error codes:
 //
 //	0 Transport unknown      - reserved (transport-validated upstream)
-//	1 Session ID unknown     - sid query has no matching session
+//	1 Session ID unknown     - sid query has no matching session on this endpoint
 //	2 Bad handshake method   - new session opened with non-GET
 //	3 Bad request            - JSONP, WebSocket upgrade, transport mismatch, malformed
 //	4 Forbidden              - Origin refused by websocket.Config
@@ -350,7 +350,7 @@ func handlePolling(c fiber.Ctx, guard *pollingGuard, callback func(kws *Websocke
 		if method != fiber.MethodGet {
 			return true, writePollingError(c, 2)
 		}
-		return true, openPollingSession(c, callback)
+		return true, openPollingSession(c, guard, callback)
 	}
 
 	// sid is the Engine.IO id, not the pool UUID: resolve it only through eioSessions.
@@ -361,6 +361,10 @@ func handlePolling(c fiber.Ctx, guard *pollingGuard, callback func(kws *Websocke
 	if kws.pollQ == nil {
 		// sid resolves to a non-polling session: transport mismatch.
 		return true, writePollingError(c, 3)
+	}
+	// Another endpoint, or another handler on this one, may check less than where the session was opened.
+	if kws.pollEndpoint != newPollingEndpoint(c) || (kws.pollGuard != guard && !kws.pollGuard.allows(c)) {
+		return true, writePollingError(c, 1)
 	}
 
 	switch method {
@@ -394,6 +398,26 @@ func newPollingGuard(config []websocket.Config) *pollingGuard {
 	return g
 }
 
+// allows reports whether the handler of this guard would serve the request.
+func (g *pollingGuard) allows(c fiber.Ctx) bool {
+	return (g.next == nil || !g.next(c)) && g.originAllowed(c)
+}
+
+// pollingEndpoint is where a polling session was opened. eioSessions is one for
+// the process, but the same sid sent to another app, host or path passes other
+// middleware.
+type pollingEndpoint struct {
+	app  *fiber.App
+	host string
+	path string
+}
+
+func newPollingEndpoint(c fiber.Ctx) pollingEndpoint {
+	// As sent, since middleware can rewrite c.Path.
+	path, _, _ := strings.Cut(c.OriginalURL(), "?")
+	return pollingEndpoint{c.App(), utils.CopyString(c.Hostname()), utils.CopyString(path)}
+}
+
 // originAllowed matches Origin as the upgrader does, except that a GET may omit
 // it: browsers send none on a same-origin GET, and CONNECT only arrives by POST.
 func (g *pollingGuard) originAllowed(c fiber.Ctx) bool {
@@ -416,9 +440,10 @@ func (g *pollingGuard) originAllowed(c fiber.Ctx) bool {
 // OPEN packet as the response body. The user callback is deferred until the
 // first SIO CONNECT POST so polling preserves the same callback ordering as
 // the WebSocket path: EIO OPEN -> SIO CONNECT -> SIO CONNECT ACK -> callback.
-func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
+func openPollingSession(c fiber.Ctx, guard *pollingGuard, callback func(kws *Websocket)) error {
 	kws := newWebsocket()
 	kws.pollQ = newPollQueue()
+	kws.pollEndpoint, kws.pollGuard = newPollingEndpoint(c), guard
 
 	// Snapshot per-request state into immutable lookup maps. fasthttp
 	// recycles its RequestCtx after the handler returns, so capturing
