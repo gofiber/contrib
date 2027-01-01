@@ -64,8 +64,9 @@ func (h *HCaptcha) Validate(c fiber.Ctx) error {
 
 	// Send the request to the HCaptcha API.
 	// Error details name network addresses, so they go to the log, not the client.
+	// They can repeat text the peer chose, such as the names in its certificate, hence %.512q.
 	if err = fasthttp.Do(req, res); err != nil {
-		log.Errorf("hcaptcha: error sending request to HCaptcha API: %v", err)
+		log.Errorf("hcaptcha: error sending request to HCaptcha API: %.512q", err)
 		return fiber.NewError(fiber.StatusInternalServerError, "error sending request to HCaptcha API")
 	}
 

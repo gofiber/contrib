@@ -1,16 +1,19 @@
 package hcaptcha
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -235,6 +238,21 @@ func TestHCaptchaErrorResponses(t *testing.T) {
 		assert.Equal(t, fiber.StatusInternalServerError, status)
 		assert.Equal(t, "error sending request to HCaptcha API", body)
 		assert.NotContains(t, body, address)
+	})
+
+	t.Run("transport error is logged on one short line", func(t *testing.T) {
+		var logged bytes.Buffer
+		log.SetOutput(&logged)
+		defer log.SetOutput(os.Stderr)
+
+		send(t, newApp(Config{
+			SecretKey: TestSecretKey,
+			// U+0085 is a line break that the host of a URL can hold.
+			SiteVerifyURL:   "http://\u0085" + strings.Repeat("a", 4096),
+			ResponseKeyFunc: tokenFunc,
+		}), "")
+		assert.Contains(t, logged.String(), `\u0085aaa`)
+		assert.Less(t, logged.Len(), 1024)
 	})
 
 	t.Run("decode error detail is not sent to the client", func(t *testing.T) {
