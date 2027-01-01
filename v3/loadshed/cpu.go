@@ -126,14 +126,8 @@ func (c *CPULoadCriteria) Stop() {
 // Before the first sample completes, it returns 0 (allowing requests through).
 // On sampling errors the cached value is reset to 0, preserving fail-open
 // behaviour: ShouldShed(0) is always false, so requests are allowed through.
-func (c *CPULoadCriteria) Metric(ctx context.Context) (float64, error) {
-	if err := ctx.Err(); err != nil {
-		// Fail open: return a zero metric so requests are allowed through,
-		// but surface the context error for observability.
-		// Check before starting the sampler so a cancelled context doesn't
-		// needlessly spin up the background goroutine.
-		return 0, err
-	}
+// The context is not used, as no request waits for a measurement.
+func (c *CPULoadCriteria) Metric(_ context.Context) (float64, error) {
 	c.once.Do(c.startSampler)
 	value := math.Float64frombits(c.cached.Load())
 	if math.IsNaN(value) {

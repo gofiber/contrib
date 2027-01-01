@@ -125,6 +125,8 @@ The LoadShed middleware in Fiber offers various configuration options to tailor 
 
 LoadCriteria is an interface in the LoadShed middleware that defines the criteria for determining when to shed load in the system. Different implementations of this interface can use various metrics and algorithms to decide when and how to shed incoming requests to maintain system performance.
 
+`Metric` gets a context that ends with `c.Context()` and has the values of `c.Locals`; do not rely on its type. Set a deadline in front of this middleware, or in `Metric` itself, to limit the calls it makes. If `Metric` returns an error, the request is let through, unless `c.Context()` has ended: then it is rejected.
+
 ### CPULoadCriteria
 
 `CPULoadCriteria` is an implementation of the `LoadCriteria` interface, using CPU load as the metric for determining whether to shed requests.

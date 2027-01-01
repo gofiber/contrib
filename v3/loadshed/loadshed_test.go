@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"math"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -73,6 +75,13 @@ type EmptyGetter struct{}
 func (*EmptyGetter) PercentWithContext(_ context.Context, _ time.Duration, _ bool) ([]float64, error) {
 	return []float64{}, nil
 }
+
+// CriteriaFunc is a custom LoadCriteria that sheds above 50.
+type CriteriaFunc func(ctx context.Context) (float64, error)
+
+func (f CriteriaFunc) Metric(ctx context.Context) (float64, error) { return f(ctx) }
+
+func (CriteriaFunc) ShouldShed(metric float64) bool { return metric > 50 }
 
 func ReturnOK(c fiber.Ctx) error {
 	return c.SendStatus(fiber.StatusOK)
@@ -414,6 +423,76 @@ func Test_Loadshed_CustomOnShedWithJSON(t *testing.T) {
 	assert.Equal(t, "application/json; charset=utf-8", resp.Header.Get("Content-Type"))
 }
 
+func Test_Loadshed_MetricEndsWithRequest(t *testing.T) {
+	// A metric source that does not answer holds a request until the deadline
+	// the application has set. The request is then rejected, not let through.
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		ctx, cancel := context.WithTimeout(c.Context(), 10*time.Millisecond)
+		defer cancel()
+		c.SetContext(ctx)
+		c.Locals("tenant", "a")
+		return c.Next()
+	})
+	var tenant any
+	app.Use(New(Config{Criteria: CriteriaFunc(func(ctx context.Context) (float64, error) {
+		tenant = ctx.Value("tenant")
+		<-ctx.Done()
+		return 0, ctx.Err()
+	})}))
+	app.Get("/", ReturnOK)
+
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/", nil))
+	require.NoError(t, err)
+	assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+	assert.Equal(t, "a", tenant)
+}
+
+func Test_Loadshed_ShutdownThatGaveUp(t *testing.T) {
+	// A shutdown cancels the RequestCtx that Metric gets. One that gave up
+	// waiting leaves it canceled, which must not let every later request through.
+	app := fiber.New()
+	entered, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	app.Get("/slow", func(c fiber.Ctx) error {
+		close(entered)
+		<-c.RequestCtx().Done()
+		close(canceled)
+		<-release
+		return nil
+	})
+	var isRequestCtx bool
+	app.Use(New(Config{Criteria: CriteriaFunc(func(ctx context.Context) (float64, error) {
+		_, isRequestCtx = ctx.(interface{ Path() []byte })
+		return 100, ctx.Err()
+	})}))
+	app.Get("/", ReturnOK)
+	status := func() int {
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/", nil))
+		require.NoError(t, err)
+		return resp.StatusCode
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
+	go func() { _, _ = http.Get("http://" + ln.Addr().String() + "/slow") }()
+	<-entered
+	assert.Equal(t, fiber.StatusServiceUnavailable, status(), "before the shutdown")
+	assert.True(t, isRequestCtx)
+
+	ctx, giveUp := context.WithCancel(context.Background())
+	stopped := make(chan error, 1)
+	go func() { stopped <- app.ShutdownWithContext(ctx) }()
+	<-canceled
+	assert.Equal(t, fiber.StatusOK, status(), "during the shutdown")
+	assert.True(t, isRequestCtx)
+
+	giveUp()
+	require.ErrorIs(t, <-stopped, context.Canceled)
+	assert.Equal(t, fiber.StatusServiceUnavailable, status(), "after the shutdown")
+	close(release)
+}
+
 func Test_Loadshed_TypedNilCriteria(t *testing.T) {
 	// A typed-nil *CPULoadCriteria assigned to the Criteria interface should
 	// be treated as unset, and configWithDefaults should clone the default.
@@ -521,8 +600,8 @@ func Test_CPULoadCriteria_DifferentFailures(t *testing.T) {
 }
 
 func Test_CPULoadCriteria_MetricCancelledContext(t *testing.T) {
-	// Metric() with a cancelled context should fail open (return 0)
-	// but surface the context error for observability.
+	// The CPU usage does not depend on the request, so one whose context has
+	// ended is judged like any other.
 	criteria := &CPULoadCriteria{
 		LowerThreshold: 0.90,
 		UpperThreshold: 0.95,
@@ -530,13 +609,14 @@ func Test_CPULoadCriteria_MetricCancelledContext(t *testing.T) {
 		Getter:         &MockCPUPercentGetter{MockedPercentage: []float64{50.0}},
 	}
 	t.Cleanup(criteria.Stop)
+	waitForSample(t, criteria)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	metric, err := criteria.Metric(ctx)
-	assert.ErrorIs(t, err, context.Canceled)
-	assert.Equal(t, float64(0), metric)
+	assert.NoError(t, err)
+	assert.Equal(t, float64(50), metric)
 }
 
 func Test_DefaultCPUPercentGetter_IOWaitIsNotBusy(t *testing.T) {
