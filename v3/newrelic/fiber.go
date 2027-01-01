@@ -97,6 +97,13 @@ func New(cfg Config) fiber.Handler {
 			return c.Next()
 		}
 
+		// A request refused with a 5xx (the peer reset the connection, an unsupported transfer coding)
+		// tells nothing about the service, so no transaction is started for it.
+		refusal := refusalStatus(c)
+		if refusal >= fiber.StatusInternalServerError {
+			return c.Next()
+		}
+
 		txn := app.StartTransaction(createTransactionName(c))
 		defer txn.End()
 
@@ -119,6 +126,8 @@ func New(cfg Config) fiber.Handler {
 		switch {
 		case timedOut != 0:
 			statusCode = timedOut
+		case refusal != 0:
+			statusCode = refusal
 		case handlerErr != nil:
 			statusCode = cfg.ErrorStatusCodeHandler(c, handlerErr)
 		default:
@@ -133,6 +142,24 @@ func New(cfg Config) fiber.Handler {
 
 		return handlerErr
 	}
+}
+
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refusalStatus returns 0, or the status Fiber gave a request the server refused while reading it.
+// Fiber runs the Use chain for such a request all the same, with the routes skipped, discards the
+// error and the body the chain produced, and sends its own answer with the headers the chain left.
+// Call it before the chain runs: the chain may overwrite the status. Middleware in front may have
+// done so already, which cannot be told, as Fiber keeps the status nowhere else.
+func refusalStatus(c fiber.Ctx) (status int) {
+	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		if key != nil && reflect.TypeOf(key).PkgPath() == replayPackage {
+			status = c.Response().StatusCode()
+		}
+	})
+	return status
 }
 
 // timedOutStatus returns 0, or the status of what fasthttp sends for a request a timeout gave up on.

@@ -20,6 +20,8 @@ When a handler returns an error, the recorded status is the code of the `*fiber.
 
 A request that timed out, as in Fiber's `timeout` middleware, is recorded with the status the client got. `ErrorStatusCodeHandler` is not called for it, as its handler may still be using `c`.
 
+A request the server refused to read, for example because of its `BodyLimit`, is recorded with the status of that refusal. No transaction is started for a refusal with a 5xx, such as a connection that was reset.
+
 An error returned by a handler is noticed with copies of its message, class and attributes, as the agent keeps them until its next harvest and they may come from request values such as `c.Get(...)`. In an `ErrorGroupCallback`, `ErrorInfo.Error` therefore wraps the handler's error; match it with `errors.Is` or `errors.As`.
 
 **Compatible with Fiber v3.**

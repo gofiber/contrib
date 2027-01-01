@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -776,4 +777,23 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 			assert.ErrorIs(t, contextErr, context.DeadlineExceeded, "the handler lost its deadline")
 		})
 	}
+}
+
+// Fiber runs the Use chain for a request it refused to read, drops what that answers and answers the refusal.
+func TestRefusedRequest(t *testing.T) {
+	nrApp, reported := newAgent(t)
+	app := fiber.New(fiber.Config{BodyLimit: 1})
+	app.Use(New(Config{Application: nrApp}), func(c fiber.Ctx) error {
+		return c.SendStatus(http.StatusServiceUnavailable)
+	})
+
+	r := httptest.NewRequest(http.MethodPost, "/", http.NoBody)
+	r.TransferEncoding = []string{"gzip", "chunked"}
+	_, err := app.Test(r)
+	assert.Error(t, err, "Test reports the read error of a refused request")
+	assert.Empty(t, reported.TransactionName, "a 501 tells nothing about the service")
+
+	_, err = app.Test(httptest.NewRequest(http.MethodPost, "/", strings.NewReader("too large")))
+	assert.Error(t, err)
+	assert.Equal(t, "413", reported.GetHttpResponseCode())
 }
