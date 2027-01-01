@@ -14,7 +14,7 @@ Only the headers the New Relic agent itself consumes are forwarded to New Relic 
 
 Transactions are named `{method} {route}`, for example `GET /users/:id`. A request that no route handles (404, 405) is named after its method alone, so clients cannot create new transaction names, and the metrics the agent keeps for each of them, by varying the path. A handler can still rename its transaction with `FromContext(c).SetName(...)`.
 
-A request whose handler calls `c.RestartRouting()` stays in its transaction, and one that `Next` skipped stays skipped. If the app's `ErrorHandler` restarts routing, a second transaction is started, as it runs after the first has ended.
+A request whose handler calls `c.RestartRouting()` stays in its transaction, and one that `Next` skipped stays skipped. If the app's `ErrorHandler` restarts routing, a second transaction is started, as it runs after the first has ended, but not for a request that timed out or that the server refused to read.
 
 The host and the URL of a transaction are reported with the port the client sent, for example `http://example.com:8080/users/1`. The path is `c.Path()`, the one Fiber routes on, so an encoded slash is reported as `%2F` unless `fiber.Config.UnescapePath` is set.
 
