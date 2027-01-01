@@ -11,7 +11,6 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
-	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/open-policy-agent/opa/v1/rego"
 )
 
@@ -172,7 +171,7 @@ func evaluate(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any, m
 	return true, nil
 }
 
-// routerInputs returns input and a copy of it for each other reading of the request, at most four times maxPaths:
+// routerInputs returns input and a copy of it for each other reading of the request, at most six times maxPaths:
 // with every spelling of the path, if input carries c.Path(), with GET for HEAD, which the router answers with GET
 // handlers unless DisableHeadAutoRegister, and with the host and cookies as Fiber reads them. It reports false if the
 // policy cannot judge the path.
@@ -192,9 +191,18 @@ func routerInputs(c fiber.Ctx, input map[string]any, method string, allowAmbiguo
 			inputs = append(inputs, with(in, map[string]any{"method": fiber.MethodGet}))
 		}
 	}
-	if served := servedValues(c, input); len(served) > 0 {
-		for _, in := range inputs {
-			inputs = append(inputs, with(in, served))
+	served := []map[string]any{servedValues(c, input, true)}
+	if !utils.EqualFold(c.Host(), c.Get(fiber.HeaderHost)) {
+		// A trusted proxy has forwarded another host, and the policy may ask for the one in the Host header as well.
+		served = append(served, servedValues(c, input, false))
+	}
+	sent := inputs
+	for _, values := range served {
+		if len(values) == 0 {
+			continue
+		}
+		for _, in := range sent {
+			inputs = append(inputs, with(in, values))
 		}
 	}
 	return inputs, true
@@ -208,21 +216,29 @@ func with(input, values map[string]any) map[string]any {
 }
 
 // servedValues returns the values of input that hold the host or the cookies as they were sent, with the host Domain
-// routes match on and the cookies as handlers read them.
-func servedValues(c fiber.Ctx, input map[string]any) map[string]any {
-	host := utils.CopyString(utilsstrings.ToLower(utils.TrimRight(c.Hostname(), '.')))
-	sent := []any{c.Get(fiber.HeaderHost), c.Host(), c.Hostname()}
+// routes match on and the cookies as handlers read them. Unless hostHeader is set, those of the Host header are left out.
+func servedValues(c fiber.Ctx, input map[string]any, hostHeader bool) map[string]any {
+	host := utils.CopyString(servedHost(c))
+	sent := []any{c.Host(), c.Hostname()}
+	if hostHeader {
+		sent = append(sent, c.Get(fiber.HeaderHost))
+	}
 	served := make(map[string]any)
 	for key, value := range input {
-		if value != "" && value != host && slices.Contains(sent, value) {
+		// A host can have the name of the method.
+		if key != "method" && value != "" && value != host && slices.Contains(sent, value) {
 			served[key] = host
 		}
 	}
 	headers, _ := input["headers"].(map[string]any)
 	for name, value := range headers {
+		value, ok := value.(string)
+		if !ok {
+			continue // as InputCreationMethod made it
+		}
 		read := value
 		switch {
-		case utils.EqualFold(name, fiber.HeaderHost),
+		case hostHeader && utils.EqualFold(name, fiber.HeaderHost),
 			// From any peer: one that is not trusted is routed by Host, whatever X-Forwarded-Host it sends.
 			utils.EqualFold(name, fiber.HeaderXForwardedHost) && c.App().Config().TrustProxy:
 			read = host

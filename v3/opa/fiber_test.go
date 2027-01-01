@@ -401,6 +401,7 @@ func TestOpaRequestPathIsEvaluatedInEverySpelling(t *testing.T) {
 		desc   string
 		config fiber.Config
 		opaque bool // AllowAmbiguousSlashes
+		host   string
 		use    string
 		route  string
 		path   string
@@ -428,6 +429,8 @@ func TestOpaRequestPathIsEvaluatedInEverySpelling(t *testing.T) {
 		{desc: "empty optional param", route: "/files/:dir?/*", path: "/FILES//Plan.txt", want: []string{"/FILES//Plan.txt", "/files//Plan.txt", "/files//plan.txt", "/FILES/Plan.txt", "/files/Plan.txt", "/files/plan.txt"}},
 		{desc: "dots in a name", route: "/export/:name.json", path: "/export/a..b.json", want: []string{"/export/a..b.json"}},
 		{desc: "dot segment as a param", route: "/export/:name.json", path: "/export/...json"},
+		{desc: "dot segment for the domain", host: "acme.example.com", route: "/export/:name", path: "/export/...json"},
+		{desc: "dot segment for another domain only", route: "/export/:name", path: "/export/...json", want: []string{"/export/...json"}},
 		{desc: "dot segment behind a param of one byte", route: "/f/:a:b.txt", path: "/F/x...txt"},
 		{desc: "dot segment behind an escaped slash", route: "/files/*", path: "/files/a/..%2Fb.csv"},
 		{desc: "ambiguous slashes allowed", opaque: true, route: "/p/:id", path: "/p/..%2F1%40a%2F", want: []string{"/p/..%2F1%40a%2F", "/p/..%2f1%40a%2f", "/p/..%2F1@a%2F", "/p/..%2f1@a%2f"}},
@@ -452,9 +455,11 @@ func TestOpaRequestPathIsEvaluatedInEverySpelling(t *testing.T) {
 		if tC.route != "" {
 			app.Get(tC.route, func(ctx fiber.Ctx) error { return ctx.SendStatus(200) })
 		}
+		app.Domain(":tenant.example.com").Get("/export/:name.json", func(ctx fiber.Ctx) error { return ctx.SendStatus(200) })
 
 		r := httptest.NewRequest("GET", "/", nil)
 		r.URL.Opaque = tC.path // sent as it is
+		r.Host = cmp.Or(tC.host, r.Host)
 		resp, err := app.Test(r, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
 
 		assert.NoError(t, err)
@@ -543,6 +548,13 @@ hidden if {
 }
 
 hidden if "www.example.com:8080" in hosts
+
+hidden if {
+	input.headers.Host == "gateway"
+	input.headers["X-Forwarded-Host"] == "www.example.com"
+}
+
+hidden if input.method != upper(input.method)
 `
 	const www, admin = "www.example.com", "admin.example.com"
 	proxied := fiber.Config{TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}}}
@@ -567,6 +579,8 @@ hidden if "www.example.com:8080" in hosts
 		{desc: "no forwarded host", config: proxied, include: []string{"X-Forwarded-Host"}, host: admin, statusCode: 400},
 		{desc: "forwarded host from another peer", config: direct, include: []string{"X-Forwarded-Host"}, host: admin, forwarded: www, statusCode: 400},
 		{desc: "forwarded host without TrustProxy", include: []string{"X-Forwarded-Host"}, host: admin, forwarded: www, statusCode: 200},
+		{desc: "forwarded host next to the proxy's own", config: proxied, include: []string{"Host", "X-Forwarded-Host"}, host: "gateway", forwarded: "WWW.example.com", statusCode: 400},
+		{desc: "host named like the method", include: []string{"Host"}, host: "GET", statusCode: 404},
 		{desc: "input with the header", site: func(c fiber.Ctx) string { return c.Get("Host") }, host: "Admin.example.com:80", statusCode: 400},
 		{desc: "input with c.Host", site: fiber.Ctx.Host, host: admin + ":80", statusCode: 400},
 		{desc: "input with c.Hostname", site: fiber.Ctx.Hostname, host: admin + ".", statusCode: 400},
@@ -584,6 +598,7 @@ hidden if "www.example.com:8080" in hosts
 			IncludeHeaders: tC.include,
 			InputCreationMethod: func(c fiber.Ctx) (map[string]any, error) {
 				input, err := defaultInput(c)
+				input["headers"] = map[string]any{"X-Roles": []any{"reader"}} // IncludeHeaders replaces it
 				if input["site"] = ""; tC.site != nil {
 					input["site"] = tC.site(c)
 				}
