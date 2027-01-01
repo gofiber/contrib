@@ -13,10 +13,15 @@ import (
 	"go.uber.org/zap"
 )
 
+// handlingErrorKey is the key of the user value that marks a request while the logger with this config
+// logs it and is the one to handle its error.
+type handlingErrorKey struct{ cfg *Config }
+
 // New creates a new middleware handler
 func New(config ...Config) fiber.Handler {
 	// Set default config
 	cfg := configDefault(config...)
+	mark := handlingErrorKey{&cfg}
 
 	// Set PID once
 	pid := utils.FormatInt(int64(os.Getpid()))
@@ -35,6 +40,15 @@ func New(config ...Config) fiber.Handler {
 
 	// Return new handler
 	return func(c fiber.Ctx) (err error) {
+		// Routing was restarted. The pass under way logs the request, or skips it, and the error of this chain
+		// goes to whoever restarted it.
+		request := c.RequestCtx()
+		if request.UserValue(mark) != nil {
+			return c.Next()
+		}
+		// Kept by a request that is skipped below: it stays out of the log when it is rerouted.
+		request.SetUserValue(mark, true)
+
 		// Don't execute middleware if Next returns true
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
@@ -68,6 +82,12 @@ func New(config ...Config) fiber.Handler {
 		received := make(map[string]string)
 		copyRequestLine(received, c, cfg.Fields)
 		announced := c.Request().Header.ContentLength()
+		defer func() { // the chain may panic
+			// Not after a timeout, as the handler may still be using the user values.
+			if request.LastTimeoutErrorResponse() == nil {
+				request.SetUserValue(mark, nil)
+			}
+		}()
 
 		// Handle request, store err for logging
 		chainErr := c.Next()
@@ -76,7 +96,12 @@ func New(config ...Config) fiber.Handler {
 		if chainErr != nil {
 			// Resolved per request: c.App() is the app serving this request.
 			if err := c.App().ErrorHandler(c, chainErr); err != nil {
-				_ = c.SendStatus(fiber.StatusInternalServerError)
+				if request.LastTimeoutErrorResponse() != nil {
+					// It restarted a chain that timed out, whose handler may still be using the response.
+					chainErr = err
+				} else {
+					_ = c.SendStatus(fiber.StatusInternalServerError)
+				}
 			}
 		}
 

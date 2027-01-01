@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/gofiber/fiber/v3"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/valyala/fasthttp"
 	"go.uber.org/zap"
@@ -613,6 +614,54 @@ func Test_Logger_MountedErrorHandler(t *testing.T) {
 	assert.Equal(t, "handled by the mounted app", string(body))
 }
 
+// A chain restarted behind the loggers returns its error to whoever restarted it, and each logger writes one entry for
+// the request, or none if it was to skip it. Once they are done, a restart in front of them is logged again.
+func Test_Logger_RestartedRouting(t *testing.T) {
+	for path, tc := range map[string]struct{ handled, entries int }{
+		"/behind":   {handled: 1, entries: 1},
+		"/in-front": {handled: 2, entries: 2},
+		"/skipped":  {handled: 1, entries: 0},
+		"/panics":   {handled: 2, entries: 1}, // recover hands the panic to the error handler, which restarts routing
+	} {
+		t.Run(path, func(t *testing.T) {
+			handled := 0
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				if handled++; handled < 10 { // without a limit, a failure would overflow the stack
+					c.Path("/error")
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			first, firstLogs := setupLogsCapture()
+			second, secondLogs := setupLogsCapture()
+			app.Use(recoverer.New(), func(c fiber.Ctx) error {
+				if c.Path() != "/in-front" {
+					return c.Next()
+				}
+				assert.NoError(t, c.Next())
+				c.Path("/missing")
+				return c.RestartRouting()
+			},
+				New(Config{Logger: first, SkipURIs: []string{"/skipped"}}),
+				New(Config{Logger: second, Next: func(c fiber.Ctx) bool { return c.Path() == "/skipped" }}),
+			)
+			app.Get("/behind", func(c fiber.Ctx) error {
+				c.Path("/missing")
+				err := c.RestartRouting()
+				assert.ErrorIs(t, err, fiber.ErrNotFound)
+				return err
+			})
+			app.Get("/panics", func(fiber.Ctx) error { panic("x") })
+
+			_, err := app.Test(httptest.NewRequest(http.MethodGet, path, nil))
+			assert.NoError(t, err)
+			assert.Equal(t, tc.handled, handled)
+			assert.Equal(t, tc.entries, firstLogs.Len())
+			assert.Equal(t, tc.entries, secondLogs.Len())
+		})
+	}
+}
+
 // go test -race -run Test_Logger_TimedOutHandler
 func Test_Logger_TimedOutHandler(t *testing.T) {
 	logger, logs := setupLogsCapture()
@@ -790,16 +839,22 @@ func Test_Logger_TimedOutHandler_Request(t *testing.T) {
 // A timed-out handler goes on using its request: the entry has what was read before it ran, and no callback gets c.
 func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
 	for name, tc := range map[string]struct {
+		path string // "/missing" gets to the handler by a restart of the error handler
 		// byHand puts the handler in an app run on c.RequestCtx(): timeout.New then abandons that app's Ctx.
 		byHand, underLongerTimeout bool
 	}{
-		"same app":                               {},
-		"app run by hand":                        {byHand: true},
-		"app run by hand under a longer timeout": {byHand: true, underLongerTimeout: true},
+		"same app":                               {path: "/upload"},
+		"restarted chain":                        {path: "/missing"},
+		"app run by hand":                        {path: "/upload", byHand: true},
+		"app run by hand under a longer timeout": {path: "/upload", byHand: true, underLongerTimeout: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			rewritten, answered := make(chan struct{}), make(chan struct{})
+			rewritten, answered, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			// What the handler finds on its request after the client got its answer.
+			var status int
+			var marked bool
 			handler := timeout.New(func(c fiber.Ctx) error {
+				defer close(done)
 				// As a proxy or the reading of a streamed body would.
 				c.Method(fiber.MethodPut)
 				c.Path("/late")
@@ -809,6 +864,12 @@ func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
 				c.Request().Header.SetContentLength(9)
 				close(rewritten)
 				<-answered
+				status = c.Response().StatusCode()
+				c.RequestCtx().VisitUserValuesAll(func(key, value any) {
+					if _, ok := key.(handlingErrorKey); ok {
+						marked = value != nil
+					}
+				})
 				return nil
 			}, timeout.Config{Timeout: 10 * time.Millisecond})
 			if tc.byHand {
@@ -831,7 +892,10 @@ func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
 				mw = timeout.New(mw, timeout.Config{Timeout: time.Minute})
 			}
 
-			app := fiber.New()
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+				c.Path("/upload")
+				return c.RestartRouting()
+			}})
 			app.Use(func(c fiber.Ctx) error {
 				err := c.Next()
 				assert.Equal(t, fiber.ErrServiceUnavailable, err)
@@ -843,15 +907,19 @@ func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
 				return c.Next()
 			}, handler)
 
-			resp, err := app.Test(httptest.NewRequest(http.MethodPost, "/upload?a=1", bytes.NewReader([]byte("body"))))
+			resp, err := app.Test(httptest.NewRequest(http.MethodPost, tc.path+"?a=1", bytes.NewReader([]byte("body"))))
 			close(answered)
+			<-done
 			assert.NoError(t, err)
 			assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+			assert.Equal(t, fiber.StatusOK, status, "the handler's response was written to")
+			assert.True(t, marked, "the handler's locals were written to")
+			assert.Equal(t, 1, logs.Len())
 			assert.Equal(t, map[string]any{
 				"status":        int64(fiber.StatusServiceUnavailable),
 				"method":        fiber.MethodPost,
-				"path":          "/upload",
-				"url":           "/upload?a=1",
+				"path":          tc.path,
+				"url":           tc.path + "?a=1",
 				"host":          "example.com",
 				"protocol":      "HTTP/1.1",
 				"bytesReceived": int64(len("body")),
