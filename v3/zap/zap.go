@@ -48,11 +48,12 @@ func New(config ...Config) fiber.Handler {
 		if request.UserValue(mark) != nil {
 			return c.Next()
 		}
+		skip := cfg.Next != nil && cfg.Next(c) // it may panic, so there is no mark yet
 		// Kept by a request that is skipped below: it stays out of the log when it is rerouted.
 		request.SetUserValue(mark, true)
 
 		// Don't execute middleware if Next returns true
-		if cfg.Next != nil && cfg.Next(c) {
+		if skip {
 			return c.Next()
 		}
 

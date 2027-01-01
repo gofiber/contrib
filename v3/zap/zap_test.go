@@ -715,10 +715,11 @@ func Test_Logger_MountedErrorHandler(t *testing.T) {
 // the request, or none if it was to skip it. Once they are done, a restart in front of them is logged again.
 func Test_Logger_RestartedRouting(t *testing.T) {
 	for path, tc := range map[string]struct{ handled, entries int }{
-		"/behind":   {handled: 1, entries: 1},
-		"/in-front": {handled: 2, entries: 2},
-		"/skipped":  {handled: 1, entries: 0},
-		"/panics":   {handled: 2, entries: 1}, // recover hands the panic to the error handler, which restarts routing
+		"/behind":      {handled: 1, entries: 1},
+		"/in-front":    {handled: 2, entries: 2},
+		"/skipped":     {handled: 1, entries: 0},
+		"/panics":      {handled: 2, entries: 1}, // recover hands the panic to the error handler, which restarts routing
+		"/next-panics": {handled: 2, entries: 1},
 	} {
 		t.Run(path, func(t *testing.T) {
 			handled := 0
@@ -740,7 +741,12 @@ func Test_Logger_RestartedRouting(t *testing.T) {
 				return c.RestartRouting()
 			},
 				New(Config{Logger: first, SkipURIs: []string{"/skipped"}}),
-				New(Config{Logger: second, Next: func(c fiber.Ctx) bool { return c.Path() == "/skipped" }}),
+				New(Config{Logger: second, Next: func(c fiber.Ctx) bool {
+					if c.Path() == "/next-panics" {
+						panic("x")
+					}
+					return c.Path() == "/skipped"
+				}}),
 			)
 			app.Get("/behind", func(c fiber.Ctx) error {
 				c.Path("/missing")
