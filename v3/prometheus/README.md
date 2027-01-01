@@ -116,10 +116,9 @@ func main() {
 }
 ```
 
-Register the middleware before the routes you want instrumented, and mount it
-only once — mounting the same handler twice double-counts every request that
-reaches both instances. Scrapes are the exception: the first invocation answers
-them without calling `ctx.Next()`, so they never reach the second.
+Register the middleware before the routes you want instrumented. A request that
+passes the same handler twice, for instance in an app and in one mounted on it,
+is recorded once.
 
 ## Metrics
 
@@ -209,13 +208,14 @@ A request answered entirely by `app.Use` handlers counts as unmatched too:
 route, so nothing is recorded for it by default.
 
 One case is attributed to the wrong pattern. If the matched handler delegates
-onwards with `c.Next()` and a trailing `app.Use` middleware runs last, Fiber has
-already replaced the route on the context with that middleware's mount path by
-the time this middleware regains control, so the request is recorded under that
-mount path — usually `/`. The endpoint pattern is unrecoverable at that point,
-and Fiber exposes no way to tell a `use` route from any other, so the case
-cannot be detected either. Avoid falling through from a route handler into a
-trailing `app.Use` if you need exact route labels.
+onwards with `c.Next()` and a trailing `app.Use` middleware runs last, or if it
+restarts routing to a path without a route, Fiber has already replaced the route
+on the context with a middleware's mount path by the time this middleware
+regains control, so the request is recorded under that mount path — usually `/`.
+The endpoint pattern is unrecoverable at that point, and Fiber exposes no way to
+tell a `use` route from any other, so the case cannot be detected either. Avoid
+falling through from a route handler into a trailing `app.Use` if you need exact
+route labels.
 
 ### Dropping metrics you do not need
 
@@ -438,6 +438,10 @@ That applies only to requests it records. When the middleware stands aside —
 `Next` returns true, every metric family is disabled, or the route matched a
 `SkipURIs` pattern — there is no status code to be gained, so the error is
 returned unchanged and surfaces where it would without the middleware mounted.
+
+A request is recorded once, also when the error handler or a handler after this
+middleware calls `c.RestartRouting()`. One that `Next` or `SkipURIs` excluded
+stays excluded.
 
 A request answered by Fiber's `timeout` middleware is recorded with the status the
 client receives (`503` by default since Fiber v3.6.0, or whatever `OnTimeout`

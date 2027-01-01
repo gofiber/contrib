@@ -3,6 +3,7 @@
 package prometheus
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"hash/maphash"
@@ -817,6 +818,8 @@ func differentSource(a, b reflect.Value) bool {
 // the requested path.
 func (m *middleware) handle(ctx fiber.Ctx) error {
 	if m.next != nil && m.skipRequested(ctx) {
+		// Marked as well, so that a restart of routing does not bring the request back.
+		ctx.RequestCtx().SetUserValue(handlingErrorKey{m}, handlingErrorFor{ctx.App()})
 		return ctx.Next()
 	}
 
@@ -861,9 +864,35 @@ func (m *middleware) serveMetrics(ctx fiber.Ctx) error {
 	return m.metricsHandler(ctx)
 }
 
+// handlingErrorKey is the key of the user value that marks a request while m records it and is
+// the one to handle its error.
+type handlingErrorKey struct{ m *middleware }
+
+// handlingErrorFor is the value of that mark, the app m does this for: an app that a handler runs
+// on ctx.RequestCtx() may share m, and matches a route of its own. It wraps the app because
+// fasthttp closes a user value that has a Close method.
+type handlingErrorFor struct{ app *fiber.App }
+
 // instrument wraps the downstream handler, recording duration, request/response
 // sizes, in-flight counts, and status code metrics for the matched route.
 func (m *middleware) instrument(ctx fiber.Ctx) error {
+	// Routing was restarted. The pass under way records the request, and the error of this
+	// chain goes to whoever restarted it.
+	request, mark := ctx.RequestCtx(), handlingErrorFor{ctx.App()}
+	outer := request.UserValue(handlingErrorKey{m})
+	if outer == mark {
+		return ctx.Next()
+	}
+	request.SetUserValue(handlingErrorKey{m}, mark)
+	excluded := false
+	defer func() { // the chain may panic
+		// The mark stays on a request SkipURIs excludes, or a restart would bring it back, and on
+		// one that timed out, whose handler may still be using the user values.
+		if !excluded && timedOutResponse(ctx) == nil {
+			request.SetUserValue(handlingErrorKey{m}, outer)
+		}
+	}()
+
 	method := ctx.Method()
 
 	if m.requestInFlight != nil {
@@ -898,7 +927,7 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 		received, receivedKnown = receivedBodySize(ctx)
 	}
 
-	chainErr := ctx.Next()
+	err := ctx.Next()
 
 	// Read here, not at the observation below: everything between is this middleware's
 	// own bookkeeping, and charging it to the request would put instrumentation
@@ -912,7 +941,9 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	if !ok {
 		// Nothing will be recorded, so there is no status code to buy by taking over the
 		// error handler - and the two paths above that also stand aside return it too.
-		return chainErr
+		// A request without a route is not excluded: a restart may find it one.
+		excluded = matched
+		return err
 	}
 	if !matched {
 		chainTime -= upstream
@@ -921,12 +952,14 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	// Fiber runs the application error handler only after the chain unwinds, so the
 	// response is still empty here. Running it now - as Fiber's logger does - makes
 	// the status and size below the ones the client sees; its cost is the client's.
-	if chainErr != nil {
+	if err != nil && timedOutResponse(ctx) == nil {
 		var errorHandlerStart time.Duration
 		if m.requestDuration != nil {
 			errorHandlerStart = time.Since(start)
 		}
-		if err := ctx.App().ErrorHandler(ctx, chainErr); err != nil {
+		err = ctx.App().ErrorHandler(ctx, err)
+		// The chain it restarted may have timed out: then the response is in use there.
+		if err != nil && timedOutResponse(ctx) == nil {
 			_ = ctx.SendStatus(fiber.StatusInternalServerError) //nolint:errcheck // mirrors Fiber's own fallback
 		}
 		if m.requestDuration != nil {
@@ -944,12 +977,10 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	var result error
 	timedOut := timedOutResponse(ctx)
 	if timedOut != nil {
+		resp = timedOut
 		// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
-		resp, result = timedOut, chainErr
-		if result == nil {
-			// It was in an app run on ctx.RequestCtx(), which answers its own errors.
-			result = fiber.NewError(resp.StatusCode())
-		}
+		// An app run on ctx.RequestCtx() answers its own errors, and the error handler may keep that of a restart.
+		result = cmp.Or[error](err, fiber.NewError(resp.StatusCode()))
 	}
 
 	status := resp.StatusCode()
@@ -1379,6 +1410,7 @@ func (m *middleware) skipped(routePath string) bool {
 // Owning both filters is what keeps the two namespaces apart: SkipURIs holds route
 // patterns and never reaches the unmatched label, which is a value.
 func (m *middleware) pathLabel(ctx fiber.Ctx) (label string, matched, record bool) {
+	// A handler that timed out may still be routing: at worst, this is the route it moved on to.
 	if ctx.Matched() {
 		// A registered route always carries a handler. DefaultCtx substitutes a synthetic
 		// Route holding the raw path, and a custom Ctx may return nil - taking either at

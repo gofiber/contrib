@@ -2056,6 +2056,83 @@ func TestErrorHandlerFailureFallsBackTo500(t *testing.T) {
 	}
 }
 
+// TestRestartedRouting covers c.RestartRouting. The pass under way records the request, and the
+// restarted chain's error goes to the caller, or a cache in between would store the error page.
+func TestRestartedRouting(t *testing.T) {
+	const teapot, forbidden = `",status_code="418"} 1`, `path="/error",status_code="403"} 1`
+	for target, tc := range map[string]struct {
+		handled  int // calls of the error handler, which restarts routing to /error
+		recorded []string
+	}{
+		"/teapot":   {1, []string{`path="/teapot` + teapot}},
+		"/redirect": {1, []string{`path="/teapot` + teapot}},
+		"/skipped":  {1, nil},
+		"/next":     {1, nil},
+		"/missing":  {2, []string{forbidden}}, // not recorded before the restart
+		"/panics":   {2, []string{forbidden}}, // nor is this one
+		"/in-front": {2, []string{`path="/in-front` + teapot, forbidden}},
+		// No restart: an app run by hand, which shares the handler and has routes of its own.
+		"/inner": {1, []string{`path="/inner` + teapot, `path="/:page` + teapot}},
+	} {
+		t.Run(target, func(t *testing.T) {
+			handled := 0
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				if handled++; handled < 10 { // without a limit, a failure would overflow the stack
+					c.Path("/error")
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			handler := New(Config{
+				SkipURIs: []string{"/skipped"},
+				Next:     func(c fiber.Ctx) bool { return c.Path() == "/next" },
+			})
+			app.Use(recoverer.New(), func(c fiber.Ctx) error {
+				restarts := c.Path() == "/in-front"
+				if err := c.Next(); err != nil || !restarts {
+					return err
+				}
+				c.Path("/error")
+				return c.RestartRouting()
+			}, handler)
+			fails := func(fiber.Ctx) error { return fiber.ErrTeapot }
+			for _, path := range []string{"/teapot", "/skipped", "/next", "/in-front"} {
+				app.Get(path, fails)
+			}
+			app.Get("/error", func(fiber.Ctx) error { return fiber.ErrForbidden })
+			app.Get("/panics", func(fiber.Ctx) error { panic("boom") })
+			app.Get("/redirect", func(c fiber.Ctx) error {
+				c.Path("/teapot")
+				err := c.RestartRouting()
+				if err == nil {
+					t.Error("expected the restarted chain's error")
+				}
+				return err
+			})
+			inner := fiber.New(app.Config())
+			inner.Use(handler)
+			inner.Get("/:page", fails)
+			app.Get("/inner", func(c fiber.Ctx) error {
+				inner.Handler()(c.RequestCtx())
+				return nil
+			})
+
+			get(t, app, target)
+			if handled != tc.handled {
+				t.Fatalf("expected %d calls of the error handler, got %d", tc.handled, handled)
+			}
+			metrics := getMetrics(t, app, "")
+			recorded := strings.Count(metrics, "\nhttp_requests_total{") == len(tc.recorded)
+			for _, want := range tc.recorded {
+				recorded = recorded && strings.Contains(metrics, `http_requests_total{method="GET",`+want)
+			}
+			if !recorded {
+				t.Fatalf("expected only %q, got %q", tc.recorded, metrics)
+			}
+		})
+	}
+}
+
 // TestUnknownResponseSizeIsNotObserved covers a streamed response of unannounced
 // length. Observing zero would leave a file-serving or SSE app reporting a median
 // response size of nothing, so it is left out while the request still counts.
@@ -4837,16 +4914,31 @@ func TestFiberTimeoutLeavesTheRequestToItsHandler(t *testing.T) {
 // even a header lookup writes to it. In an app run by hand, timeout.New abandons only the
 // Ctx of that app.
 func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
-	for name, byHand := range map[string]bool{"same app": false, "app run by hand": true} {
+	for name, tc := range map[string]struct {
+		target   string // "/fails" gets to the handler by a restart of the error handler
+		keepsErr bool   // which may keep the error of that chain
+		byHand   bool
+	}{
+		"same app":                    {target: "/slow"},
+		"restarted chain":             {target: "/fails"},
+		"restarted chain, error kept": {target: "/fails", keepsErr: true},
+		"app run by hand":             {target: "/slow", byHand: true},
+	} {
 		t.Run(name, func(t *testing.T) {
-			release := make(chan struct{})
-			t.Cleanup(func() { close(release) })
+			m := newMiddleware(Config{DynamicLabels: map[string]func(fiber.Ctx) string{
+				"tenant": func(fiber.Ctx) string { return "called" },
+			}})
+			var status int
+			var mark any
+			answered, done := make(chan struct{}), make(chan struct{})
 			handler := timeout.New(func(c fiber.Ctx) error {
+				defer close(done)
 				c.Status(fiber.StatusOK)
-				<-release
+				<-answered
+				status, mark = c.Response().StatusCode(), c.Locals(handlingErrorKey{m})
 				return nil
 			}, timeout.Config{Timeout: 10 * time.Millisecond})
-			if byHand {
+			if tc.byHand {
 				inner := fiber.New()
 				inner.Get("/slow", handler)
 				handler = func(c fiber.Ctx) error {
@@ -4855,7 +4947,13 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 				}
 			}
 
-			app := fiber.New()
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+				c.Path("/slow")
+				if err := c.RestartRouting(); !tc.keepsErr {
+					return err
+				}
+				return nil
+			}})
 			var returned *fiber.Error
 			var abandoned bool
 			app.Use(func(c fiber.Ctx) error {
@@ -4863,16 +4961,20 @@ func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
 				errors.As(err, &returned)
 				abandoned = c.IsAbandoned()
 				return err
-			}, New(Config{DynamicLabels: map[string]func(fiber.Ctx) string{
-				"tenant": func(fiber.Ctx) string { return "called" },
-			}}))
+			}, m.handle)
 			app.Get("/slow", handler)
+			app.Get("/fails", func(fiber.Ctx) error { return fiber.ErrTeapot })
 
-			get(t, app, "/slow")
+			get(t, app, tc.target)
 			if returned == nil || returned.Code != fiber.StatusServiceUnavailable || !abandoned {
 				t.Fatalf("expected middleware in front to see the timeout, got error %v, abandoned %v", returned, abandoned)
 			}
-			want := `http_requests_total{method="GET",path="/slow",status_code="503",tenant=""} 1`
+			close(answered)
+			<-done
+			if status != fiber.StatusOK || mark == nil {
+				t.Fatalf("expected the request not to be written to, got status %d and mark %v", status, mark)
+			}
+			want := `http_requests_total{method="GET",path="` + tc.target + `",status_code="503",tenant=""} 1`
 			if metrics := getMetrics(t, app, ""); !strings.Contains(metrics, want) {
 				t.Fatalf("expected %s, got %q", want, metrics)
 			}
