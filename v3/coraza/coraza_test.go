@@ -3,12 +3,14 @@ package coraza
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	corazawaf "github.com/corazawaf/coraza/v3"
 	"github.com/corazawaf/coraza/v3/debuglog"
 	"github.com/corazawaf/coraza/v3/types"
 	"github.com/gofiber/fiber/v3"
@@ -375,12 +378,11 @@ SecRule ARGS|REQUEST_BODY "@contains attack" "id:1002,phase:2,deny,status:403,ms
 	// Long enough to be compressed rather than stored, which would leave it readable.
 	deniedBody := []byte("pad=" + strings.Repeat("a", 256) + "&payload=attack")
 	for encoding, body := range map[string][]byte{
-		"gzip":          fasthttp.AppendGzipBytes(nil, deniedBody),
-		"x-gzip":        fasthttp.AppendGzipBytes(nil, deniedBody),
-		"deflate":       fasthttp.AppendDeflateBytes(nil, deniedBody),
-		"br":            fasthttp.AppendBrotliBytes(nil, deniedBody),
-		"zstd":          fasthttp.AppendZstdBytes(nil, deniedBody),
-		"deflate, GZIP": fasthttp.AppendGzipBytes(nil, fasthttp.AppendDeflateBytes(nil, deniedBody)),
+		"GZIP, identity": fasthttp.AppendGzipBytes(nil, deniedBody),
+		"x-gzip":         fasthttp.AppendGzipBytes(nil, deniedBody),
+		"deflate":        fasthttp.AppendDeflateBytes(nil, deniedBody),
+		"br":             fasthttp.AppendBrotliBytes(nil, deniedBody),
+		"zstd":           fasthttp.AppendZstdBytes(nil, deniedBody),
 	} {
 		if status, got := send(body, fiber.MIMEApplicationForm, encoding); status != http.StatusForbidden {
 			t.Fatalf("%s: expected status 403 for an encoded body the rule denies, got %d with body %q", encoding, status, got)
@@ -427,22 +429,54 @@ SecRule ARGS|REQUEST_BODY "@contains attack" "id:1002,phase:2,deny,status:403,ms
 		}
 	}
 
-	stacked := deniedBody
-	for layers := 1; layers <= maxContentCodings+1; layers++ {
-		stacked = fasthttp.AppendGzipBytes(nil, stacked)
-		want := http.StatusForbidden
-		if layers > maxContentCodings {
-			want = http.StatusUnsupportedMediaType
-		}
-		encoding := strings.TrimSuffix(strings.Repeat("gzip,", layers), ",")
-		if status, got := send(stacked, fiber.MIMEApplicationForm, encoding); status != want {
-			t.Fatalf("%d codings: expected status %d, got %d with body %q", layers, want, status, got)
-		}
+	stacked := fasthttp.AppendGzipBytes(nil, fasthttp.AppendGzipBytes(nil, []byte("payload=clean")))
+	if status, got := send(stacked, fiber.MIMEApplicationForm, "gzip, gzip"); status != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected status 415 for two codings, got %d with body %q", status, got)
 	}
 
 	oversized := fasthttp.AppendGzipBytes(nil, bytes.Repeat([]byte("a"), 8192))
 	if status, got := send(oversized, fiber.MIMEApplicationForm, "gzip"); status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected status 413 for a body decoding beyond BodyLimit, got %d with body %q", status, got)
+	}
+}
+
+func TestEngineMiddlewareLeavesADecodedFormToItsReader(t *testing.T) {
+	engine, err := newTestEngineWithRules(t, `SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_HEADERS:Content-Type "@rx [+]json" "id:1000,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule ARGS:role "@streq admin" "id:1001,phase:2,deny,status:403"`)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		_ = c.Request().PostArgs() // parses the body while it is still encoded
+		return c.Next()
+	})
+	app.Use(engine.Middleware())
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("role=" + c.FormValue("role")) })
+
+	for _, tc := range []struct {
+		contentType, body, want string
+		status                  int
+	}{
+		{fiber.MIMEApplicationForm, "role=admin", defaultBlockMessage, http.StatusForbidden},
+		// The rules read JSON, so no handler may read a form.
+		{fiber.MIMEApplicationForm + "+json", `"&role=admin&"`, "role=", http.StatusOK},
+		{fiber.MIMEApplicationForm + "+json", `"` + strings.Repeat("&", maxDecodedFormArgs) + `"`, "role=", http.StatusOK},
+		{"Application/X-WWW-Form-Urlencoded ; charset=utf-8", "role=user", "role=user", http.StatusOK},
+		{fiber.MIMEApplicationForm, "role=user" + strings.Repeat("&a", maxDecodedFormArgs-1) + "&", "role=user", http.StatusOK},
+		{fiber.MIMEApplicationForm, "role=user" + strings.Repeat("&a", maxDecodedFormArgs), "Failed to decode request body", http.StatusRequestEntityTooLarge},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(fasthttp.AppendGzipBytes(nil, []byte(tc.body))))
+		req.Header.Set(fiber.HeaderContentType, tc.contentType)
+		req.Header.Set(fiber.HeaderContentEncoding, "gzip")
+		resp := performRequest(t, app, req)
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.status || string(got) != tc.want {
+			t.Fatalf("%s, %d bytes: expected %d %q, got %d %q", tc.contentType, len(tc.body), tc.status, tc.want, resp.StatusCode, got)
+		}
 	}
 }
 
@@ -671,6 +705,165 @@ func TestEngineMiddlewareAnswersMalformedRequestWithBadRequest(t *testing.T) {
 	}
 }
 
+func TestEngineMiddlewareInspectsARequestAsFiberServesIt(t *testing.T) {
+	engine, err := newTestEngineWithRules(t, `SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_HEADERS:Content-Type "@rx ^application/json" "id:900,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule REQUEST_HEADERS:Content-Type "@rx ^application/[a-z.]+[+]json" "id:901,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule REQUEST_HEADERS:Content-Type "@rx ^(?:application|text)/xml" "id:902,phase:1,pass,nolog,ctl:requestBodyProcessor=XML"
+SecRule REQUEST_FILENAME "@beginsWith /hooks" "id:903,phase:1,t:normalizePathWin,pass,nolog,ctl:ruleRemoveById=1005"
+SecRule REQUEST_FILENAME "@within /admin /" "id:1001,phase:1,deny,status:403"
+SecRule REQUEST_METHOD "@streq GET" "id:1002,phase:1,deny,status:403,chain"
+SecRule REQUEST_URI_RAW "@within /purge /p%3Bq" ""
+SecRule REQUEST_FILENAME "@rx ^/orgs/[^/]+/export$" "id:1003,phase:1,deny,status:403"
+SecRule SERVER_NAME "@streq admin.example.com" "id:1004,phase:1,deny,status:403"
+SecRule ARGS|XML:/* "@contains <b>" "id:1005,phase:2,deny,status:403"
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:1006,phase:2,deny,status:400"
+SecRule REQUEST_HEADERS:Content-Type "@rx ^$" "id:1007,phase:1,deny,status:400"
+SecRule REQUEST_FILENAME "@beginsWith /team/" "id:1008,phase:1,deny,status:403"
+SecRule REQUEST_METHOD "@streq HEAD" "id:1009,phase:1,deny,status:403,chain"
+SecRule REQUEST_FILENAME "@streq /status" ""
+SecRule REQUEST_FILENAME "!@rx ^[/A-Za-z0-9é .;\x5c]*$" "id:1010,phase:1,deny,status:400"
+SecRule REQUEST_FILENAME "@streq /raw" "id:1011,phase:1,pass,nolog,ctl:requestBodyAccess=Off"`)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+	waf := &countingWAF{WAF: engine.waf}
+	engine.waf, engine.state = waf, newRuntimeState(waf)
+	engine.setWAFOptionsStateLocked(waf)
+
+	const (
+		form      = fiber.MIMEApplicationForm
+		jsonBody  = `{"text":"\u003cb>"}`
+		xmlBody   = `<c><text>&lt;b></text></c>`
+		multipart = "--A\r\nContent-Disposition: form-data; name=\"up\"; filename=\"a.txt\"\r\n\r\nhi\r\n--A--\r\n"
+	)
+	for _, tc := range []struct {
+		method, target, host, forwarded, contentType, encoding, body string
+		config                                                       fiber.Config
+		want, transactions                                           int
+	}{
+		{method: "GET", target: "/admin", want: 403, transactions: 1},
+		{method: "GET", target: "/ADMIN", want: 403, transactions: 2},
+		{method: "GET", target: "/Admin//", want: 403, transactions: 2},
+		{method: "GET", target: "//", want: 403, transactions: 2},
+		{method: "GET", target: "/.//", want: 403, transactions: 2},
+		{method: "GET", target: "/%41dmin", want: 403, transactions: 2},
+		{method: "GET", target: "/TEAM%2Fx", config: fiber.Config{UnescapePath: true}, want: 403, transactions: 2},
+		{method: "GET", target: "/x/%2e%2e/admin", want: 403, transactions: 1}, // without the dot segments from the start
+		{method: "GET", target: "/x%2F..%2Fadmin", config: fiber.Config{UnescapePath: true}, want: 403, transactions: 1},
+		{method: "GET", target: "/admin%2F", config: fiber.Config{UnescapePath: true}, want: 403, transactions: 2},
+		{method: "GET", target: "/admin/", config: fiber.Config{StrictRouting: true}, want: 403, transactions: 2},
+		{method: "GET", target: "/TEAM/", config: fiber.Config{StrictRouting: true}, want: 403, transactions: 3},
+		{method: "GET", target: "/ADMIN", config: fiber.Config{CaseSensitive: true}, want: 200, transactions: 1},
+		{method: "HEAD", target: "/purge", want: 403, transactions: 2},
+		{method: "HEAD", target: "/p%3Bq", want: 403, transactions: 2},
+		{method: "HEAD", target: "/purge", config: fiber.Config{DisableHeadAutoRegister: true}, want: 200, transactions: 1},
+		{method: "HEAD", target: "/status/", want: 403, transactions: 2},
+		{method: "HEAD", target: "/X/", want: 200, transactions: 3},
+		{method: "GET", target: "/orgs/a%2Fb/export", want: 403, transactions: 2},
+		{method: "GET", target: "/a%2Fb", want: 200, transactions: 2},
+		{method: "GET", target: "/posts/1/..%5C..%5Chooks?text=%3Cb%3E", want: 403, transactions: 2},
+		{method: "GET", target: "/caf%C3%A9%20x", want: 200, transactions: 1},
+		{method: "GET", target: "/X", want: 200, transactions: 2},
+
+		{method: "GET", target: "/x", host: "Example.com.:8080", want: 200, transactions: 1},
+		{method: "GET", target: "/x", host: "admin.example.com..", want: 403, transactions: 2},
+		{method: "GET", target: "/x", host: "example.com", forwarded: "Admin.example.com.", want: 403, transactions: 2},
+		{method: "GET", target: "/x", host: "admin.example.com", forwarded: "example.com", want: 403, transactions: 1},
+
+		{method: "POST", target: "/x", contentType: form, body: "text=hi", want: 200, transactions: 1},
+		{method: "POST", target: "/X/", contentType: form, body: "text=hi", want: 200, transactions: 2},
+		{method: "POST", target: "/X/", contentType: "application/a,b+json", encoding: "gzip", body: jsonBody, want: 403, transactions: 2},
+		{method: "POST", target: "/x", contentType: "application/vnd.api+json", body: `{"text":"hi"}`, want: 200, transactions: 1},
+		{method: "POST", target: "/x", contentType: "application/a,b+json", body: jsonBody, want: 403, transactions: 2},
+		{method: "POST", target: "/x", contentType: "application/problem+xml", body: xmlBody, want: 403, transactions: 2},
+		{method: "POST", target: "/x", contentType: "application/json+xml", body: `"` + xmlBody + `"`, want: 403, transactions: 2},
+		{method: "POST", target: "/x", contentType: "multipart/form-data; boundary=A", body: multipart, want: 200, transactions: 1},
+		{method: "POST", target: "/raw", contentType: "multipart/form-data; boundary=A", body: multipart, want: 200, transactions: 1},
+		{method: "POST", target: "/x", contentType: "multipart/form-data; xBOUNDARY=B; boundary=A", body: multipart, want: 400, transactions: 2},
+	} {
+		tc.config.TrustProxy, tc.config.TrustProxyConfig.Proxies = true, []string{"0.0.0.0"}
+		app := fiber.New(tc.config)
+		app.Use(engine.Middleware())
+		app.Use(func(c fiber.Ctx) error { return c.SendStatus(http.StatusOK) })
+
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(tc.method)
+		ctx.Request.SetRequestURI(tc.target)
+		ctx.Request.Header.SetHost(cmp.Or(tc.host, "example.com"))
+		ctx.Request.Header.Set(fiber.HeaderXForwardedHost, tc.forwarded)
+		ctx.Request.Header.SetContentType(tc.contentType)
+		ctx.Request.SetBodyString(tc.body)
+		if tc.encoding == "gzip" {
+			ctx.Request.Header.Set(fiber.HeaderContentEncoding, tc.encoding)
+			ctx.Request.SetBody(fasthttp.AppendGzipBytes(nil, []byte(tc.body)))
+		}
+		waf.transactions = 0
+		app.Handler()(&ctx)
+		if got := ctx.Response.StatusCode(); got != tc.want || waf.transactions != tc.transactions {
+			t.Errorf("%s %s%s (forwarded %q, type %q): expected status %d from %d transactions, got %d from %d",
+				tc.method, tc.host, tc.target, tc.forwarded, tc.contentType, tc.want, tc.transactions, got, waf.transactions)
+		}
+	}
+}
+
+func TestEngineMiddlewareInspectsQuotedCookiesAsHandlersReadThem(t *testing.T) {
+	engine, err := newTestEngineWithRules(t, `SecRuleEngine On
+SecRule REQUEST_COOKIES:plan "@rx ^\s*trial" "id:1001,phase:1,deny,status:403"
+SecRule &REQUEST_COOKIES "@gt 2" "id:1002,phase:1,deny,status:400"`)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+	app := fiber.New()
+	app.Use(engine.Middleware())
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.Cookies("plan")) })
+
+	for cookie, want := range map[string]int{
+		`plan=trial`:                   http.StatusForbidden,
+		`a=1; plan="trial"`:            http.StatusForbidden,
+		`plan="trial "; b="2"`:         http.StatusForbidden,
+		`plan=basic; plan=" trial"`:    http.StatusForbidden,
+		`plan=" basic"; prefs={"a":1}`: http.StatusOK,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set(fiber.HeaderCookie, cookie)
+		resp := performRequest(t, app, req)
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("%s: expected status %d, got %d with body %q", cookie, want, resp.StatusCode, got)
+		}
+	}
+}
+
+func TestEngineMiddlewareSetsServerAddrAndPort(t *testing.T) {
+	engine, err := newTestEngineWithRules(t, `SecRuleEngine On
+SecRule SERVER_ADDR "@ipMatch fe80::1" "id:1001,phase:1,deny,status:403,chain"
+SecRule SERVER_PORT "@eq 8443" ""`)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+	app := newInstanceApp(engine, MiddlewareConfig{})
+
+	for _, tc := range []struct {
+		local net.Addr
+		want  int
+	}{
+		{&net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 8443, Zone: "eth0"}, http.StatusForbidden},
+		{&net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 8444}, http.StatusOK},
+		{&net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, http.StatusOK},
+	} {
+		var ctx fasthttp.RequestCtx
+		ctx.Init2(localConn{addr: tc.local}, nil, false)
+		ctx.Request.SetRequestURI("/")
+		app.Handler()(&ctx)
+		if got := ctx.Response.StatusCode(); got != tc.want {
+			t.Fatalf("%v: expected status %d, got %d", tc.local, tc.want, got)
+		}
+	}
+}
+
 func TestEngineMiddlewareInspectsTheMultipartFormHandlersRead(t *testing.T) {
 	uploadRules := `SecRuleEngine On
 SecRequestBodyAccess On
@@ -767,7 +960,10 @@ func TestEngineMiddlewareRefusesMultipartFormsHandlersCouldReadDifferently(t *te
 SecRequestBodyAccess On
 SecRule ARGS_POST "@contains ../" "id:1001,phase:2,deny,status:403"
 SecRule ARGS_NAMES "@rx [\r\n]" "id:1002,phase:2,deny,status:403"
-SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"`
+SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"
+SecRule FILES "@streq .env" "id:1004,phase:2,deny,status:403"
+SecRule MULTIPART_FILENAME "@streq .netrc" "id:1005,phase:2,deny,status:403"
+SecRule &FILES "@gt 1" "id:1006,phase:2,deny,status:403"`
 
 	engine, err := newTestEngineWithRules(t, uploadRules)
 	if err != nil {
@@ -831,6 +1027,9 @@ SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"`
 	// The writer doubles each backslash, so this 8 MB header grows past the 10 MB a part header may have.
 	grownName := withPart(`Content-Disposition: form-data; name="` + strings.Repeat(`\a`, 4<<20) + `"`)
 	shortenedFilename := named + "--A\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shell.php/\"\r\n\r\n<?php ?>\r\n--A--\r\n"
+	file := func(header string) string {
+		return named + "--A\r\nContent-Disposition: form-data; name=\"folder\"; " + header + "\r\n\r\npictures\r\n--A--\r\n"
+	}
 
 	for _, tc := range []struct {
 		name, contentType, body string
@@ -851,6 +1050,14 @@ SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"`
 		{"field name the writer grows past the header limit", "multipart/form-data; boundary=A", grownName, false, http.StatusBadRequest},
 		{"filename handlers read shortened", "multipart/form-data; boundary=A", shortenedFilename, false, http.StatusBadRequest},
 		{"pre-parsed filename handlers read shortened", "multipart/form-data; boundary=A", shortenedFilename, true, http.StatusBadRequest},
+		{"denied filename behind a directory", "multipart/form-data; boundary=A", file(`filename="dir/.env"`), false, http.StatusForbidden},
+		{"denied MULTIPART_FILENAME behind a directory", "multipart/form-data; boundary=A", file(`filename="a.txt"; filename*=utf-8''dir%2F.netrc`), true, http.StatusForbidden},
+		{"filename* without filename", "multipart/form-data; boundary=A", file("filename*=utf-8''shell.php"), false, http.StatusForbidden},
+		{"filename* next to a file of that name", "multipart/form-data; boundary=A", strings.Replace(file(`filename="cat.png"`), "--A--", "--A\r\nContent-Disposition: form-data; name=\"folder\"; filename*=utf-8''cat.png\r\n\r\nx\r\n--A--", 1), false, http.StatusForbidden},
+		{"control: filename* without filename", "multipart/form-data; boundary=A", file("filename*=utf-8''cat.png"), true, http.StatusOK},
+		{"space in a file part header name", "multipart/form-data; boundary=A", file("filename=\"shell.php\"\r\nX Note: a"), false, http.StatusBadRequest},
+		{"space in a part header name of multipart/mixed", "multipart/mixed; boundary=A", file("filename=\"shell.php\"\r\nX Note: a"), false, http.StatusBadRequest},
+		{"control: multipart/mixed", "multipart/mixed; boundary=A", file(`filename="cat.png"`), false, http.StatusOK},
 		{"control: filename with a directory", "multipart/form-data; boundary=A", named + "--A\r\nContent-Disposition: form-data; name=\"folder\"; filename=\"dir/sub/cat.png\"\r\n\r\npictures\r\n--A--\r\n", false, http.StatusOK},
 		{"base64 field part", "multipart/form-data; boundary=A", named + "--A\r\nContent-Disposition: form-data; name=\"folder\"\r\nContent-Transfer-Encoding: base64\r\n\r\nLi4vLi4vZXRj\r\n--A--\r\n", false, http.StatusBadRequest},
 		{"base64 field part after 8bit", "multipart/form-data; boundary=A", named + "--A\r\nContent-Disposition: form-data; name=\"folder\"\r\nContent-Transfer-Encoding: 8bit\r\nContent-Transfer-Encoding: base64\r\n\r\nLi4vLi4vZXRj\r\n--A--\r\n", false, http.StatusBadRequest},
@@ -947,6 +1154,41 @@ SecRule FILES "@rx (?i)\.php$" "id:1003,phase:2,deny,status:403"`
 			t.Fatalf("expected the handler to read the form, got %d with body %q", resp.StatusCode, got)
 		}
 	})
+}
+
+func TestEngineMiddlewareRefusesUploadsCorazaFailsToRead(t *testing.T) {
+	const form = "multipart/form-data; boundary=A"
+	for _, tc := range []struct {
+		name, rules, contentType string
+		want                     int
+	}{
+		{"failure", "SecRuleEngine On", form, http.StatusInternalServerError},
+		{"control: DetectionOnly", "SecRuleEngine DetectionOnly", form, http.StatusOK},
+		{"control: body access turned off", "SecRuleEngine On\nSecAction \"id:1,phase:1,pass,nolog,ctl:requestBodyAccess=Off\"", form, http.StatusOK},
+		{"control: no multipart body", "SecRuleEngine On\nSecAction \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=MULTIPART\"", fiber.MIMETextPlain, http.StatusOK},
+		{"control: no multipart processor", "SecRuleEngine On\nSecAction \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"", form, http.StatusOK},
+		{"control: body cut in a part header", "SecRuleEngine On\nSecRequestBodyLimit 20\nSecRequestBodyLimitAction ProcessPartial", form, http.StatusOK},
+	} {
+		uploads := filepath.Join(t.TempDir(), "uploads")
+		if err := os.Mkdir(uploads, 0o700); err != nil {
+			t.Fatalf("failed to create the upload directory: %v", err)
+		}
+		engine, err := newTestEngineWithRules(t, "SecRequestBodyAccess On\nSecUploadDir "+uploads+"\n"+tc.rules)
+		if err != nil {
+			t.Fatalf("failed to create engine: %v", err)
+		}
+		if err := os.Remove(uploads); err != nil {
+			t.Fatalf("failed to remove the upload directory: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(benchBodyMultipart))
+		req.Header.Set(fiber.HeaderContentType, tc.contentType)
+		resp := performRequest(t, newInstanceApp(engine, MiddlewareConfig{}), req)
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s: expected status %d, got %d", tc.name, tc.want, resp.StatusCode)
+		}
+	}
 }
 
 func TestEngineMiddlewareGivesForcedURLENCODEDTheFormArgumentsFirst(t *testing.T) {
@@ -1243,6 +1485,71 @@ func TestMiddlewareConfigCustomErrorHandler(t *testing.T) {
 	}
 	if !strings.Contains(string(body), `"error_code":"waf_not_initialized"`) {
 		t.Fatalf("expected custom error code in body, got %q", string(body))
+	}
+}
+
+func TestEngineMiddlewareTakesCallbacksAMountLeavesNilFromTheConfig(t *testing.T) {
+	blockWith := func(status int) BlockHandler {
+		return func(c fiber.Ctx, _ InterruptionDetails) error { return c.SendStatus(status) }
+	}
+	engine := newEngine(nil)
+	plain := newInstanceApp(engine, MiddlewareConfig{})
+	own := newInstanceApp(engine, MiddlewareConfig{BlockHandler: blockWith(http.StatusTeapot)})
+	path := writeRuleFile(t, t.TempDir(), "test.conf", `SecRuleEngine On
+SecRule ARGS:deny "@streq 1" "id:1001,phase:1,deny,status:403"`)
+
+	// Mounts follow a later Init.
+	for _, status := range []int{http.StatusLocked, http.StatusGone} {
+		if err := engine.Init(Config{
+			DirectivesFile: []string{path},
+			Next:           func(c fiber.Ctx) bool { return c.Query("skip") != "" },
+			BlockHandler:   blockWith(status),
+			ErrorHandler:   func(c fiber.Ctx, _ MiddlewareError) error { return c.SendStatus(status) },
+		}); err != nil {
+			t.Fatalf("expected init to succeed, got %v", err)
+		}
+		for _, tc := range []struct {
+			app    *fiber.App
+			target string
+			want   int
+		}{
+			{plain, "/?deny=1", status},
+			{plain, "/%", status},
+			{plain, "/?deny=1&skip=1", http.StatusOK},
+			{own, "/?deny=1", http.StatusTeapot},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.URL.Opaque = tc.target
+			resp := performRequest(t, tc.app, req)
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Fatalf("%s: expected status %d, got %d", tc.target, tc.want, resp.StatusCode)
+			}
+		}
+	}
+
+	// Also one that runs within Next: the callbacks are of the same Config as the rules.
+	status := 450
+	reloading := newInstanceApp(engine, MiddlewareConfig{Next: func(fiber.Ctx) bool {
+		status++
+		now := status
+		if err := engine.Init(Config{
+			DirectivesFile: []string{path},
+			BlockHandler:   blockWith(now),
+			ErrorHandler:   func(c fiber.Ctx, _ MiddlewareError) error { return c.SendStatus(now) },
+		}); err != nil {
+			t.Errorf("expected init to succeed, got %v", err)
+		}
+		return false
+	}})
+	for _, target := range []string{"/?deny=1", "/%"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.URL.Opaque = target
+		resp := performRequest(t, reloading, req)
+		_ = resp.Body.Close()
+		if resp.StatusCode != status {
+			t.Errorf("%s: expected status %d, got %d", target, status, resp.StatusCode)
+		}
 	}
 }
 
@@ -1867,6 +2174,25 @@ func performRequest(t *testing.T, app *fiber.App, req *http.Request) *http.Respo
 
 	return resp
 }
+
+// countingWAF counts the transactions of the WAF it wraps.
+type countingWAF struct {
+	corazawaf.WAF
+	transactions int
+}
+
+func (w *countingWAF) NewTransaction() types.Transaction {
+	w.transactions++
+	return w.WAF.NewTransaction()
+}
+
+type localConn struct {
+	net.Conn
+	addr net.Addr
+}
+
+func (c localConn) LocalAddr() net.Addr { return c.addr }
+func (localConn) RemoteAddr() net.Addr  { return &net.TCPAddr{} }
 
 type nilSnapshotCollector struct{}
 
