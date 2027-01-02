@@ -2,6 +2,7 @@ package opa
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -12,6 +13,7 @@ import (
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	"github.com/open-policy-agent/opa/v1/rego"
+	"github.com/open-policy-agent/opa/v1/util"
 )
 
 const evalErrorMessage = "Error evaluating rego policy"
@@ -86,8 +88,11 @@ func New(cfg Config) fiber.Handler {
 			}
 			input["headers"] = headers
 		}
-		input, _ = copyStrings(input).(map[string]any)
-		allowed, err := evaluate(c, query, input, c.Method(), cfg.AllowAmbiguousSlashes)
+		allowed := false
+		input, err = copyInput(input)
+		if err == nil {
+			allowed, err = evaluate(c, query, input, c.Method(), cfg.AllowAmbiguousSlashes)
+		}
 		if err != nil {
 			// OPA errors can quote values the policy computed, so they go to the log, not the client.
 			log.Errorf("opa: error evaluating rego policy: %v", err)
@@ -296,12 +301,24 @@ func defaultInput(ctx fiber.Ctx) (map[string]any, error) {
 	return input, nil
 }
 
-// copyStrings returns v with a copy of each string in it: OPA keeps some, for example as keys of its caches, while
-// those of a request change with the next one. Maps and slices of other types reach OPA as JSON, which copies.
+// copyInput returns input as OPA would convert it, with a copy of each string: OPA keeps some, for example as keys of
+// its caches, while those of a request change with the next one. A map or slice that contains itself is an error.
+func copyInput(input map[string]any) (map[string]any, error) {
+	var v any = input
+	if err := util.RoundTripFast(&v); err != nil {
+		return nil, err
+	}
+	input, _ = copyStrings(v).(map[string]any)
+	return input, nil
+}
+
+// copyStrings expects what util.RoundTripFast returns, which has no other types that hold strings and no cycles.
 func copyStrings(v any) any {
 	switch v := v.(type) {
 	case string:
 		return utils.CopyString(v)
+	case json.Number:
+		return json.Number(utils.CopyString(v.String()))
 	case []any:
 		v = slices.Clone(v)
 		for i, value := range v {
