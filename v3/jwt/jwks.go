@@ -27,27 +27,29 @@ func understoodKeys(body []byte) (json.RawMessage, error) {
 			return nil, fmt.Errorf("parse JWK Set: %w", err)
 		}
 	}
-	if keys == nil {
-		// Taken for an empty set, an error page would drop every key at a refresh.
-		return nil, errors.New(`parse JWK Set: no "keys" array`)
-	}
 
 	understood := make([]map[string]string, 0, len(keys))
-	for _, key := range keys {
+	isSet := keys != nil && len(keys) == 0
+	for _, raw := range keys {
+		var key map[string]json.RawMessage
+		if json.Unmarshal(raw, &key) != nil || key == nil {
+			continue // not an object
+		}
+		isSet = true
 		if jwk, ok := understoodKey(key); ok {
 			understood = append(understood, jwk)
 		}
 	}
+	if !isSet {
+		// Taken for an empty set, an error page would drop every key at a refresh.
+		return nil, errors.New(`parse JWK Set: no "keys" array of objects`)
+	}
 	return json.Marshal(map[string]any{"keys": understood})
 }
 
-// understoodKey picks the members keyfunc reads. It reports false for an entry
-// that is no key for signatures, which RFC 7517 Section 5 says to ignore.
-func understoodKey(raw json.RawMessage) (map[string]string, bool) {
-	var key map[string]json.RawMessage
-	if json.Unmarshal(raw, &key) != nil {
-		return nil, false
-	}
+// understoodKey picks the members keyfunc reads. It reports false for what is no
+// key for signatures, which RFC 7517 Section 5 says to ignore.
+func understoodKey(key map[string]json.RawMessage) (map[string]string, bool) {
 	jwk := make(map[string]string, len(jwkMembers))
 	for _, name := range jwkMembers {
 		value, ok := key[name]

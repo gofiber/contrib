@@ -243,10 +243,12 @@ func TestJWKSetMembers(t *testing.T) {
 		})
 	}
 
-	// Without a "keys" array it is no JWK Set, and not an empty one either.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"Keys":[]}`)
-	}))
-	defer server.Close()
-	require.Panics(t, func() { jwtware.New(jwtware.Config{JWKSetURLs: []string{server.URL}}) })
+	// Without a "keys" array of objects it is no JWK Set, and not an empty one either.
+	for _, body := range []string{`{"Keys":[]}`, `{"keys":[null]}`} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, body)
+		}))
+		defer server.Close()
+		require.Panics(t, func() { jwtware.New(jwtware.Config{JWKSetURLs: []string{server.URL}}) }, body)
+	}
 }
