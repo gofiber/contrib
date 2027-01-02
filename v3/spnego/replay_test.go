@@ -335,7 +335,9 @@ func TestRefusesWhatMayHaveBeenAcceptedBefore(t *testing.T) {
 		acceptor, known := newIsolatedAcceptor(Config{Storage: store, StrictReplayProtection: strict}), kdc.forge(t)
 		require.NoError(t, kdc.asked(acceptor, known.header))
 		late := kdc.forge(t, known.again).header
-		store.since = time.Now()
+		// Like a time that was stored, it has no monotonic reading. The clients' times have none
+		// either, and on Windows the two clocks do not advance by exactly the same amount.
+		store.since = time.Now().Round(0)
 		requireCode(t, errorcode.KRB_AP_ERR_SKEW, kdc.asked(acceptor, late), "made before the store lost its records")
 		require.Equal(t, strict, kdc.asked(acceptor, kdc.forge(t, known.again).header) != nil)
 	}
