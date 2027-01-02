@@ -8,7 +8,7 @@ require (
 	github.com/jcmturner/goidentity/v6 v6.0.1
 	github.com/jcmturner/gokrb5/v8 v8.4.4
 	github.com/stretchr/testify v1.12.1
-	github.com/valyala/fasthttp v1.84.0
+	github.com/valyala/fasthttp v1.85.0
 	golang.org/x/crypto v0.62.0
 )
 

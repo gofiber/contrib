@@ -412,6 +412,13 @@ func (c *keytabFileCache) serveStale(cause error, now time.Time) (*keytab.Keytab
 	return snap.merged, nil
 }
 
+// revoke forgets the cached keys because a file is gone or cannot be read, so that
+// serveStale does not bring them back for a half-written replacement. Holds mu.
+func (c *keytabFileCache) revoke(cause error) error {
+	c.snapshot.Store(nil)
+	return cause
+}
+
 // clearDegraded ends the episode and logs an all-clear at the warning's level,
 // but only for an episode that announced one. Callers hold mu.
 func (c *keytabFileCache) clearDegraded() {
@@ -465,7 +472,10 @@ func (c *keytabFileCache) load() (*keytab.Keytab, error) {
 	if snap := c.snapshot.Load(); snap != nil {
 		match, err := c.statMatches(snap.stamps)
 		if err != nil {
-			return nil, err
+			// Under mu, or a reload that is still running could put the keys back.
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return nil, c.revoke(err)
 		}
 		if match {
 			// Rare: an episode that ended without a reload still needs closing.
@@ -482,7 +492,7 @@ func (c *keytabFileCache) load() (*keytab.Keytab, error) {
 	// revision with another's bytes, clobbering a correct snapshot.
 	stamps, err := c.stat()
 	if err != nil {
-		return nil, err
+		return nil, c.revoke(err)
 	}
 	// Another goroutine may have reloaded while this one waited for the lock.
 	if snap := c.snapshot.Load(); snap != nil && slices.Equal(snap.stamps, stamps) {
@@ -510,7 +520,7 @@ func (c *keytabFileCache) load() (*keytab.Keytab, error) {
 		if errors.Is(err, errKeytabUnparsable) {
 			return c.serveStale(err, now)
 		}
-		return nil, err
+		return nil, c.revoke(err)
 	}
 	c.snapshot.Store(&keytabSnapshot{stamps: stamps, merged: merged})
 	c.clearDegraded()
