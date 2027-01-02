@@ -39,6 +39,8 @@ pasetoware.CreateToken(key []byte, dataInfo string, duration time.Duration, purp
 pasetoware.CreateTokenWithVersion(key []byte, dataInfo string, duration time.Duration, purpose pasetoware.TokenPurpose, version pasetoware.Version, implicit []byte) (string, error)
 ```
 
+`dataInfo` must be valid UTF-8, otherwise `CreateToken` and `CreateTokenWithVersion` return `ErrInvalidUTF8`. Encode binary values first, for example as base64.
+
 `FromContext` accepts a `fiber.Ctx`, `fiber.CustomCtx`, `*fasthttp.RequestCtx`, or a standard `context.Context` (e.g. the value returned by `c.Context()` when `PassLocalsToContext` is enabled).
 
 ## Config
@@ -47,7 +49,7 @@ pasetoware.CreateTokenWithVersion(key []byte, dataInfo string, duration time.Dur
 |:---------------|:-------------------------------|:----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:---------------------------|
 | Next           | `func(fiber.Ctx) bool`         | Defines a function to skip this middleware when it returns true.                                                                                                                                                                              | `nil`                      |
 | SuccessHandler | `func(fiber.Ctx) error`        | SuccessHandler defines a function which is executed for a valid token.                                                                                                                                                                        | `c.Next()`                 |
-| ErrorHandler   | `func(fiber.Ctx, error) error` | ErrorHandler defines a function which is executed for an invalid token.                                                                                                                                                                       | `401 Invalid or expired PASETO` |
+| ErrorHandler   | `func(fiber.Ctx, error) error` | ErrorHandler defines a function which is executed for an invalid token. The default sends a fixed text for the module's own errors, such as `token has expired`, the message but not the code of a `*fiber.Error`, and the text on the right for any other error. | `401 Invalid or expired PASETO` |
 | Validate       | `PayloadValidator`             | Defines a function to validate if payload is valid. Optional when the token is created with `CreateToken` or `CreateTokenWithVersion`. If created another way, this function must be provided. The middleware only decrypts or verifies the token before calling it, so a custom function must check the expiry (and `nbf`, audience or subject where used) itself; otherwise an expired token is accepted. The default checks `exp`, `nbf`, `iat`, subject and audience. | `nil`                      |
 | CheckTimeClaims | `bool` | Checks the payload's registered `exp` and `nbf` claims before calling `Validate`, so expired or not-yet-valid tokens are refused with a custom validator too. Absent claims are not checked; the payload must be a JSON object. A custom field such as `expiresAt` is not a registered claim and is still the validator's job. | `false` |
 | SymmetricKey   | `[]byte`                       | 32-byte secret key to decrypt local tokens (`Version2`, `Version3`, or `Version4`). Cannot be combined with `PublicKey` or `PrivateKey`.                                                                                                      | `nil`                      |
@@ -56,6 +58,8 @@ pasetoware.CreateTokenWithVersion(key []byte, dataInfo string, duration time.Dur
 | Extractor      | `Extractor`                    | Extractor defines a function to extract the token from the request.                                                                                                                                                                           | `FromAuthHeader("Bearer")` |
 | Version        | `Version`                      | PASETO protocol version to validate: `Version2` (`2`), `Version3` (`3`), or `Version4` (`4`).                                                                                                                                                  | `Version2`                 |
 | Implicit       | `[]byte`                       | Optional implicit assertion bytes for `Version3` and `Version4` tokens. Panics if set with `Version2`.                                                                                                                                        | `nil`                      |
+
+`New` with a `Config` uses the defaults above for the fields left unset, never the values an application has given `ConfigDefault`.
 
 ### Key Types by Version
 
