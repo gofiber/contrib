@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"reflect"
 	"strings"
 
 	"github.com/go-openapi/runtime/server-middleware/docui"
@@ -131,6 +132,9 @@ func New(config ...Config) fiber.Handler {
 		cfg = config[0]
 
 		// Set default values
+		if cfg.Next == nil {
+			cfg.Next = ConfigDefault.Next
+		}
 		if len(cfg.BasePath) == 0 {
 			cfg.BasePath = ConfigDefault.BasePath
 		}
@@ -146,9 +150,9 @@ func New(config ...Config) fiber.Handler {
 		if cfg.CacheAge == 0 {
 			cfg.CacheAge = ConfigDefault.CacheAge
 		}
-		// max-age takes no negative number (RFC 9111 Section 1.2.2)
-		cfg.CacheAge = max(cfg.CacheAge, 0)
 	}
+	// max-age takes no negative number (RFC 9111 Section 1.2.2)
+	cfg.CacheAge = max(cfg.CacheAge, 0)
 
 	rawSpec := cfg.FileContent
 	if len(rawSpec) == 0 {
@@ -261,9 +265,35 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
+		// No route guarding the page ran for a refused request, and the headers set for the page
+		// would be sent with Fiber's answer to the refusal.
+		if refused(c) {
+			return c.Next()
+		}
+
+		// Mounted with app.Use, this runs for every method
+		if method := c.Method(); method != fiber.MethodGet && method != fiber.MethodHead {
+			c.Set(fiber.HeaderAllow, fiber.MethodGet+", "+fiber.MethodHead)
+			return fiber.ErrMethodNotAllowed
+		}
+
 		// Pass Fiber context to handler
 		return middlewareHandler(c)
 	}
+}
+
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refused reports whether the server refused this request while reading it. Fiber runs the Use
+// chain for such a request all the same, with the routes skipped, discards the error and the body
+// the chain produced, and sends its own answer with the headers the chain left.
+func refused(c fiber.Ctx) (marked bool) {
+	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		marked = marked || (key != nil && reflect.TypeOf(key).PkgPath() == replayPackage)
+	})
+	return marked
 }
 
 // escapePath percent-encodes the characters of p that a URL path cannot hold,
