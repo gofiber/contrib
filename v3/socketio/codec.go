@@ -173,7 +173,7 @@ func buildSIOAck(namespace []byte, ackID uint64, args [][]byte) []byte {
 // byte before json.Valid runs, which would otherwise allocate a syntax
 // error for every raw-text argument.
 func appendJSONArg(buf, data []byte) []byte {
-	if mayBeJSON(data) && json.Valid(data) {
+	if mayBeJSON(data) && validJSON(data) {
 		if !utf8.Valid(data) {
 			data = bytes.ToValidUTF8(data, []byte("\uFFFD"))
 		}
@@ -271,16 +271,18 @@ func parseSIOAckArgs(payload []byte) ([][]byte, error) {
 // to dst as sub-slices of payload and returns the extended slice. Leading
 // and trailing whitespace around the array and around each element is
 // dropped. It returns an error when payload is not a syntactically valid
-// JSON array, or ErrTooManyArgs once more than MaxEventArgs elements would
-// be appended.
+// JSON array, ErrJSONTooDeep when it nests deeper than MaxJSONDepth, or
+// ErrTooManyArgs once more than MaxEventArgs elements would be appended.
 //
-// The payload is validated once with encoding/json's allocation-free
-// scanner, after which only structure matters: nesting depth and string
-// bodies. String bodies, which dominate typical payloads, are skipped with
-// utils.IndexAny2 (SIMD on amd64 for 32+ byte runs, SWAR otherwise) rather
-// than byte by byte.
+// The payload is validated once with encoding/json, after which only
+// structure matters: nesting depth and string bodies. String bodies, which
+// dominate typical payloads, are skipped with utils.IndexAny2 (SIMD on amd64
+// for 32+ byte runs, SWAR otherwise) rather than byte by byte.
 func splitJSONArray(payload []byte, dst [][]byte) ([][]byte, error) {
 	p := trimJSONSpace(payload)
+	if MaxJSONDepth > 0 && deeperThan(p, MaxJSONDepth) {
+		return nil, ErrJSONTooDeep
+	}
 	if len(p) < 2 || p[0] != '[' || p[len(p)-1] != ']' || !json.Valid(p) {
 		return nil, errNotJSONArray
 	}
@@ -345,6 +347,42 @@ func skipJSONString(b []byte, i int) int {
 		return i + j + 1
 	}
 	return i
+}
+
+// deeperThan reports whether the arrays and objects in b nest more than limit
+// levels. b need not be valid: up to its first error the count is right.
+func deeperThan(b []byte, limit int) bool {
+	if bytes.Count(b, []byte{'['})+bytes.Count(b, []byte{'{'}) <= limit {
+		return false
+	}
+	depth := 0
+	for i := 0; i < len(b); i++ {
+		switch b[i] {
+		case '"':
+			i = skipJSONString(b, i+1) - 1
+		case '[', '{':
+			if depth++; depth > limit {
+				return true
+			}
+		case ']', '}':
+			depth--
+		}
+	}
+	return false
+}
+
+// validJSON is json.Valid for what the application emits, which MaxJSONDepth
+// does not limit. Since Go 1.27 json.Valid takes stack for every level. For
+// deep data it runs on a goroutine of its own, as the caller's may serve a
+// connection and would keep that stack.
+func validJSON(data []byte) bool {
+	const shallow = 128
+	if !deeperThan(data, shallow) {
+		return json.Valid(data)
+	}
+	valid := make(chan bool)
+	go func() { valid <- json.Valid(data) }()
+	return <-valid
 }
 
 // unquoteJSONString decodes a JSON string literal. Literals without escape
@@ -472,8 +510,8 @@ func isValidNamespace(ns []byte) bool {
 // / empty), or a syntactically valid JSON object (i.e. first non-whitespace
 // byte is '{'). Arrays, scalars, strings, and malformed JSON are rejected.
 //
-// Also enforces the global MaxAuthPayload cap so an oversized auth payload
-// can never reach kws.handshakeAuth or user-visible state.
+// Also enforces the global MaxAuthPayload and MaxJSONDepth caps so an auth
+// payload beyond them can never reach kws.handshakeAuth or user-visible state.
 func isValidAuthPayload(auth []byte) bool {
 	if len(auth) == 0 {
 		return true
@@ -482,7 +520,7 @@ func isValidAuthPayload(auth []byte) bool {
 		return false
 	}
 	trimmed := trimJSONSpace(auth)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(trimmed) == 0 || trimmed[0] != '{' || (MaxJSONDepth > 0 && deeperThan(trimmed, MaxJSONDepth)) {
 		return false
 	}
 	return json.Valid(trimmed)

@@ -341,6 +341,55 @@ func TestPollingOpenResolvesRepeatedNamesLikeFiber(t *testing.T) {
 	require.Equal(t, seen["blank"], kws.Cookies("blank"))
 }
 
+// Middleware checks a value it got from Fiber, so listeners must get the same.
+func TestPollingGettersAnswerLikeFiber(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	type get = func(key string, defaultValue ...string) string
+	type getters struct{ params, query, cookies get }
+	for _, tc := range []struct {
+		name, route, target string
+		caseSensitive       bool
+		read                func(getters) []string
+		want                []string
+	}{
+		{name: "wildcard and case", route: "/:roomID/*", target: "/lobby/a/b?x=1", read: func(g getters) []string {
+			return []string{g.params("*"), g.params("*1"), g.params("roomid"), g.params("*2", "none")}
+		}, want: []string{"a/b", "a/b", "lobby", "none"}},
+		{name: "plus", route: "/+", target: "/a/b?x=1", read: func(g getters) []string {
+			return []string{g.params("+")}
+		}, want: []string{"a/b"}},
+		{name: "case sensitive", route: "/:roomID", target: "/lobby?x=1", caseSensitive: true, read: func(g getters) []string {
+			return []string{g.params("roomID"), g.params("roomid", "none")}
+		}, want: []string{"lobby", "none"}},
+		{name: "empty values", route: "/:room?", target: "/?q=&q=later", read: func(g getters) []string {
+			return []string{g.params("room", "P"), g.query("q", "Q"), g.cookies("c", "C"), g.query("q")}
+		}, want: []string{"P", "Q", "C", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seen []string
+			app := fiber.New(fiber.Config{CaseSensitive: tc.caseSensitive})
+			app.Get(tc.route, func(c fiber.Ctx) error {
+				seen = tc.read(getters{c.Params, c.Query, c.Cookies})
+				for i := range seen {
+					seen[i] = utils.CopyString(seen[i])
+				}
+				return c.Next()
+			}, New(func(*Websocket) {}))
+			req, err := http.NewRequest(http.MethodGet, tc.target+"&EIO=4&transport=polling", nil)
+			require.NoError(t, err)
+			req.Header.Set(fiber.HeaderCookie, "c=; c=later")
+			kws := pollOpenSession(t, app, req)
+
+			require.Equal(t, tc.want, seen)
+			require.Equal(t, tc.want, tc.read(getters{kws.Params, kws.Query, kws.Cookies}))
+		})
+	}
+}
+
 // TestPollingOpenHandshake verifies the GET-with-no-sid path returns a
 // well-formed OPEN packet with the configured timing fields and an
 // empty upgrades array (polling-to-WS upgrade is not yet implemented).
@@ -632,9 +681,48 @@ func TestPollingConcurrentGetsRejected(t *testing.T) {
 	}
 }
 
+// Engine.IO clients send one POST at a time. Another one is refused like a
+// second GET, because nothing would end its wait, not even the client hanging up.
+func TestPollingConcurrentPostsRejected(t *testing.T) {
+	resetSIOGlobals(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	releaseFirst := sync.OnceFunc(func() { close(release) })
+	defer releaseFirst()
+	On("slow", func(*EventPayload) {
+		close(entered)
+		<-release
+	})
+	var chats atomic.Int32
+	On("chat", func(*EventPayload) { chats.Add(1) })
+	_, c, td := newPollingTestServer(t, func(_ *Websocket) {})
+	defer td()
+	c.Timeout = 2 * time.Second
+
+	sid, _, _ := pollOpen(t, c)
+	first := make(chan error, 1)
+	go func() {
+		resp, err := c.Post("http://test/?EIO=4&transport=polling&sid="+sid, "text/plain", strings.NewReader("40\x1e42[\"slow\"]"))
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		first <- err
+	}()
+	await(t, entered)
+	body, status := pollPost(t, c, sid, []byte(`42["chat"]`))
+	require.Equal(t, http.StatusBadRequest, status)
+	require.Contains(t, string(body), `"code":3`)
+
+	releaseFirst()
+	require.NoError(t, await(t, first))
+	_, status = pollPost(t, c, sid, []byte(`42["chat"]`))
+	require.Equal(t, http.StatusOK, status)
+	require.EqualValues(t, 1, chats.Load())
+}
+
 // TestPollingCloseDeliversDisconnect verifies that Close() on a polling
-// session enqueues SIO DISCONNECT + EIO CLOSE so an in-flight long-poll
-// receives them and subsequent GETs report unknown sid.
+// session answers an in-flight long-poll with SIO DISCONNECT and nothing
+// after it: socket.io-client acts on an EIO CLOSE before it looks at the
+// packets in front of it, and would report "transport close".
 func TestPollingCloseDeliversDisconnect(t *testing.T) {
 	resetSIOGlobals(t)
 
@@ -664,25 +752,22 @@ func TestPollingCloseDeliversDisconnect(t *testing.T) {
 
 	select {
 	case body := <-pollResult:
-		// Body should contain SIO DISCONNECT and/or EIO CLOSE.
-		joined := string(body)
-		require.Truef(t,
-			strings.Contains(joined, string([]byte{eioMessage, sioDisconnect})) ||
-				strings.Contains(joined, string([]byte{eioClose})),
-			"expected disconnect/close frames in drain, got %q", body)
+		require.Equal(t, "41", string(body))
 	case <-time.After(2 * time.Second):
 		t.Fatal("long-poll did not return after Close")
 	}
 
-	// Subsequent GET reports unknown sid.
+	// The next GET gets the EIO CLOSE, later ones report unknown sid.
+	body, _ := pollGet(t, c, sid)
+	require.Equal(t, "1", string(body))
 	body, status := pollGet(t, c, sid)
 	require.Equal(t, http.StatusBadRequest, status)
 	require.Contains(t, string(body), `"code":1`)
 }
 
 // TestPollQueueEnqueueTerminalBypassesCap pins the pollQueue contract for
-// the packets that end a session: they are appended past
-// PollQueueMaxFrames, together, and are a no-op once the queue is closed.
+// the packet that ends a session: it is appended past PollQueueMaxFrames,
+// nothing follows it, and it is a no-op once the queue is closed.
 func TestPollQueueEnqueueTerminalBypassesCap(t *testing.T) {
 	prevCap := PollQueueMaxFrames
 	PollQueueMaxFrames = 2
@@ -692,26 +777,27 @@ func TestPollQueueEnqueueTerminalBypassesCap(t *testing.T) {
 	require.Equal(t, enqueueOK, q.enqueue([]byte("a")))
 	require.Equal(t, enqueueOK, q.enqueue([]byte("b")))
 	require.Equal(t, enqueueRejectedDisconnect, q.enqueue([]byte("c")))
-	q.enqueueTerminal([]byte("41"), []byte("1"))
+	q.enqueueTerminal([]byte("41"))
+	require.Equal(t, enqueueOK, q.enqueue([]byte("late")), "frames after the terminal packet are dropped")
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	frames, closed := q.drain(ctx, 0)
 	require.False(t, closed)
-	require.Equal(t, [][]byte{[]byte("a"), []byte("b"), []byte("41"), []byte("1")}, frames)
+	require.Equal(t, [][]byte{[]byte("a"), []byte("b"), []byte("41")}, frames)
 
 	q.close()
-	q.enqueueTerminal([]byte("41"), []byte("1"))
+	q.enqueueTerminal([]byte("41"))
 	frames, closed = q.drain(ctx, 0)
 	require.True(t, closed)
 	require.Nil(t, frames)
 }
 
 // TestPollingCloseTerminalPacketsSurviveFullQueue verifies that Close on a
-// polling session still queues SIO DISCONNECT and EIO CLOSE when an
-// EventClose listener filled the queue to PollQueueMaxFrames: before, both
-// enqueues were rejected and their result ignored, so the peer drained the
-// farewell frames and then met an unknown sid instead of a disconnect.
+// polling session still queues SIO DISCONNECT when an EventClose listener
+// filled the queue to PollQueueMaxFrames: before, the enqueue was rejected
+// and its result ignored, so the peer drained the farewell frames and then
+// met an unknown sid instead of a disconnect.
 func TestPollingCloseTerminalPacketsSurviveFullQueue(t *testing.T) {
 	resetSIOGlobals(t)
 	prevCap := PollQueueMaxFrames
@@ -751,7 +837,7 @@ func TestPollingCloseTerminalPacketsSurviveFullQueue(t *testing.T) {
 	}
 
 	// No long-poll was in flight, so everything is still buffered: the
-	// listener's frames up to the cap, then the two terminal packets.
+	// listener's frames up to the cap, then the terminal packet.
 	q := kws.pollQ
 	q.mu.Lock()
 	frames := make([]string, 0, len(q.frames))
@@ -759,64 +845,17 @@ func TestPollingCloseTerminalPacketsSurviveFullQueue(t *testing.T) {
 		frames = append(frames, string(f))
 	}
 	q.mu.Unlock()
-	require.Len(t, frames, PollQueueMaxFrames+2)
+	require.Len(t, frames, PollQueueMaxFrames+1)
 	for _, f := range frames[:PollQueueMaxFrames] {
 		require.True(t, strings.HasPrefix(f, "42"), "farewell frame %q is not an event", f)
 	}
 	require.Equal(t, "41", frames[PollQueueMaxFrames])
-	require.Equal(t, "1", frames[PollQueueMaxFrames+1])
 }
 
-// TestPollQueueDrainReservesTerminalPackets pins the byte-cap rule once
-// the packets that end a session are queued: the drain that carries them
-// takes the ordinary prefix that fits beside them and drops the rest,
-// because the sid is released right after and a second drain never comes.
-func TestPollQueueDrainReservesTerminalPackets(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	q := newPollQueue()
-	q.enqueue(bytes.Repeat([]byte("a"), 100))
-	q.enqueue(bytes.Repeat([]byte("b"), 100))
-	q.enqueue(bytes.Repeat([]byte("c"), 100))
-	q.enqueueTerminal([]byte("41"), []byte("1"))
-	require.Equal(t, enqueueOK, q.enqueue([]byte("late")), "frames after the terminal packets are dropped")
-	q.close()
-
-	// 150 bytes hold one 100-byte frame plus the terminal packets and
-	// their separators; the second frame no longer fits and is dropped
-	// together with the third.
-	frames, closed := q.drain(ctx, 150)
-	require.True(t, closed)
-	require.Len(t, frames, 3)
-	require.Len(t, frames[0], 100)
-	require.Equal(t, "41", string(frames[1]))
-	require.Equal(t, "1", string(frames[2]))
-	frames, closed = q.drain(ctx, 150)
-	require.True(t, closed)
-	require.Nil(t, frames)
-
-	// A cap smaller than the first ordinary frame delivers the terminal
-	// packets alone instead of the oversized frame alone.
-	q = newPollQueue()
-	q.enqueue(bytes.Repeat([]byte("a"), 100))
-	q.enqueueTerminal([]byte("41"), []byte("1"))
-	frames, _ = q.drain(ctx, 10)
-	require.Equal(t, [][]byte{[]byte("41"), []byte("1")}, frames)
-
-	// Without a cap everything goes, in order.
-	q = newPollQueue()
-	q.enqueue([]byte("x"))
-	q.enqueueTerminal([]byte("41"), []byte("1"))
-	frames, _ = q.drain(ctx, 0)
-	require.Equal(t, [][]byte{[]byte("x"), []byte("41"), []byte("1")}, frames)
-}
-
-// TestPollingCloseTerminalPacketsWithinBufferCap verifies that after Close
-// on a polling session whose EventClose listener queued more than a
-// long-poll can carry, the drain that ends the session still delivers
-// SIO DISCONNECT and EIO CLOSE within the cap.
-func TestPollingCloseTerminalPacketsWithinBufferCap(t *testing.T) {
+// TestPollingCloseDeliversMoreThanOnePoll verifies that after Close on a
+// polling session whose EventClose listener queued more than a long-poll
+// can carry, the next ones deliver the rest and SIO DISCONNECT behind it.
+func TestPollingCloseDeliversMoreThanOnePoll(t *testing.T) {
 	resetSIOGlobals(t)
 
 	var captured atomic.Pointer[Websocket]
@@ -839,12 +878,15 @@ func TestPollingCloseTerminalPacketsWithinBufferCap(t *testing.T) {
 	kws := captured.Load()
 	kws.Close()
 
-	// The drain a long-poll performs, with a cap no farewell frame fits in.
+	// The drains that long-polls perform, with a cap no farewell frame fits in.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	frames, closed := kws.pollQ.drain(ctx, 256)
-	require.True(t, closed)
-	require.Equal(t, [][]byte{[]byte("41"), []byte("1")}, frames)
+	event := `42["message",` + string(farewell) + "]"
+	for _, want := range []string{event, event, event, "41"} {
+		frames, closed := kws.pollQ.drain(ctx, 256)
+		require.True(t, closed)
+		require.Equal(t, [][]byte{[]byte(want)}, frames)
+	}
 }
 
 // TestPollQueueDrainSemantics covers the pollQueue primitive directly:
@@ -912,6 +954,55 @@ func TestPollQueueDrainSemantics(t *testing.T) {
 	require.Empty(t, frames)
 }
 
+// A refused client polls again once its CONNECT was answered, when the session
+// has ended. It still gets what was queued, and the end in a payload of its own.
+func TestPollingRefusedClientGetsReason(t *testing.T) {
+	resetSIOGlobals(t)
+	On(EventConnect, func(p *EventPayload) { p.Kws.Close() })
+	_, c, td := newPollingTestServer(t, func(*Websocket) {})
+	defer td()
+	for connect, reason := range map[string]string{
+		"40[1]":      `44{"message":"Invalid auth payload"}`,
+		"40/bad ns,": `44/bad ns,{"message":"Invalid namespace"}`,
+		"40":         "41",
+	} {
+		sid, _, _ := pollOpen(t, c)
+		_, _ = pollPost(t, c, sid, []byte(connect))
+
+		// Nothing but a GET finds the session any more, and nobody waits for it.
+		require.Empty(t, pool.all())
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		require.NoError(t, Shutdown(ctx))
+		cancel()
+		_, status := pollPost(t, c, sid, []byte("3"))
+		require.Equal(t, http.StatusBadRequest, status)
+
+		body, _ := pollGet(t, c, sid)
+		packets := strings.Split(string(body), "\x1e")
+		require.Equal(t, reason, packets[len(packets)-1])
+		body, _ = pollGet(t, c, sid)
+		require.Equal(t, "1", string(body))
+		_, status = pollGet(t, c, sid)
+		require.Equal(t, http.StatusBadRequest, status)
+	}
+
+	// An error, here a packet before the CONNECT, leaves nothing to fetch.
+	sid, _, _ := pollOpen(t, c)
+	_, _ = pollPost(t, c, sid, []byte("3"))
+	_, ok := getEIOSession(sid)
+	require.False(t, ok)
+
+	prev := CloseTimeout
+	CloseTimeout = 20 * time.Millisecond
+	defer func() { CloseTimeout = prev }()
+	sid, _, _ = pollOpen(t, c)
+	_, _ = pollPost(t, c, sid, []byte("40"))
+	require.Eventually(t, func() bool {
+		_, ok := getEIOSession(sid)
+		return !ok
+	}, time.Second, time.Millisecond, "a client that stays away must not keep the session")
+}
+
 // TestPollingConnectInvalidNamespace verifies that a polling CONNECT
 // with a malformed namespace yields a CONNECT_ERROR frame to an
 // in-flight long-poll and tears the session down.
@@ -923,9 +1014,8 @@ func TestPollingConnectInvalidNamespace(t *testing.T) {
 	sid, _, _ := pollOpen(t, c)
 
 	// Start the long-poll BEFORE POST so the CONNECT_ERROR enqueued by
-	// the dispatch path is delivered to a live GET; otherwise
-	// disconnected() removes the session from the pool before the next
-	// GET can attach.
+	// the dispatch path is delivered to a live GET. For one that comes
+	// later see TestPollingRefusedClientGetsReason.
 	pollResult := make(chan []byte, 1)
 	go func() {
 		body, _ := pollGet(t, c, sid)
@@ -945,9 +1035,9 @@ func TestPollingConnectInvalidNamespace(t *testing.T) {
 		t.Fatal("long-poll did not return after invalid CONNECT")
 	}
 
-	// Subsequent GET sees unknown sid: the session was torn down.
-	_, status := pollGet(t, c, sid)
-	require.Equal(t, http.StatusBadRequest, status)
+	// Subsequent GET gets the EIO CLOSE: the session was torn down.
+	body, _ := pollGet(t, c, sid)
+	require.Equal(t, "1", string(body))
 }
 
 // TestPollingConnectOversizeNamespace verifies that a namespace one byte over
@@ -981,8 +1071,8 @@ func TestPollingConnectOversizeNamespace(t *testing.T) {
 	}
 	require.Zero(t, connected.Load(), "New callback ran for a rejected CONNECT")
 
-	_, status := pollGet(t, c, sid)
-	require.Equal(t, http.StatusBadRequest, status)
+	body, _ := pollGet(t, c, sid)
+	require.Equal(t, "1", string(body))
 }
 
 // TestPollingConnectInvalidAuth verifies that a polling CONNECT with a
@@ -1133,7 +1223,7 @@ func TestPollingPostQueuedBehindRefusedConnectNotDispatched(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.False(t, kws.IsAlive())
 
-	// Replay the queued POST: it passed the sid lookup, then waited on postGate.
+	// Replay a POST that passed the sid lookup before that.
 	app := fiber.New()
 	fctx := &fasthttp.RequestCtx{}
 	fctx.Request.Header.SetMethod(fiber.MethodPost)
@@ -1877,6 +1967,81 @@ func TestPollingMaxBufferSizeCountsDecodedBody(t *testing.T) {
 	}
 }
 
+// c.Body returns the text of an error in the place of a body it cannot read or
+// decode. That text must not be taken for packets, and the session ends.
+func TestPollingUnreadableBodyTearsDown(t *testing.T) {
+	const limit = 32 << 10
+	huge := strings.Repeat("6", limit+1)
+	gzipped := func(s string) string { return string(fasthttp.AppendGzipBytes(nil, []byte(s))) }
+	for _, tt := range []struct {
+		name, body, coding string
+		want               error
+	}{
+		{"gzip over BodyLimit", gzipped(huge), "gzip", ErrPollingBodyTooLarge},
+		{"stream over BodyLimit", huge, "", ErrPollingBodyTooLarge},
+		{"truncated gzip", gzipped(`42["n"]`)[:15], "gzip", io.ErrUnexpectedEOF},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resetSIOGlobals(t)
+			prevEnable := EnablePolling
+			EnablePolling = true
+			t.Cleanup(func() { EnablePolling = prevEnable })
+			disconnectErr := make(chan error, 1)
+			On(EventDisconnect, func(p *EventPayload) { disconnectErr <- p.Error })
+			app := fiber.New(fiber.Config{BodyLimit: limit, StreamRequestBody: true})
+			app.All("/", New(func(*Websocket) {}))
+
+			_, sid := pollAs(t, app, http.MethodGet, "", "", "")
+			pollAs(t, app, http.MethodPost, sid, "40", "")
+			status, body := pollAs(t, app, http.MethodPost, sid, tt.body, "", fiber.HeaderContentEncoding, tt.coding)
+			require.Equal(t, http.StatusBadRequest, status)
+			require.Contains(t, body, `"code":3`)
+			require.ErrorIs(t, await(t, disconnectErr), tt.want)
+		})
+	}
+}
+
+// A POST body may have one gzip or deflate coding. Others are refused before
+// they are decoded, and the session goes on.
+func TestPollingContentEncoding(t *testing.T) {
+	resetSIOGlobals(t)
+
+	var events atomic.Int32
+	On("n", func(*EventPayload) { events.Add(1) })
+	_, c, td := newPollingTestServer(t, func(_ *Websocket) {})
+	defer td()
+	sid, _, _ := pollOpen(t, c)
+	pollPost(t, c, sid, []byte("40"))
+
+	plain := []byte(`42["n"]`)
+	gzipped := fasthttp.AppendGzipBytes(nil, plain)
+	for _, tt := range []struct {
+		codings    []string // one header line each
+		body       []byte
+		wantStatus int
+		wantAccept string
+	}{
+		{[]string{"br"}, fasthttp.AppendBrotliBytes(nil, plain), 400, "gzip, deflate"},
+		{[]string{"gzip", "gzip"}, fasthttp.AppendGzipBytes(nil, gzipped), 400, "gzip, deflate"},
+		{[]string{"identity, ,X-Gzip"}, gzipped, 200, ""},
+		{[]string{"deflate"}, fasthttp.AppendDeflateBytes(nil, plain), 200, ""},
+	} {
+		req, err := http.NewRequest(http.MethodPost, "http://test/?EIO=4&transport=polling&sid="+sid, bytes.NewReader(tt.body))
+		require.NoError(t, err)
+		req.Header["Content-Encoding"] = tt.codings
+		res, err := c.Do(req)
+		require.NoError(t, err)
+		body, err := io.ReadAll(res.Body)
+		require.NoError(t, err)
+		require.NoError(t, res.Body.Close())
+
+		require.Equal(t, tt.wantStatus, res.StatusCode, tt.codings)
+		require.Equal(t, tt.wantAccept, res.Header.Get("Accept-Encoding"), tt.codings)
+		require.Equal(t, tt.wantStatus == 400, strings.Contains(string(body), `"code":3`), tt.codings)
+	}
+	require.EqualValues(t, 2, events.Load())
+}
+
 // TestPollingErrorBodyAllCodes covers the pollingErrorBody mapping for
 // every documented engine.io error code.
 func TestPollingErrorBodyAllCodes(t *testing.T) {
@@ -1914,6 +2079,17 @@ func TestPollQueueOversizeFrameEmittedAlone(t *testing.T) {
 	frames, _ := q.drain(ctx, 256) // maxBytes is 256, but the frame is 4096
 	require.Len(t, frames, 1)
 	require.Equal(t, big, frames[0])
+}
+
+// A frame that a fan-out shares counts with the head it still lacks.
+func TestPollQueueDrainCountsEventHead(t *testing.T) {
+	q := newPollQueue()
+	q.head = []byte("42/n,")
+	for range 3 {
+		q.enqueue([]byte(`["e"]`))
+	}
+	frames, _ := q.drain(context.Background(), 31) // 10+1+10+1+10 is one too many
+	require.Len(t, frames, 2)
 }
 
 // TestPollingHandshakeTimeoutEnforced verifies a polling client that
@@ -2518,17 +2694,21 @@ func TestPollingUUIDIsNotSessionID(t *testing.T) {
 // session and returns the sid in place of the body.
 func pollAs(t *testing.T, app *fiber.App, method, sid, body, origin string, header ...string) (int, string) {
 	t.Helper()
-	target := "/?EIO=4&transport=polling"
+	return pollAt(t, app, "/", method, sid, body, append(header, fiber.HeaderOrigin, origin)...)
+}
+
+func pollAt(t *testing.T, app *fiber.App, target, method, sid, body string, header ...string) (int, string) {
+	t.Helper()
+	target += "?EIO=4&transport=polling"
 	if sid != "" {
 		target += "&sid=" + sid
 	}
 	req, err := http.NewRequest(method, target, strings.NewReader(body))
 	require.NoError(t, err)
-	if origin != "" {
-		req.Header.Set(fiber.HeaderOrigin, origin)
-	}
 	for i := 0; i+1 < len(header); i += 2 {
-		req.Header.Set(header[i], header[i+1])
+		if header[i+1] != "" {
+			req.Header.Set(header[i], header[i+1])
+		}
 	}
 	resp, err := app.Test(req)
 	require.NoError(t, err)
@@ -2575,6 +2755,126 @@ func TestPollingHonorsConfigNext(t *testing.T) {
 	}
 	require.EqualValues(t, 1, callbacks.Load())
 	require.EqualValues(t, 1, events.Load())
+}
+
+// A page of another site can make a browser send a GET that has the user's
+// cookies but no Origin. Listeners must not act on the session it opens.
+func TestPollingOpenWithoutOriginFiresNothing(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable, prevTimeout := EnablePolling, HandshakeTimeout
+	EnablePolling, HandshakeTimeout = true, 50*time.Millisecond
+	t.Cleanup(func() { EnablePolling, HandshakeTimeout = prevEnable, prevTimeout })
+
+	const allowed = "https://app.example"
+	var fired atomic.Int32
+	On(EventDisconnect, func(*EventPayload) { fired.Add(1) })
+	On(EventError, func(*EventPayload) { fired.Add(1) })
+	app := fiber.New()
+	app.All("/", New(func(*Websocket) {}, fws.Config{Origins: []string{allowed}}))
+
+	for _, tt := range []struct {
+		origin, packets string
+		want            int32
+	}{
+		{"", "", 0},
+		{allowed, "", 2},    // both events of the handshake timeout
+		{"", "40\x1e41", 1}, // the POST showed its Origin
+	} {
+		fired.Store(0)
+		_, sid := pollAs(t, app, http.MethodGet, "", "", tt.origin)
+		kws, ok := getEIOSession(sid)
+		require.True(t, ok)
+		if tt.packets != "" {
+			pollAs(t, app, http.MethodPost, sid, tt.packets, allowed)
+		}
+		waitClosed(t, kws, 3*time.Second)
+		require.Equal(t, tt.want, fired.Load(), "opened with Origin %q, sent %q", tt.origin, tt.packets)
+	}
+}
+
+// All sessions of the process share one table, but a sid must not take a client
+// past the checks of the endpoint that issued it.
+func TestPollingSidStaysAtItsEndpoint(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	newHandler := func(config ...fws.Config) fiber.Handler { return New(func(*Websocket) {}, config...) }
+	shared := newHandler()
+	app, other := fiber.New(), fiber.New()
+	app.All("/shared", shared)
+	other.All("/shared", shared)
+	skipping := fws.Config{Next: func(c fiber.Ctx) bool { return c.Get("X-Skip") != "" }}
+	app.All("/chain", newHandler(skipping), shared)
+	app.Get("/methods", newHandler(skipping))
+	app.Post("/methods", newHandler(skipping))
+
+	for _, tt := range []struct {
+		opened string
+		app    *fiber.App
+		sentTo string
+		skip   string
+		want   int
+	}{
+		{"http://a.example/shared", app, "http://a.example/shared", "", http.StatusOK},
+		{"http://a.example/shared", other, "http://a.example/shared", "", http.StatusBadRequest},
+		{"http://a.example/shared", app, "http://b.example/shared", "", http.StatusBadRequest},
+		{"http://a.example/shared", app, "http://a.example/methods", "", http.StatusBadRequest},
+		{"http://a.example/chain", app, "http://a.example/chain", "", http.StatusOK},
+		{"http://a.example/chain", app, "http://a.example/chain", "1", http.StatusBadRequest},
+		{"http://a.example/methods", app, "http://a.example/methods", "", http.StatusOK},
+	} {
+		_, sid := pollAt(t, app, tt.opened, http.MethodGet, "", "")
+		status, _ := pollAt(t, tt.app, tt.sentTo, http.MethodPost, sid, "40", "X-Skip", tt.skip)
+		require.Equal(t, tt.want, status, "%s, then %s %s", tt.opened, tt.sentTo, tt.skip)
+	}
+}
+
+// Fiber runs the Use chain for a request it refused to read and then answers it
+// itself, so nobody would use the session it opens.
+func TestPollingSkipsRefusedRequest(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	app := fiber.New(fiber.Config{BodyLimit: 1})
+	app.Use(New(func(*Websocket) {}))
+	req, err := http.NewRequest(http.MethodGet, "/?EIO=4&transport=polling", strings.NewReader("too large"))
+	require.NoError(t, err)
+	_, err = app.Test(req)
+	require.Error(t, err) // the refusal, which Test reports instead of the answer
+	require.Empty(t, pool.all())
+}
+
+// A Next or a middleware that lets only upgrades through keeps a route for
+// WebSocket, so a request with the upgrade headers must not be served as polling.
+func TestPollingRefusesUpgradeRequests(t *testing.T) {
+	resetSIOGlobals(t)
+	prevEnable := EnablePolling
+	EnablePolling = true
+	t.Cleanup(func() { EnablePolling = prevEnable })
+
+	upgradesOnly, both := fiber.New(), fiber.New()
+	upgradesOnly.All("/", New(func(*Websocket) {}, fws.Config{
+		Next: func(c fiber.Ctx) bool { return !fws.IsWebSocketUpgrade(c) },
+	}), func(fiber.Ctx) error { return fiber.ErrUpgradeRequired })
+	both.All("/", New(func(*Websocket) {}))
+
+	for _, tt := range []struct {
+		app                 *fiber.App
+		connection, upgrade string
+		want                int
+	}{
+		{upgradesOnly, "keep-alive", "", http.StatusUpgradeRequired},
+		{upgradesOnly, "Upgrade", "websocket", http.StatusBadRequest},
+		{both, "Upgrade", "websocket/13", http.StatusBadRequest},
+		{both, "upgrade", "", http.StatusOK}, // some proxies send this with every request
+	} {
+		status, _ := pollAs(t, tt.app, http.MethodGet, "", "", "", "Connection", tt.connection, "Upgrade", tt.upgrade)
+		require.Equal(t, tt.want, status, "Connection: %s, Upgrade: %s", tt.connection, tt.upgrade)
+	}
 }
 
 func TestPollingHonorsConfigOrigins(t *testing.T) {
