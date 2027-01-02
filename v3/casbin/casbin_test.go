@@ -752,6 +752,10 @@ func Test_RoutePermission_EnforcedPaths(t *testing.T) {
 		{desc: "many of them next to each other", route: "/n/" + strings.Repeat(":id?", 30), path: "/N/Abc", want: []string{"/N/Abc", "/n/Abc", "/n/abc"}},
 		{desc: "wildcard in front of a param", route: "/f/*:id?.csv", path: "/f/A.CSV", want: []string{"/f/A.CSV", "/f/A.csv", "/f/a.csv"}},
 		{desc: "wildcard in front of two params", route: "/m/*:a:b/:c?", path: "/M/x/Y", want: []string{"/M/x/Y", "/m/x/Y", "/m/x/y", "/m/xY", "/m/xy"}},
+		{desc: "param that is a slash in front of another one", route: "/u:a:b", path: "/u/bob", want: []string{"/u/bob", "/ubob"}},
+		{desc: "param that starts with a slash", route: "/user-:name.:ext", path: "/user-/bob.csv", want: []string{"/user-/bob.csv", "/user-bob.csv"}},
+		{desc: "literal plus in front of a wildcard", use: "/+*:p1/b", route: "/b/x", path: "/b/x", want: []string{"/b/x"}},
+		{desc: "percent sign in a constant part", config: fiber.Config{UnescapePath: true}, route: "/50%Off/:id", path: "/50%25OFF/Bob", want: []string{"/50%OFF/Bob", "/50%off/Bob", "/50%off/bob"}},
 		{desc: "last wildcard left out behind another one", route: "/*/v/*", path: "/A/V/V", want: []string{"/A/V/V", "/A/V/v", "/A/v/V", "/a/v/v"}},
 		{desc: "handler on a prefix", use: "/files", path: "/FILES/Plan.txt", want: []string{"/FILES/Plan.txt", "/files/Plan.txt", "/files/plan.txt"}},
 		{desc: "handler on a prefix with two slashes", use: "/files//", path: "/FILES/Plan.txt", want: []string{"/FILES/Plan.txt", "/files/Plan.txt", "/files/plan.txt"}},
@@ -839,6 +843,7 @@ func Test_RoutePermission_DeniedInAnySpelling(t *testing.T) {
 		{"line feed", fiber.Config{UnescapePath: true}, "keyMatch2", "p,bob,*,allow\np,bob,/admin/*,deny", "/admin/:page", "/admin/users", "/admin/users%0A"},
 		{"question mark", fiber.Config{UnescapePath: true}, "keyMatch5", "p,bob,/{lang},allow", "/:lang/staff", "/en/staff", "/en%3F/staff"},
 		{"escaped slash", fiber.Config{}, "keyMatch2", "p,bob,/files/*,allow\np,bob,/files/a.csv,deny", "/files/:name", "/files/a.csv", "/files/%2Fa.csv"},
+		{"slash at the start of a param", fiber.Config{}, "keyMatch2", "p,bob,/*,allow\np,bob,/user-bob.csv,deny", "/user-:name.:ext", "/user-bob.csv", "/user-/bob.csv"},
 		{"constant part in upper case", fiber.Config{}, "keyMatch2", "p,bob,/*,allow\np,bob,/docs/Q3Plan,deny", "/docs/:id", "/docs/Q3Plan", "/DOCS/Q3Plan"},
 		{"trailing slash on a strict router", fiber.Config{StrictRouting: true}, "keyMatch2", "p,bob,/*,allow\np,bob,/tickets,deny", "/tickets/:id?", "/tickets", "/tickets/"},
 	}
