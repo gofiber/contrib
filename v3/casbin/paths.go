@@ -77,21 +77,18 @@ func routePaths(c fiber.Ctx, allowAmbiguousSlashes bool) ([]string, bool) {
 	}
 	// Endpoint leaves out the handlers of a Use and what runs after a Next, so every route is looked at.
 	endpoint, slashed, host := c.Endpoint(), path+"/", servedHost(c)
-	registered := endpoint != nil && asRegistered(endpoint, sent[0])
+	exact := cfg
+	exact.CaseSensitive = true
 	for _, route := range c.App().Stack()[slices.Index(cfg.RequestMethods, c.Method())] {
 		// Most routes differ from the path before their first param already.
-		lead := route.Path
+		lead := utils.TrimRight(route.Path, '/')
 		if i := strings.IndexAny(lead, `:*+\`); i >= 0 {
 			lead = lead[:i]
 		}
-		if route.Path == "/" || !utils.HasPrefixFold(slashed, lead) || !servesHost(route, host) {
+		if lead == "" || !utils.HasPrefixFold(slashed, lead) || !servesHost(route, host) {
 			continue
 		}
-		// A Use on "/apiV1" in front of "/apiV1/getUser" would ask for "/apiv1/getUser", which no policy names. So
-		// it is left out if the path is spelled as registered. Otherwise it may be what answers the request.
-		if registered && route.IsMiddleware() && strings.HasPrefix(endpoint.Path, route.Path) {
-			continue
-		}
+		known := len(paths)
 		pattern, err := routePattern(route)
 		if err != nil || !serve(pattern...) {
 			return nil, false
@@ -100,6 +97,12 @@ func routePaths(c fiber.Ctx, allowAmbiguousSlashes bool) ([]string, bool) {
 			pattern[len(pattern)-1] += "/"
 			if !serve(append(pattern, "+")...) {
 				return nil, false
+			}
+			// A Use on "/apiV1" in front of "/apiV1/getUser" asks for "/apiv1/getUser", which no policy names. So
+			// that is left out if the path is spelled as registered. Otherwise it may be what answers the request.
+			if len(paths) > known && endpoint != nil && strings.HasPrefix(endpoint.Path, route.Path) &&
+				fiber.RoutePatternMatch(path, endpoint.Path, exact) {
+				paths = paths[:known]
 			}
 		}
 	}
@@ -165,24 +168,6 @@ func routePattern(route *fiber.Route) ([]string, error) {
 	plain.Path = fiber.RemoveEscapeChar(route.Path)
 	link, err := plain.URL(params)
 	return strings.Split(utils.TrimRight(link, '/'), "%00"), err
-}
-
-// asRegistered reports whether the padded path has the constant parts of the route in the letter case they are
-// registered in.
-func asRegistered(route *fiber.Route, path string) bool {
-	pattern, err := routePattern(route)
-	rest := fiber.RemoveEscapeChar(route.Path)
-	for i, part := range pattern {
-		kind, text := part[:min(i, 1)], part[min(i, 1):]
-		at := strings.Index(utilsstrings.ToLower(rest), utilsstrings.ToLower(text))
-		if at < 0 {
-			return false
-		}
-		pattern[i] = kind + rest[at:at+len(text)]
-		rest = rest[at+len(text):]
-	}
-	served, _ := servedPaths(pattern, path, path, true)
-	return err == nil && served != nil
 }
 
 // servedPaths returns the padded path as a route with the pattern can serve it: the constant parts folded, and every
