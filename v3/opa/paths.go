@@ -27,8 +27,6 @@ var (
 	// plainPath matches a path that the router and every handler read as it is, apart from its letter case. A dot
 	// needs another byte of the name behind it, as a param could be a dot segment otherwise.
 	plainPath = regexp.MustCompile(`^(?:/|(?:/(?:\.?[\w~!$&'()*+,;=:@-])+)+)$`)
-	// escaped matches what stands for itself in the path of a route, as the colon in `/v1\:run` does.
-	escaped = regexp.MustCompile(`\\.`)
 	// slashes turns what a handler may take for a slash into one.
 	slashes = strings.NewReplacer("%2F", "/", "%5C", "/", `\`, "/")
 	// rawDelims undoes url.PathEscape for the bytes a path may hold as they are.
@@ -151,18 +149,21 @@ func servesHost(route *fiber.Route, host string) bool {
 // routePattern returns the path of the route as the router compares it, cut in front of every param. The parts behind
 // the first one begin with ":" for a param, "~" for one that may be optional or "+" for a wildcard.
 func routePattern(route *fiber.Route) ([]string, error) {
-	params, rest := make(fiber.Map, len(route.Params)), escaped.ReplaceAllString(route.Path, "")
-	for _, param := range route.Params {
-		kind := "\x00:"
-		if strings.IndexAny(param, "*+") == 0 {
-			kind = "\x00+"
-		} else if _, rest, _ = strings.Cut(rest, ":"+param); strings.HasPrefix(rest, "?") ||
-			strings.HasPrefix(rest, "<") && strings.Contains(rest, ">?") || params[param] == "\x00~" {
-			kind = "\x00~"
-		}
-		params[param] = kind
+	kind := "\x00:"
+	if strings.Contains(route.Path, "?") {
+		kind = "\x00~" // only the router knows which param it belongs to
 	}
-	link, err := route.URL(params)
+	params := make(fiber.Map, len(route.Params))
+	for _, param := range route.Params {
+		params[param] = kind
+		if strings.IndexAny(param, "*+") == 0 {
+			params[param] = "\x00+"
+		}
+	}
+	// URL takes an escape at the start for a second slash and fails, so it gets the route without escapes.
+	plain := *route
+	plain.Path = fiber.RemoveEscapeChar(route.Path)
+	link, err := plain.URL(params)
 	return strings.Split(utils.TrimRight(link, '/'), "%00"), err
 }
 
