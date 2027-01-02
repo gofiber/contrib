@@ -1,13 +1,20 @@
 package newrelic
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
 	"github.com/newrelic/go-agent/v3/newrelic"
 	"github.com/stretchr/testify/assert"
@@ -644,15 +651,71 @@ func TestNoticedErrorOutlivesRequest(t *testing.T) {
 
 	var fiberErr *fiber.Error
 	assert.True(t, len(noticed) > 0 && errors.As(noticed[0].Error, &fiberErr))
+	assert.Equal(t, fiber.NewError(http.StatusBadRequest, "acme"), fiberErr)
 	assert.NotPanics(t, func() { _ = map[error]bool{noticed[0].Error: true} })
 }
 
-// newReportingApp returns an app whose GET / answers with handlerErr, and what New Relic got of it.
-func newReportingApp(t *testing.T, handlerErr error) (*fiber.App, *newrelic.ErrorInfo) {
+// The agent keeps what it got of an error until its harvest, and an error may quote the whole request body.
+func TestAgentDoesNotKeepWholeError(t *testing.T) {
+	const size = 8 << 20
+	heap := func() int64 {
+		runtime.GC()
+		runtime.GC() // what a sync.Pool holds survives the first
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		return int64(stats.HeapAlloc)
+	}
+
+	nrApp, _ := newAgent(t, func(cfg *newrelic.Config) { cfg.ErrorCollector.ErrorGroupCallback = nil })
+	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+		return c.SendStatus(http.StatusTeapot)
+	}})
+	app.Use(New(Config{Application: nrApp}))
+	app.Get("/", func(fiber.Ctx) error {
+		text := strings.Repeat("a", size)
+		return newrelic.Error{Message: text, Class: text, Attributes: map[string]any{"body": text}}
+	})
+
+	before := heap()
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusTeapot, resp.StatusCode)
+	assert.Less(t, heap()-before, int64(size/2))
+}
+
+func TestNoticedErrorHasClassOfCause(t *testing.T) {
+	noticed := newNoticedError(fmt.Errorf("lookup: %w", fiber.ErrForbidden), false)
+	assert.Equal(t, "*fiber.Error", noticed.ErrorClass())
+}
+
+func TestRecordedPanicOutlivesRequest(t *testing.T) {
+	kept := strings.Repeat("a", 4095)
+	buf := []byte(kept + strings.Repeat("€", 500)) // the first byte of "€" alone would still fit
+	panicErr := errors.New(utils.UnsafeString(buf))
+	nrApp, reported := newAgent(t, func(cfg *newrelic.Config) { cfg.ErrorCollector.RecordPanics = true })
+
+	var recovered any
+	app := fiber.New()
+	app.Use(recoverer.New(recoverer.Config{PanicHandler: func(_ fiber.Ctx, r any) error {
+		recovered = r
+		return nil
+	}}), New(Config{Application: nrApp}))
+	app.Get("/", func(fiber.Ctx) error { panic(panicErr) })
+
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+	assert.NoError(t, err)
+	assert.Equal(t, panicErr, recovered)
+	copy(buf, "b")
+	assert.Equal(t, kept, reported.Message)
+	assert.Equal(t, newrelic.PanicErrorClass, reported.Class)
+}
+
+// newAgent returns an agent that stays off the network, and the last error it got.
+func newAgent(t *testing.T, options ...newrelic.ConfigOption) (*newrelic.Application, *newrelic.ErrorInfo) {
 	t.Helper()
 
 	reported := new(newrelic.ErrorInfo)
-	nrApp, err := newrelic.NewApplication(
+	nrApp, err := newrelic.NewApplication(append([]newrelic.ConfigOption{
 		newrelic.ConfigAppName("test"),
 		newrelic.ConfigLicense("0123456789abcdef0123456789abcdef01234567"),
 		newrelic.ConfigEnabled(true),
@@ -661,10 +724,18 @@ func newReportingApp(t *testing.T, handlerErr error) (*fiber.App, *newrelic.Erro
 			*reported = info
 			return ""
 		}),
-	)
+	}, options...)...)
 	assert.NoError(t, err)
 	t.Cleanup(func() { nrApp.Shutdown(0) })
 
+	return nrApp, reported
+}
+
+// newReportingApp returns an app whose GET / answers with handlerErr, and what New Relic got of it.
+func newReportingApp(t *testing.T, handlerErr error) (*fiber.App, *newrelic.ErrorInfo) {
+	t.Helper()
+
+	nrApp, reported := newAgent(t)
 	app := fiber.New()
 	app.Use(New(Config{Application: nrApp}))
 	app.Get("/", func(fiber.Ctx) error { return handlerErr })
@@ -681,6 +752,31 @@ func TestReportedURLKeepsPort(t *testing.T) {
 		_, err := app.Test(r)
 		assert.NoError(t, err)
 		assert.Equal(t, "http://"+host+"/", reported.GetRequestURI())
+	}
+}
+
+// fasthttp's own path resolves an encoded slash and empty segments before "..", and so may name another resource.
+func TestReportedPathIsTheRoutedPath(t *testing.T) {
+	nrApp, reported := newAgent(t)
+
+	for _, tt := range []struct {
+		target, path string
+		unescapePath bool
+	}{
+		{target: "/users/42/..%2f77%2fx/..", path: "/users/42/"},
+		{target: "/users/42//..", path: "/users/42/"},
+		{target: "/files/a%2fb%20c", path: "/files/a%2Fb%20c"},
+		{target: "/files/a%2fb%2520c", path: "/files/a/b%2520c", unescapePath: true},
+	} {
+		app := fiber.New(fiber.Config{UnescapePath: tt.unescapePath})
+		app.Use(New(Config{Application: nrApp}), func(c fiber.Ctx) error {
+			assert.Equal(t, tt.path, createWebRequest(c, "", "", "", nil).URL.EscapedPath())
+			return fiber.ErrForbidden
+		})
+
+		_, err := app.Test(httptest.NewRequest(http.MethodGet, tt.target, http.NoBody))
+		assert.NoError(t, err)
+		assert.Equal(t, "http://example.com"+tt.path, reported.GetRequestURI())
 	}
 }
 
@@ -707,4 +803,155 @@ func TestNilPointerErrorDoesNotPanic(t *testing.T) {
 			assert.Equal(t, "500", noticed.GetHttpResponseCode())
 		})
 	}
+}
+
+// Looking into an error may meet a nil pointer further down, and the app's ErrorHandler need not look.
+func TestWrappedNilPointerDoesNotPanic(t *testing.T) {
+	nrApp, reported := newAgent(t)
+	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+		return c.SendStatus(http.StatusInternalServerError)
+	}})
+	app.Use(recoverer.New(), New(Config{Application: nrApp}))
+	app.Get("/", func(fiber.Ctx) error {
+		return fmt.Errorf("lookup: %w", (*url.Error)(nil))
+	})
+
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+	assert.NoError(t, err)
+	assert.Equal(t, "500", reported.Class, "the request was not reported")
+}
+
+// A timed-out handler goes on using its request: the status is not read from it, and no callback gets c.
+func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
+	for name, tt := range map[string]struct {
+		byHand, panics bool // in an app run by hand, timeout.New abandons that app's Ctx only
+		reported       string
+	}{
+		"same app":                      {reported: "504"},
+		"app run by hand":               {byHand: true, reported: "504"},
+		"app run by hand, then a panic": {byHand: true, panics: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var contextErr error
+			var marked bool
+			answered, done := make(chan struct{}), make(chan struct{})
+			handler := timeout.New(func(c fiber.Ctx) error {
+				defer close(done)
+				<-c.Context().Done()
+				c.Status(http.StatusTeapot)
+				<-answered
+				contextErr = c.Context().Err()
+				c.RequestCtx().VisitUserValuesAll(func(key, value any) {
+					if _, ok := key.(recordingKey); ok {
+						marked = value != nil
+					}
+				})
+				return nil
+			}, timeout.Config{
+				Timeout:   10 * time.Millisecond,
+				OnTimeout: func(c fiber.Ctx) error { return c.SendStatus(http.StatusGatewayTimeout) },
+			})
+			if tt.byHand {
+				inner := fiber.New()
+				inner.Get("/", handler)
+				handler = func(c fiber.Ctx) error {
+					inner.Handler()(c.RequestCtx())
+					return nil
+				}
+			}
+
+			nrApp, reported := newAgent(t)
+			called := false
+			app := fiber.New()
+			app.Use(recoverer.New(), New(Config{Application: nrApp, ErrorStatusCodeHandler: func(c fiber.Ctx, err error) int {
+				called = true
+				return DefaultErrorStatusCodeHandler(c, err)
+			}}))
+			if tt.panics {
+				app.Use(func(c fiber.Ctx) error { panic(c.Next()) })
+			}
+			app.Get("/", handler)
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+			close(answered)
+			<-done
+			assert.NoError(t, err)
+			assert.Equal(t, http.StatusGatewayTimeout, resp.StatusCode)
+			assert.Equal(t, tt.reported, reported.Class)
+			assert.False(t, called, "ErrorStatusCodeHandler got c")
+			assert.ErrorIs(t, contextErr, context.DeadlineExceeded, "the handler lost its deadline")
+			assert.True(t, marked, "the handler's user values were written to")
+		})
+	}
+}
+
+// A request is recorded once when a handler restarts routing, and not at all if Next skipped it.
+func TestRestartedRouting(t *testing.T) {
+	restart := func(c fiber.Ctx) error {
+		c.Path("/new")
+		return c.RestartRouting()
+	}
+	nrApp, _ := newAgent(t)
+	passes := 0
+	transactions := make(map[*newrelic.Transaction]bool)
+	app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, _ error) error { return restart(c) }})
+	app.Use(recoverer.New())
+	app.Use(New(Config{Application: nrApp, Next: func(fiber.Ctx) bool { return true }})) // decides for itself only
+	app.Use(New(Config{Application: nrApp, Next: func(c fiber.Ctx) bool {
+		if c.Path() == "/next-panics" {
+			passes++
+			panic("failed")
+		}
+		return c.Path() == "/skipped"
+	}}))
+	app.Use(func(c fiber.Ctx) error {
+		passes++
+		if txn := FromContext(c); txn != nil {
+			transactions[txn] = true
+		}
+		return c.Next()
+	})
+	app.Post("/restarts", restart)
+	app.Post("/skipped", restart)
+	app.Post("/fails", func(fiber.Ctx) error { return fiber.ErrForbidden })
+	app.Post("/panics", func(fiber.Ctx) error { panic("failed") })
+	app.Post("/new", func(c fiber.Ctx) error { return c.SendStatus(http.StatusOK) })
+
+	for _, tt := range []struct {
+		target, body string
+		transactions int
+	}{
+		{target: "/restarts", transactions: 1},
+		{target: "/skipped", transactions: 0},
+		// The ErrorHandler restarts these, after the first transaction has ended.
+		{target: "/fails", transactions: 2},
+		{target: "/panics", transactions: 2},
+		{target: "/next-panics", transactions: 1},                // none was started before
+		{target: "/refused", body: "too large", transactions: 1}, // recorded with its refusal
+	} {
+		passes = 0
+		clear(transactions)
+		_, _ = app.Test(httptest.NewRequest(http.MethodPost, tt.target, strings.NewReader(tt.body)))
+		assert.Equal(t, 2, passes, tt.target)
+		assert.Len(t, transactions, tt.transactions, tt.target)
+	}
+}
+
+// Fiber runs the Use chain for a request it refused to read, drops what that answers and answers the refusal.
+func TestRefusedRequest(t *testing.T) {
+	nrApp, reported := newAgent(t)
+	app := fiber.New(fiber.Config{BodyLimit: 1})
+	app.Use(New(Config{Application: nrApp}), func(c fiber.Ctx) error {
+		return c.SendStatus(http.StatusServiceUnavailable)
+	})
+
+	r := httptest.NewRequest(http.MethodPost, "/", http.NoBody)
+	r.TransferEncoding = []string{"gzip", "chunked"}
+	_, err := app.Test(r)
+	assert.Error(t, err, "Test reports the read error of a refused request")
+	assert.Empty(t, reported.TransactionName, "a 501 tells nothing about the service")
+
+	_, err = app.Test(httptest.NewRequest(http.MethodPost, "/", strings.NewReader("too large")))
+	assert.Error(t, err)
+	assert.Equal(t, "413", reported.GetHttpResponseCode())
 }
