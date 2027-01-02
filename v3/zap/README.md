@@ -46,26 +46,41 @@ zap.New(config ...zap.Config) fiber.Handler
 
 The `body` and `resBody` fields never read a body stream, and
 `bytesReceived` and `bytesSent` never read one to measure it. A request body
-that is a stream or whose `Content-Length` exceeds `BodyLimit` (possible with
-`fiber.Config{StreamRequestBody: true}`) is logged with an empty `body`, and
+that is a stream, or was one until a multipart form was read from it, or whose
+`Content-Length` exceeds `BodyLimit` (possible with
+`fiber.Config{StreamRequestBody: true}`), is logged with an empty `body`, and
 `bytesReceived` is the announced `Content-Length` (`0` when chunked). A
 streamed response (`SendStream`, `SendStreamWriter`, `SendFile`) is logged
 with an empty `resBody` unless `GetResBody` provides one, and its announced
 length as `bytesSent` (`0` when unknown).
-For a request Fiber's `timeout` middleware answered, `GetResBody` is not
-called: `resBody` is the body of the response the client received.
-Its handler may still be using the request, so, as in Fiber's logger, the
-entry leaves out `referer`, `ips`, `ua`, `queryParams`, `body` and
-`reqHeaders`, behind a trusted proxy also `ip` and `host`, and
-`bytesReceived` is only the announced `Content-Length`. `FieldsFunc` and
-`SkipResBody` should not read the request of such a `c` either.
+For a request Fiber's `timeout` middleware answered, `status` and `resBody` are
+those of the response the client received. Its handler may still be using `c`,
+so, as in Fiber's logger, the entry leaves out `referer`, `ips`, `ua`,
+`queryParams`, `body` and `reqHeaders`, behind a trusted proxy also `ip` and
+`host`. `method`, `path`, `url`, `protocol`, `host` and `bytesReceived`, which is
+only the announced `Content-Length`, are those the request arrived with.
+`FieldsFunc`, `GetResBody` and `SkipResBody` are not called; with `SkipResBody`
+set, such an entry has no `resBody`.
 As Fiber's logger does, the logger returns the timeout error for such a request,
 so middleware registered before it, such as `cache`, leaves that response alone;
 an error-handling middleware registered before it should check `c.IsAbandoned()`
-before it writes a response.
-A multipart form that fasthttp parsed within `BodyLimit` is marshaled back for
+before it writes a response. Register the logger before `timeout.New`: after it,
+the logger runs before that middleware answers.
+The logger runs the application's error handler on an error the chain returned,
+so that the entry has the status the client receives. A request is logged once,
+also when that error handler or a handler behind the logger calls
+`c.RestartRouting()`, and one that `Next` or `SkipURIs` skipped stays out of the
+log, whatever path it is rerouted to.
+A request the server refused to read, such as one over `BodyLimit`, is logged
+with the status of the refusal and the error the `Use` chain returned. Fiber
+answers it after the logger has run, so `resBody` is empty and `bytesSent` is `0`.
+A multipart form that fasthttp pre-parsed within `BodyLimit` is marshaled back for
 `body`, as in Fiber's logger; use `SkipBody` to leave it out. `body` does not
 decode a `Content-Encoding`: such a body is logged as received.
+`reqHeaders` logs every request header as a field of its own, under its canonical
+name such as `User-Agent`. Start the names of your own fields, and the keys of a
+JSON encoder, with a lower-case letter, so that no header can have the same name,
+and read the entries with a parser that respects case.
 
 ### Example
 

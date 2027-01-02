@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/gofiber/fiber/v3"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/valyala/fasthttp"
 	"go.uber.org/zap"
@@ -153,6 +156,73 @@ func Test_StreamedMultipartForm_NotMarshaled(t *testing.T) {
 		"bytesReceived": int64(len(body)),
 		"body":          "",
 	}, logs.All()[0].ContextMap())
+}
+
+// A form read off a stream is all that is left of the body, and Body would write it back with its files.
+func Test_ParsedMultipartForm(t *testing.T) {
+	const form = "--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--b--\r\n"
+
+	for _, tc := range []struct {
+		name              string
+		streamed, chunked bool
+		body              string
+		received          int
+	}{
+		{name: "off a stream", streamed: true, received: len(form)},
+		{name: "off a chunked stream", streamed: true, chunked: true},
+		{name: "out of a buffered body", chunked: true, body: form, received: len(form)},
+		{name: "by fasthttp", body: form, received: len(form)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, logs := setupLogsCapture()
+
+			app := fiber.New(fiber.Config{StreamRequestBody: tc.streamed})
+			app.Use(New(Config{Logger: logger, Fields: []string{"bytesReceived", "body", "resBody"}}))
+			app.Post("/", func(c fiber.Ctx) error {
+				value := c.FormValue("field")
+				c.Request().Header.SetContentType(fiber.MIMETextPlain) // the form stays, whatever the header says
+				return c.SendString(value)
+			})
+
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form))
+			req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=b")
+			if tc.chunked {
+				req.ContentLength = -1
+				req.TransferEncoding = []string{"chunked"}
+			}
+			_, err := app.Test(req)
+			assert.NoError(t, err)
+			assert.Equal(t, map[string]any{
+				"bytesReceived": int64(tc.received),
+				"body":          tc.body,
+				"resBody":       "value",
+			}, logs.All()[0].ContextMap())
+		})
+	}
+}
+
+// Looking for the body must not cost a copy of the form either. Not parallel: it reads the allocations of the whole process.
+func Test_ParsedMultipartForm_NotCopied(t *testing.T) {
+	const size = 1 << 20
+	form := "--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\n" + strings.Repeat("A", size) + "\r\n--b--\r\n"
+	logger, _ := setupLogsCapture()
+	var before, after runtime.MemStats
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Use(func(c fiber.Ctx) error {
+		defer runtime.ReadMemStats(&after)
+		return c.Next()
+	}, New(Config{Logger: logger, Fields: []string{"bytesReceived", "body"}}))
+	app.Post("/", func(c fiber.Ctx) error {
+		_, err := c.Request().MultipartForm()
+		runtime.ReadMemStats(&before)
+		return err
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form))
+	req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=b")
+	_, err := app.Test(req)
+	assert.NoError(t, err)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(size))
 }
 
 // go test -run Test_StreamedResponse_NotBuffered
@@ -460,6 +530,34 @@ func Test_Req_Headers(t *testing.T) {
 	assert.Equal(t, expected, logs.All()[0].ContextMap())
 }
 
+// With DisableHeaderNormalizing headers keep the spelling they were sent in, and "ip" would pass for that field.
+func Test_Req_Headers_CanonicalNames(t *testing.T) {
+	app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+	logger, logs := setupLogsCapture()
+
+	app.Use(New(Config{
+		Logger: logger,
+		Fields: []string{"ip", "reqHeaders"},
+	}))
+
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header = http.Header{
+		"ip":            {"192.0.2.1"},
+		"X-Tag":         {"a"},
+		"x-tag":         {"b"},
+		"authorization": {"secret"},
+	}
+	_, err := app.Test(req)
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]any{
+		"ip":            "0.0.0.0",
+		"Host":          "example.com",
+		"Ip":            "192.0.2.1",
+		"X-Tag":         []any{"a", "b"},
+		"Authorization": "[REDACTED]",
+	}, logs.All()[0].ContextMap())
+}
+
 // go test -run Test_LoggerLevelsAndMessages
 func Test_LoggerLevelsAndMessages(t *testing.T) {
 	app := fiber.New()
@@ -611,6 +709,96 @@ func Test_Logger_MountedErrorHandler(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	assert.Equal(t, nil, err)
 	assert.Equal(t, "handled by the mounted app", string(body))
+}
+
+// A chain restarted behind the loggers returns its error to whoever restarted it, and each logger writes one entry for
+// the request, or none if it was to skip it. Once they are done, a restart in front of them is logged again.
+func Test_Logger_RestartedRouting(t *testing.T) {
+	for path, tc := range map[string]struct{ handled, entries int }{
+		"/behind":      {handled: 1, entries: 1},
+		"/in-front":    {handled: 2, entries: 2},
+		"/skipped":     {handled: 1, entries: 0},
+		"/panics":      {handled: 2, entries: 1}, // recover hands the panic to the error handler, which restarts routing
+		"/next-panics": {handled: 2, entries: 1},
+	} {
+		t.Run(path, func(t *testing.T) {
+			handled := 0
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				if handled++; handled < 10 { // without a limit, a failure would overflow the stack
+					c.Path("/error")
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			first, firstLogs := setupLogsCapture()
+			second, secondLogs := setupLogsCapture()
+			app.Use(recoverer.New(), func(c fiber.Ctx) error {
+				if c.Path() != "/in-front" {
+					return c.Next()
+				}
+				assert.NoError(t, c.Next())
+				c.Path("/missing")
+				return c.RestartRouting()
+			},
+				New(Config{Logger: first, SkipURIs: []string{"/skipped"}}),
+				New(Config{Logger: second, Next: func(c fiber.Ctx) bool {
+					if c.Path() == "/next-panics" {
+						panic("x")
+					}
+					return c.Path() == "/skipped"
+				}}),
+			)
+			app.Get("/behind", func(c fiber.Ctx) error {
+				c.Path("/missing")
+				err := c.RestartRouting()
+				assert.ErrorIs(t, err, fiber.ErrNotFound)
+				return err
+			})
+			app.Get("/panics", func(fiber.Ctx) error { panic("x") })
+
+			_, err := app.Test(httptest.NewRequest(http.MethodGet, path, nil))
+			assert.NoError(t, err)
+			assert.Equal(t, tc.handled, handled)
+			assert.Equal(t, tc.entries, firstLogs.Len())
+			assert.Equal(t, tc.entries, secondLogs.Len())
+		})
+	}
+}
+
+// Fiber runs the Use chain for a request it refused to read, and then the error handler, once, for the refusal.
+func Test_Logger_RefusedRequest(t *testing.T) {
+	for name, next := range map[string]fiber.Handler{
+		"chain fails":   func(fiber.Ctx) error { return fiber.ErrForbidden },
+		"chain answers": func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusServiceUnavailable) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			logger, logs := setupLogsCapture()
+
+			var handled []error
+			app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+				if handled = append(handled, err); len(handled) < 10 {
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(New(Config{
+				Logger:     logger,
+				Fields:     []string{"status", "resBody", "bytesSent"},
+				GetResBody: func(c fiber.Ctx) []byte { return c.Response().Body() },
+			}), next)
+
+			_, err := app.Test(httptest.NewRequest(http.MethodPost, "/", strings.NewReader("too large")))
+			assert.Error(t, err, "Test reports the read error of a refused request")
+			assert.Equal(t, []error{fiber.ErrRequestEntityTooLarge}, handled)
+			assert.Equal(t, 1, logs.Len())
+			assert.Equal(t, zap.WarnLevel, logs.All()[0].Level)
+			assert.Equal(t, map[string]any{
+				"status":    int64(fiber.StatusRequestEntityTooLarge),
+				"resBody":   "",
+				"bytesSent": int64(0),
+			}, logs.All()[0].ContextMap())
+		})
+	}
 }
 
 // go test -race -run Test_Logger_TimedOutHandler
@@ -784,6 +972,133 @@ func Test_Logger_TimedOutHandler_Request(t *testing.T) {
 
 			assert.Equal(t, tc.want, logs.All()[0].ContextMap())
 		})
+	}
+}
+
+// A timed-out handler goes on using its request: the entry has what was read before it ran, and no callback gets c.
+func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
+	for name, tc := range map[string]struct {
+		path string // "/missing" gets to the handler by a restart of the error handler
+		// byHand puts the handler in an app run on c.RequestCtx(): timeout.New then abandons that app's Ctx.
+		byHand, underLongerTimeout bool
+		returns                    func(chainErr error) error // what the error handler returns instead of the restarted chain's error
+	}{
+		"same app":                               {path: "/upload"},
+		"restarted chain":                        {path: "/missing"},
+		"restarted chain, error kept":            {path: "/missing", returns: func(error) error { return nil }},
+		"restarted chain, other error":           {path: "/missing", returns: func(error) error { return fiber.ErrNotFound }},
+		"app run by hand":                        {path: "/upload", byHand: true},
+		"app run by hand under a longer timeout": {path: "/upload", byHand: true, underLongerTimeout: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rewritten, answered, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			// What the handler finds on its request after the client got its answer.
+			var status int
+			var marked bool
+			handler := timeout.New(func(c fiber.Ctx) error {
+				defer close(done)
+				// As a proxy or the reading of a streamed body would.
+				c.Method(fiber.MethodPut)
+				c.Path("/late")
+				c.Request().SetRequestURI("/late?b=2")
+				c.Request().SetHost("late.example")
+				c.Request().Header.SetProtocol("HTTP/1.0")
+				c.Request().Header.SetContentLength(9)
+				close(rewritten)
+				<-answered
+				status = c.Response().StatusCode()
+				c.RequestCtx().VisitUserValuesAll(func(key, value any) {
+					if _, ok := key.(handlingErrorKey); ok {
+						marked = value != nil
+					}
+				})
+				return nil
+			}, timeout.Config{Timeout: 10 * time.Millisecond})
+			if tc.byHand {
+				inner := fiber.New()
+				inner.Post("/upload", handler)
+				handler = func(c fiber.Ctx) error {
+					inner.Handler()(c.RequestCtx())
+					return nil
+				}
+			}
+
+			logger, logs := setupLogsCapture()
+			mw := New(Config{
+				Logger:      logger,
+				Fields:      []string{"status", "method", "path", "url", "host", "protocol", "bytesReceived", "resBody", "error"},
+				FieldsFunc:  func(fiber.Ctx) []zap.Field { return []zap.Field{zap.Bool("FieldsFunc", true)} },
+				SkipResBody: func(fiber.Ctx) bool { return false },
+			})
+			if tc.underLongerTimeout {
+				mw = timeout.New(mw, timeout.Config{Timeout: time.Minute})
+			}
+
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+				c.Path("/upload")
+				err := c.RestartRouting()
+				if tc.returns != nil {
+					return tc.returns(err)
+				}
+				return err
+			}})
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				assert.Equal(t, fiber.ErrServiceUnavailable, err)
+				assert.True(t, c.IsAbandoned())
+				return err
+			}, mw)
+			app.Post("/upload", func(c fiber.Ctx) error {
+				defer func() { <-rewritten }()
+				return c.Next()
+			}, handler)
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodPost, tc.path+"?a=1", bytes.NewReader([]byte("body"))))
+			close(answered)
+			<-done
+			assert.NoError(t, err)
+			assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+			assert.Equal(t, fiber.StatusOK, status, "the handler's response was written to")
+			assert.True(t, marked, "the handler's locals were written to")
+			assert.Equal(t, 1, logs.Len())
+			assert.Equal(t, map[string]any{
+				"status":        int64(fiber.StatusServiceUnavailable),
+				"method":        fiber.MethodPost,
+				"path":          tc.path,
+				"url":           tc.path + "?a=1",
+				"host":          "example.com",
+				"protocol":      "HTTP/1.1",
+				"bytesReceived": int64(len("body")),
+				"error":         fiber.ErrServiceUnavailable.Message,
+			}, logs.All()[0].ContextMap())
+		})
+	}
+}
+
+// go test -race: looking up a header writes to it, and the loggers on both sides of a timeout read the same response.
+func Test_Logger_TimedOutHandler_TwoLoggers(t *testing.T) {
+	logger, logs := setupLogsCapture()
+	cfg := Config{Logger: logger, Fields: []string{"status", "requestId"}}
+
+	app := fiber.New()
+	app.Use(New(cfg), timeout.New(New(cfg), timeout.Config{
+		Timeout: 10 * time.Millisecond,
+		OnTimeout: func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderXRequestID, "id")
+			return c.SendStatus(fiber.StatusGatewayTimeout)
+		},
+	}), func(c fiber.Ctx) error {
+		for c.RequestCtx().LastTimeoutErrorResponse() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	})
+
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.NoError(t, err)
+	assert.Eventually(t, func() bool { return logs.Len() == 2 }, 5*time.Second, time.Millisecond)
+	for _, entry := range logs.All() {
+		assert.Equal(t, map[string]any{"status": int64(fiber.StatusGatewayTimeout), "requestId": "id"}, entry.ContextMap())
 	}
 }
 
