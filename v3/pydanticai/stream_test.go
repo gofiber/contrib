@@ -3,6 +3,7 @@ package pydanticai
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1340,6 +1341,14 @@ func (d receiverDeps) SetAGUIRunInput(input agui.ForwardedInput) error {
 	return d.err
 }
 
+// refusesOnce refuses the first input that it is given, as deps do that check a request once.
+type refusesOnce struct{ once *sync.Once }
+
+func (d refusesOnce) SetAGUIRunInput(agui.ForwardedInput) (err error) {
+	d.once.Do(func() { err = fiber.ErrForbidden })
+	return err
+}
+
 func Test_AGUI_DepsThatReceiveTheInput(t *testing.T) {
 	t.Parallel()
 
@@ -1390,6 +1399,19 @@ func Test_AGUI_DepsThatReceiveTheInput(t *testing.T) {
 		require.Nil(t, end.run, "the agent did not start the run")
 		require.False(t, called.Load())
 	})
+
+	t.Run("are not given it again once they refused it", func(t *testing.T) {
+		t.Parallel()
+
+		model, called := unreachableModel()
+		app := newApp("/agui", AGUI(ai.NewAgent[refusesOnce, string](model), AGUIConfig[refusesOnce]{
+			Deps: func(fiber.Ctx) (refusesOnce, error) { return refusesOnce{once: new(sync.Once)}, nil },
+		}))
+
+		_, stream := post(t, app, "/agui", body)
+		require.Equal(t, "Forbidden", aguiFailure(t, stream))
+		require.False(t, called.Load(), "the agent ran for an input that its deps refused")
+	})
 }
 
 func Test_AGUI_APanicWhileTheRequestIsCheckedEndsTheStreamWithAnError(t *testing.T) {
@@ -1410,7 +1432,7 @@ func Test_AGUI_APanicWhileTheRequestIsCheckedEndsTheStreamWithAnError(t *testing
 	require.Equal(t, fiber.StatusOK, resp.StatusCode)
 	require.Equal(t, "Internal Server Error", aguiFailure(t, body))
 	require.ErrorContains(t, receive(t, closed, "OnClose"), "panic in the run: bug in SetAGUIRunInput")
-	require.EqualValues(t, 2, calls.Load(), "the check and the run")
+	require.EqualValues(t, 1, calls.Load(), "the run fails with the panic of the check")
 	require.Equal(t, 1, strings.Count(logs.String(), "panic in the run: bug in SetAGUIRunInput"), "logged once")
 	require.False(t, called.Load())
 }
@@ -1702,6 +1724,108 @@ func Test_RejectsEncodedBodiesWhateverTheSpellingOfTheHeader(t *testing.T) {
 			require.Equal(t, fiber.StatusOK, status(http.Header{"content-encoding": {"identity"}}))
 			require.Equal(t, fiber.StatusOK, status(http.Header{"content-encoding": {""}}))
 		})
+	}
+}
+
+func Test_RejectsLongIDs(t *testing.T) {
+	t.Parallel()
+
+	agent := ai.NewAgent[struct{}, string](fakes.NewTestModel())
+	aguiLimit := func(limit int) fiber.Handler { return AGUI(agent, AGUIConfig[struct{}]{MaxIDBytes: limit}) }
+	for name, test := range map[string]struct {
+		body    string
+		handler func(limit int) fiber.Handler
+	}{
+		"AG-UI threadId": {strings.Replace(aguiBody, "thread-1", "%s", 1), aguiLimit},
+		"AG-UI runId":    {strings.Replace(aguiBody, "run-1", "%s", 1), aguiLimit},
+		"Vercel id": {strings.Replace(vercelBody, "chat-1", "%s", 1), func(limit int) fiber.Handler {
+			return Vercel(agent, VercelConfig[struct{}]{MaxIDBytes: limit})
+		}},
+		"Run conversation_id": {`{"prompt":"Hello","conversation_id":"%s"}`, func(limit int) fiber.Handler {
+			return Run(agent, RunConfig[struct{}, string]{MaxIDBytes: limit})
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			status := func(limit int, id string) int {
+				resp, _ := post(t, newApp("/", test.handler(limit)), "/", fmt.Sprintf(test.body, id))
+				return resp.StatusCode
+			}
+			require.Equal(t, fiber.StatusOK, status(0, strings.Repeat("a", 256)))
+			require.Equal(t, fiber.StatusBadRequest, status(0, strings.Repeat("a", 257)))
+			// The decoded ID counts, which has three bytes for each invalid one.
+			require.Equal(t, fiber.StatusBadRequest, status(0, strings.Repeat("\xff", 86)))
+			require.Equal(t, fiber.StatusOK, status(300, strings.Repeat("a", 300)))
+			require.Panics(t, func() { test.handler(-1) })
+		})
+	}
+}
+
+func Test_RejectsTooManyArrayElements(t *testing.T) {
+	t.Parallel()
+
+	const (
+		// The arrays of this request have three elements without those of the first message.
+		vercelWith = `{"trigger":"submit-message","id":"chat-1","messages":[{"id":"1","role":"assistant",%s},` +
+			`{"id":"2","role":"user","parts":[{"type":"text","text":"Hello, you, there"}]}]}`
+		// What an earlier run left pending is JSON in a string of the metadata, with JSON in a string again.
+		// The list of entries has one element, and that of the messages in the entry %s.
+		pending  = `"metadata":{"pydantic_ai_go_pending_messages":"[{\"enqueue_id\":\"1\",\"priority\":\"asap\",\"messages\":\"%s\"}]"}`
+		enqueued = `"parts":[{"type":"data-enqueued-messages","data":{"messages":[{"id":"3","role":"assistant",%s}]}}]`
+		message  = `[{\\\"kind\\\":\\\"request\\\",\\\"parts\\\":[{\\\"part_kind\\\":\\\"user-prompt\\\",\\\"content\\\":\\\"a, b, c, d, e, f, g\\\"}]}]`
+	)
+	agent := ai.NewAgent[struct{}, string](fakes.NewTestModel())
+	handlers := map[string]fiber.Handler{
+		"/agui": AGUI(agent, AGUIConfig[struct{}]{MaxArrayElements: 8}),
+		"/chat": Vercel(agent, VercelConfig[struct{}]{MaxArrayElements: 8}),
+		"/mcp":  MCP(agent),
+	}
+	for name, test := range map[string]struct {
+		path, body string
+		status     int
+	}{
+		"AG-UI, at the limit": {"/agui", strings.Replace(aguiBody, "{", `{"state":["[,,,,]",{},0,1,2,3],`, 1), fiber.StatusOK},
+		"AG-UI, above it":     {"/agui", strings.Replace(aguiBody, "{", `{"state":[0,1,2,3,4,5,6,7],`, 1), fiber.StatusRequestEntityTooLarge},
+		"Vercel, at the limit": {"/chat", fmt.Sprintf(vercelWith,
+			`"parts":[{"type":"text"},{"type":"text"},{"type":"text"},{"type":"text"},{"type":"text"}]`), fiber.StatusOK},
+		"Vercel, above it": {"/chat", fmt.Sprintf(vercelWith,
+			`"parts":[{"type":"text"},{"type":"text"},{"type":"text"},{"type":"text"},{"type":"text"},{"type":"text"}]`), fiber.StatusRequestEntityTooLarge},
+		"Vercel, pending, with commas in the text":    {"/chat", fmt.Sprintf(vercelWith, fmt.Sprintf(pending, message)), fiber.StatusOK},
+		"Vercel, pending, at the limit with the body": {"/chat", fmt.Sprintf(vercelWith, fmt.Sprintf(pending, `[0,1,2,3]`)), fiber.StatusOK},
+		"Vercel, pending, above it with the body":     {"/chat", fmt.Sprintf(vercelWith, fmt.Sprintf(pending, `[0,1,2,3,4]`)), fiber.StatusRequestEntityTooLarge},
+		"Vercel, pending, with escaped commas":        {"/chat", fmt.Sprintf(vercelWith, fmt.Sprintf(pending, `[0\\u002c1\\u002c2\\u002c3\\u002c4]`)), fiber.StatusRequestEntityTooLarge},
+		"Vercel, enqueued, with commas in the text": {"/chat", fmt.Sprintf(vercelWith, fmt.Sprintf(enqueued,
+			`"parts":[{"type":"text","text":"a, b, c, d, e, f, g, h, i, j"}]`)), fiber.StatusOK},
+		"Vercel, enqueued, above it with the body": {"/chat", fmt.Sprintf(vercelWith, fmt.Sprintf(enqueued, fmt.Sprintf(pending, `[0,1,2]`))), fiber.StatusRequestEntityTooLarge},
+		"MCP, above the default": {"/mcp", strings.Replace(callMessage, `"arguments"`,
+			`"x":[0`+strings.Repeat(",0", 100_000)+`],"arguments"`, 1), fiber.StatusRequestEntityTooLarge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// Above the BodyLimit, fasthttp streams the body, and the handler reads it.
+			for _, config := range []fiber.Config{{}, {StreamRequestBody: true, BodyLimit: 1}} {
+				resp, body := post(t, newApp(test.path, handlers[test.path], config), test.path, test.body)
+				require.Equal(t, test.status, resp.StatusCode, body)
+			}
+		})
+	}
+	require.Panics(t, func() { Vercel(agent, VercelConfig[struct{}]{MaxArrayElements: -1}) })
+}
+
+func Test_arrayElements(t *testing.T) {
+	t.Parallel()
+
+	for body, want := range map[string]int{
+		`{"a":1,"b":{"c":2,"d":3}}`:               0,
+		` [1, 2, 3] `:                             3,
+		`[[1,2],[{"a":3,"b":[4]}]]`:               6,
+		`{"a":["[1,2]","\"[,","\\",{"b":",:,"}]}`: 4,
+		`[{},[]]`: 4, // an empty object or array counts as one
+		`"[1,2`:   0,
+	} {
+		require.Equal(t, want, arrayElements([]byte(body)), body)
 	}
 }
 
@@ -2959,6 +3083,27 @@ func Test_APanicWhileValidatingTheArgumentsOfAToolCallEndsTheRunWithAnError(t *t
 	require.Contains(t, logs.String(), "goroutine ", "the stack of the panic")
 }
 
+type unencodableArgs struct{}
+
+func (unencodableArgs) MarshalJSON() ([]byte, error) { panic("bug in MarshalJSON of the arguments") }
+
+// The agent encodes valid arguments again. One call is enough to see who recovers a panic of that:
+// with more calls, a panic that nothing recovers would end the test binary.
+func Test_Run_APanicWhileEncodingTheArgumentsOfAToolCallFailsTheRun(t *testing.T) {
+	// Not parallel: captureLog replaces the global log.
+	captureLog(t)
+
+	agent := ai.NewAgent[struct{}, string](toolCallsModel("checked"))
+	ai.AddSimpleTool(agent, "checked", func(context.Context, unencodableArgs) (string, error) { return "ok", nil })
+	app, ends, recovered := runBehindRecover(agent)
+
+	resp, body := post(t, app, "/ask", runBody)
+	require.Empty(t, recovered, "Run recovered the panic, not the recover middleware")
+	require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+	require.Equal(t, "Internal Server Error", body)
+	require.ErrorContains(t, receive(t, ends, "OnRunEnd").err, "panic in the run: bug in MarshalJSON of the arguments")
+}
+
 func Test_ARunThatAToolCanceledEndsWithoutAnError(t *testing.T) {
 	t.Parallel()
 
@@ -3225,13 +3370,37 @@ func Test_ARequestCtxBuiltWithInit(t *testing.T) {
 	require.NoError(t, receive(t, closed, "OnClose"))
 }
 
+// The adaptor of net/http gives a request a stand-in for its connection, which the next one gets,
+// too: the stream leaves it alone, and is cut all the same. This one panics.
+func Test_AnOverdueStreamWithoutItsConnectionIsCut(t *testing.T) {
+	t.Parallel()
+
+	app := newApp("/agui", AGUI(ai.NewAgent[struct{}, string](fakes.NewTestModel()), AGUIConfig[struct{}]{
+		Timeout: time.Nanosecond, WriteTimeout: time.Nanosecond,
+	}))
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init2(struct{ net.Conn }{}, nil, true)
+	ctx.Request.Header.SetMethod(fiber.MethodPost)
+	ctx.Request.SetRequestURI("/agui")
+	ctx.Request.Header.SetContentType(fiber.MIMEApplicationJSON)
+	ctx.Request.SetBodyString(aguiBody)
+
+	require.NotPanics(t, func() {
+		app.Handler()(ctx)
+		require.Equal(t, sse.ErrWriteTimeout.Error(), string(ctx.Response.Body()))
+	})
+}
+
 // app.Test hands the body over once the handler is done, so these tests use a real socket.
 
-func listen(t *testing.T, app *fiber.App) string {
+func listen(t *testing.T, app *fiber.App, wrap ...func(net.Listener) net.Listener) string {
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	for _, wrapped := range wrap {
+		ln = wrapped(ln)
+	}
 	served := make(chan error, 1)
 	go func() {
 		served <- app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true})
@@ -3589,6 +3758,118 @@ func Test_TheEndOfAStreamToAClientThatStoppedReadingIsCut(t *testing.T) {
 			require.NoError(t, err, "the connection of the client was not closed")
 		})
 	}
+}
+
+// slowConn delays every write, as a client that reads slowly but steadily does.
+type slowConn struct {
+	net.Conn
+	deadline time.Time
+	last     *atomic.Pointer[time.Time] // the deadline of the last write
+}
+
+func (c *slowConn) SetWriteDeadline(deadline time.Time) error {
+	c.deadline = deadline
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func (c *slowConn) Write(p []byte) (int, error) {
+	deadline := c.deadline
+	c.last.Store(&deadline)
+	time.Sleep(10 * time.Millisecond)
+	return c.Conn.Write(p)
+}
+
+type slowListener struct {
+	net.Listener
+	last atomic.Pointer[time.Time]
+}
+
+func (l *slowListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	return &slowConn{Conn: conn, last: &l.last}, err
+}
+
+// No write takes as long as the write timeout, but all of them together take longer.
+func Test_AnOverdueStreamToASlowClientIsCut(t *testing.T) {
+	t.Parallel()
+
+	// The answer is one event, which the server still writes when the run has completed.
+	oneEvent := ai.NewAgent[struct{}, string](answeringModel(strings.Repeat("y", 512<<10)))
+	for _, test := range []struct {
+		name         string
+		agent        *ai.Agent[struct{}, string]
+		timeout      time.Duration
+		writeTimeout time.Duration
+		shutdown     bool
+		ended        error
+		cut          bool
+	}{
+		{name: "Timeout during the run", agent: talkativeAgent(), timeout: 500 * time.Millisecond, ended: context.DeadlineExceeded, cut: true},
+		{name: "Timeout after the run", agent: oneEvent, timeout: 500 * time.Millisecond},
+		{name: "shutdown during the run", agent: talkativeAgent(), shutdown: true, ended: ai.ErrRunCancelled, cut: true},
+		{name: "shutdown after the run", agent: oneEvent, shutdown: true, cut: true},
+		{name: "WriteTimeout turned off", agent: slowAgent(), timeout: 100 * time.Millisecond, writeTimeout: -1, ended: context.DeadlineExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			ends := make(chan error, 1)
+			app := newApp("/agui", AGUI(test.agent, AGUIConfig[struct{}]{
+				Timeout: test.timeout, WriteTimeout: cmp.Or(test.writeTimeout, 500*time.Millisecond), CancelOnShutdown: test.shutdown,
+				OnRunEnd: func(_ struct{}, _ *ai.RunInfo, err error) { ends <- err },
+			}))
+			var listener slowListener
+			url := listen(t, app, func(ln net.Listener) net.Listener {
+				listener.Listener = ln
+				return &listener
+			})
+			response, _ := openStream(t, url+"/agui", aguiBody)
+			_, _ = io.CopyN(io.Discard, response.Body, 4<<10) // The model has answered.
+			read := make(chan error, 1)
+			go func() {
+				_, err := io.Copy(io.Discard, response.Body)
+				read <- err
+			}()
+
+			if test.ended == nil {
+				require.NoError(t, receive(t, ends, "OnRunEnd"))
+			}
+			if test.shutdown {
+				require.NoError(t, app.ShutdownWithTimeout(observeTimeout))
+			}
+			if test.ended != nil {
+				require.ErrorIs(t, receive(t, ends, "OnRunEnd"), test.ended)
+			}
+			err := receive(t, read, "the end of the response")
+			if test.cut {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the client decided how long the stream went on")
+				require.LessOrEqual(t, time.Until(*listener.last.Load()), time.Duration(0), "the last write had more than the rest of the time")
+			} else {
+				require.NoError(t, err, "the stream was cut")
+			}
+		})
+	}
+}
+
+func Test_AnOverdueStreamIsCutBeforeItsRunEnds(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	agent := ai.NewAgent[struct{}, string](fakes.NewFunctionModel(func(
+		context.Context, []ai.ModelMessage, ai.ModelRequestParams,
+	) (*ai.ModelResponse, error) {
+		<-release // ignores its context
+		return textResponse("late"), nil
+	}))
+	app := newApp("/agui", AGUI(agent, AGUIConfig[struct{}]{
+		Timeout: 500 * time.Millisecond, WriteTimeout: 500 * time.Millisecond, HeartbeatInterval: time.Millisecond,
+	}))
+	url := listen(t, app, func(ln net.Listener) net.Listener { return &slowListener{Listener: ln} })
+	response, _ := openStream(t, url+"/agui", aguiBody)
+
+	_, err := io.Copy(io.Discard, response.Body)
+	close(release)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the connection stayed open until the run ended")
 }
 
 func Test_TimeoutLeavesTheClientOfARunThatIsSlowToEnd(t *testing.T) {
@@ -4045,4 +4326,15 @@ func Benchmark_AGUI(b *testing.B) {
 
 func Benchmark_Vercel(b *testing.B) {
 	benchmarkStream(b, "/chat", vercelBody, Vercel[struct{}, string])
+}
+
+func Test_InvalidPendingMessagesDoNotRaiseTheElementLimit(t *testing.T) {
+	t.Parallel()
+
+	limits := requestLimits{maxArrayElements: 10}
+	pending := func(text string) vercel.UIMessage {
+		return vercel.UIMessage{Metadata: map[string]any{ai.PendingMessagesMetadataKey: text}}
+	}
+	messages := []vercel.UIMessage{pending(strings.Repeat(":", 100)), pending("[" + strings.Repeat("0,", 50) + "0]")}
+	require.ErrorIs(t, limits.checkPending(messages, 0), errTooManyElements)
 }

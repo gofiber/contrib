@@ -1,6 +1,7 @@
 package pydanticai
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -270,6 +271,27 @@ func Test_Run_CustomPromptOwnsTheRequest(t *testing.T) {
 		resp, _ := do(t, app, method, "/ask", fiber.MIMETextPlain, "Hello")
 		require.Equal(t, fiber.StatusOK, resp.StatusCode, method)
 	}
+}
+
+// The application can keep the messages of a run, while c.Query is valid for one request only.
+func Test_Run_CustomPromptIsCopied(t *testing.T) {
+	t.Parallel()
+
+	var kept []string
+	handler := newApp("/ask", Run(ai.NewAgent[struct{}, string](fakes.NewTestModel()), RunConfig[struct{}, string]{
+		Prompt:   func(c fiber.Ctx) (string, error) { return c.Query("q"), nil },
+		OnRunEnd: func(_ struct{}, run *ai.RunInfo, _ error) { kept = append(kept, run.Prompt().Content) },
+	})).Handler()
+
+	// The second request is read into the RequestCtx of the first, as the server does with its pool.
+	ctx := new(fasthttp.RequestCtx)
+	for _, prompt := range []string{"first", "other"} {
+		ctx.Request.Reset()
+		ctx.Request.Header.SetMethod(fiber.MethodPost)
+		ctx.Request.SetRequestURI("/ask?q=" + prompt)
+		handler(ctx)
+	}
+	require.Equal(t, []string{"first", "other"}, kept)
 }
 
 func Test_Run_CustomRespond(t *testing.T) {
@@ -1038,6 +1060,40 @@ func Test_serverDone(t *testing.T) {
 	})
 }
 
+// fasthttp leaves the channel of its server closed after a shutdown that gave up waiting.
+func Test_shutdownSignal_OfAnAppThatListensAgain(t *testing.T) {
+	t.Parallel()
+
+	signals := make(chan (<-chan struct{}), 1)
+	held, release := make(chan struct{}), make(chan struct{})
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		signals <- shutdownSignal(c, true)
+		return nil
+	})
+	app.Get("/held", func(fiber.Ctx) error {
+		close(held)
+		<-release
+		return nil
+	})
+	get := func(url string) {
+		if response, err := http.Get(url); err == nil {
+			_ = response.Body.Close()
+		}
+	}
+
+	go get(listen(t, app) + "/held")
+	receive(t, held, "the request that holds up the shutdown")
+	require.ErrorIs(t, app.ShutdownWithTimeout(50*time.Millisecond), context.DeadlineExceeded)
+	close(release)
+
+	get(listen(t, app) + "/")
+	signal := receive(t, signals, "the handler")
+	require.False(t, isClosed(signal), "no shutdown runs")
+	require.NoError(t, app.ShutdownWithTimeout(observeTimeout))
+	require.True(t, isClosed(signal), "a shutdown ran")
+}
+
 func Test_messageFor(t *testing.T) {
 	t.Parallel()
 
@@ -1189,6 +1245,79 @@ func Test_recoverPanic(t *testing.T) {
 		}()
 		require.False(t, called)
 	})
+}
+
+func Test_supervisor_HidesConnectionErrors(t *testing.T) {
+	// Not parallel: captureLog replaces the global log.
+	logs := captureLog(t)
+
+	called := func(err error) error {
+		_, err = supervisor[struct{}]{}.WrapToolCall(context.Background(), nil, ai.ToolCallPart{ToolName: "search"},
+			func(context.Context, ai.ToolCallPart) (any, error) { return nil, err })
+		return err
+	}
+	validated := func(err error) error {
+		_, err = supervisor[struct{}]{}.WrapToolValidation(
+			context.Background(), nil, ai.ToolHookContext{Call: ai.ToolCallPart{ToolName: "search"}}, nil,
+			func(context.Context, json.RawMessage) (any, error) { return nil, err })
+		return err
+	}
+
+	const hidden = "[details in the server log]"
+	for _, test := range []struct{ message, client, log string }{
+		{
+			`call: Post "http://secret:***@mcp.internal:80/secret?a=\"b\": \\&key=secret": dial tcp 10.0.0.7:80: refused`,
+			"call: " + hidden,
+			`call: Post "http://mcp.internal:80": dial tcp 10.0.0.7:80: refused`,
+		},
+		{
+			`{"error":"\"https://mcp.internal\" failed: Get \"https://secret@mcp.internal/?a=\\\"b\\\"&key=secret\": EOF"}`,
+			`{"error":"\"https://mcp.internal\" failed: ` + hidden,
+			`{"error":"\"https://mcp.internal\" failed: Get \"https://mcp.internal"}`,
+		},
+		{`Get "https://mcp.internal/?a=\"b\"&key=secr`, hidden, `Get `},
+		{`no host: Get "https:?key=secret": http: no Host in request URL`, "no host: " + hidden, `no host: Get `},
+		{`parse "https://a\"secret@mcp.internal/": net/url: invalid userinfo`, hidden, `parse `},
+		{
+			`fetch https://secret@[::1]:80: see https://mcp.internal/secret or Get "https://secret@[::1]:80/?key=secret": EOF`,
+			`fetch https://[::1]:80: see https://mcp.internal or ` + hidden,
+			`fetch https://[::1]:80: see https://mcp.internal or Get "https://[::1]:80": EOF`,
+		},
+		{
+			`Get "https://mcp.internal": failed to parse Location header "https://a:se/cret@b": parse "https://a:se/cret@b": invalid port ":se" after host`,
+			hidden,
+			`Get "https://mcp.internal": failed to parse Location header `,
+		},
+		{
+			`sending "tools/call": rejected by transport: got metadata resource "https://a.internal", want "https://mcp.internal/?key=secret"`,
+			`sending "tools/call": ` + hidden,
+			`sending "tools/call": rejected by transport: got metadata resource "https://a.internal", want "https://mcp.internal"`,
+		},
+		{message: `read body: read tcp 10.0.0.1:5000->10.0.0.7:80: connection reset by peer`, client: "read body: " + hidden},
+		{message: `proxyconnect tcp: lookup proxy.internal on 10.0.0.2:53: no such host`, client: hidden},
+		{message: `writeto unix @->/run/mcp.sock: broken pipe`, client: hidden},
+		{message: `failed to reconnect (session ID: s-1): Get "http://mcp.internal": EOF`, client: "failed to reconnect " + hidden},
+		{message: `mismatching session IDs "s-1" and "s-2"`, client: "mismatching " + hidden},
+	} {
+		require.Equal(t, ai.Retryf("%s", test.client), called(ai.Retryf("%s", test.message)))
+		require.Equal(t, ai.ToolFailedf("%s", test.client), validated(fmt.Errorf("wrapped: %w", ai.ToolFailedf("%s", test.message))))
+		line := fmt.Sprintf("tool %q failed: %q\n", "search", cmp.Or(test.log, test.message))
+		require.Equal(t, 2, strings.Count(logs.String(), line), "%s in %s", line, logs.String())
+	}
+
+	logged := logs.String()
+	for _, err := range []error{
+		nil,
+		errors.New(`Post "http://mcp.internal/?key=secret": EOF`), // fails the run, where ErrorMessage hides it
+		ai.Retryf(`No such city. See https://example.com/cities or the "https://example.com" page.`),
+		ai.Retryf(`{"hint":"See \"https://example.com/cities\" for the names."}`),
+		ai.Retryf(`No such city, see "https://example.com/cities"`),
+		ai.Retryf(`calling "tools/call": rejected by transport: sending "tools/call": Service Unavailable`),
+		ai.Retryf("Cannot read unix timestamp: 12. Use tcp, udp or unix. The session ID is missing."),
+	} {
+		require.Equal(t, err, called(err), "what a tool says itself stays")
+	}
+	require.Equal(t, logged, logs.String())
 }
 
 func itself(err error) string { return err.Error() }
