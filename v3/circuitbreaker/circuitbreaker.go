@@ -29,14 +29,17 @@ type Config struct {
 	Timeout time.Duration
 	// Success threshold to close the circuit from half-open
 	SuccessThreshold int
-	// Maximum concurrent requests allowed in half-open state
+	// Maximum concurrent requests allowed in half-open state; a few more while
+	// neutral ones (see IsFailure) take up all of them
 	HalfOpenMaxConcurrent int
 	// Interval for resetting failure counts in closed state; successes do not reset them.
 	// Zero means a success resets the count, so only failures in a row open the circuit.
 	Interval time.Duration
 	// Custom failure detector function (return true if response should count as failure).
-	// An outcome it does not count that ends with a 4xx status or a request bind error is
-	// neutral: neither failure nor success.
+	// An outcome it does not count that ends with a 4xx status, a 501 or a request bind error
+	// is neutral: neither failure nor success. It is not asked about a request that timed out or
+	// whose handler panicked. Both are failures, and after a timeout the handler may still be
+	// using c.
 	IsFailure func(c fiber.Ctx, err error) bool
 
 	// Clock reads the current time. Recovery is derived from it rather than
@@ -70,18 +73,7 @@ var DefaultConfig = Config{
 	Interval:              0,
 	Clock:                 time.Now,
 	IsFailure: func(c fiber.Ctx, err error) bool {
-		if err == nil {
-			return c.Response().StatusCode() >= http.StatusInternalServerError
-		}
-		if isNilBindError(err) {
-			return true
-		}
-		// Below 500 a *fiber.Error is about the request (route miss, 405, 4xx), which any client can cause.
-		// Fiber answers a nil *fiber.Error with 500, also inside a bind error.
-		if fiberErr, ok := errors.AsType[*fiber.Error](err); ok {
-			return fiberErr == nil || fiberErr.Code >= http.StatusInternalServerError
-		}
-		return !isRequestBindError(err)
+		return isServerError(outcomeStatus(c, err))
 	},
 	OnOpen: func(c fiber.Ctx) error {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
@@ -121,6 +113,11 @@ type CircuitBreaker struct {
 	// admission and is released by its ticket only.
 	probes     []probe
 	lastTicket uint64
+
+	// extraSlots come on top of HalfOpenMaxConcurrent until the next transition;
+	// neutralTime is how long neutral probes held slots since one was added.
+	extraSlots  int
+	neutralTime time.Duration
 
 	expiry time.Time // when the failure count is dropped, if Interval is set
 
@@ -198,6 +195,7 @@ func Middleware(cb *CircuitBreaker) fiber.Handler {
 type admission struct {
 	state State
 	gen   uint64
+	at    time.Time // when a probe was admitted
 	// any belongs to the deprecated protocol, which reports an outcome with no
 	// admission to match it against.
 	any bool
@@ -214,11 +212,23 @@ func (a admission) current(gen uint64) bool {
 	return a.any || a.gen == gen
 }
 
+// servingKey is the c.Locals key set while cb serves the request.
+type servingKey struct{ cb *CircuitBreaker }
+
 // serve admits one request, runs next, reports the outcome and releases the
 // half-open slot it took, so no caller has to pair those steps up.
 func (cb *CircuitBreaker) serve(c fiber.Ctx, next func() error) error {
+	// A handler restarted routing, or cb is registered twice: the pass that admitted the request judges it.
+	// Behind the adaptor, an app gets the locals of the one in front in its context.
+	if c.Locals(servingKey{cb}) != nil || c.Context().Value(servingKey{cb}) != nil {
+		return next()
+	}
+
 	allowed, adm, release := cb.admit(cb.clock())
 	if !allowed {
+		// Otherwise a shared cache could go on serving the refusal after the circuit has closed.
+		c.Set(fiber.HeaderCacheControl, "no-store")
+
 		// New never leaves these nil; the guards spare a hand-built one.
 		if adm.state == StateHalfOpen && cb.config.OnHalfOpen != nil {
 			return cb.config.OnHalfOpen(c)
@@ -230,23 +240,36 @@ func (cb *CircuitBreaker) serve(c fiber.Ctx, next func() error) error {
 	}
 	defer release()
 
+	c.SetLocal(servingKey{cb}, true)
+	defer func() {
+		if !timedOut(c) && !c.IsAbandoned() { // a handler or an event stream may still be using c
+			c.SetLocal(servingKey{cb}, nil)
+		}
+	}()
+
 	// Fiber replays the Use chain with the refusal's status already set for a request
 	// its server could not read; no route runs for it, so it says nothing about the service.
 	refused := c.Response().StatusCode() >= http.StatusBadRequest && c.Endpoint() == nil
 
+	panicked := true
+	defer func() {
+		if panicked && !refused { // a recover in front may answer it, but only after this
+			cb.recordFailure(cb.clock(), adm)
+		}
+	}()
 	err := next()
+	panicked = false
 
-	if refused {
-		return err
-	}
-
-	if cb.config.IsFailure(c, err) {
+	// A timeout comes first, as IsFailure must not get a c that the handler may still be using. One in front of
+	// the circuit breaker may also end while IsFailure runs.
+	if !refused && (timedOut(c) || cb.config.IsFailure(c, err) || timedOut(c)) {
 		cb.recordFailure(cb.clock(), adm)
 		return err
 	}
 
 	// A 4xx or a malformed request describes the request, not the service, so it is neither failure nor success.
-	if isClientError(c, err) {
+	if refused || isClientError(c, err) {
+		cb.recordNeutral(cb.clock(), adm)
 		return err
 	}
 
@@ -257,31 +280,43 @@ func (cb *CircuitBreaker) serve(c fiber.Ctx, next func() error) error {
 	return err
 }
 
-// isClientError reports an outcome the client caused: a 4xx from a returned *fiber.Error
-// or else from the response, or a request bind error.
-func isClientError(c fiber.Ctx, err error) bool {
-	status := c.Response().StatusCode()
-	if err != nil {
-		if isNilBindError(err) {
-			return false
-		}
-		fiberErr, ok := errors.AsType[*fiber.Error](err)
-		if !ok {
-			return isRequestBindError(err)
-		}
-		if fiberErr == nil {
-			return false
-		}
-		status = fiberErr.Code
+// timedOut reports whether timeout.New gave up on the handler, which may still be using c.
+func timedOut(c fiber.Ctx) bool {
+	if c.RequestCtx().LastTimeoutErrorResponse() == nil {
+		return false
 	}
-	return status >= http.StatusBadRequest && status < http.StatusInternalServerError
+	c.Abandon() // an app that is run by hand on this RequestCtx has only abandoned a Ctx of its own
+	return true
 }
 
-// isNilBindError reports a nil *fiber.BindError: errors.As would panic calling its Unwrap,
-// and Fiber answers it with 500 like any other error.
-func isNilBindError(err error) bool {
-	bindErr, ok := err.(*fiber.BindError)
-	return ok && bindErr == nil
+// isClientError reports an outcome the client caused: a 4xx or a 501, see outcomeStatus.
+func isClientError(c fiber.Ctx, err error) bool {
+	status := outcomeStatus(c, err)
+	return status >= http.StatusBadRequest && !isServerError(status)
+}
+
+// isServerError reports a status that blames the service. A 501 turns down what the client asked
+// for, such as a Content-Encoding that Fiber cannot decode.
+func isServerError(status int) bool {
+	return status >= http.StatusInternalServerError && status != http.StatusNotImplemented
+}
+
+// outcomeStatus returns the status to judge a request by. For an error that is the one Fiber
+// answers it with by default, except that input that does not bind is a 400 and not a 500.
+func outcomeStatus(c fiber.Ctx, err error) (status int) {
+	if err == nil {
+		return c.Response().StatusCode()
+	}
+	status = fiber.StatusInternalServerError
+	defer func() { _ = recover() }() // an error's own methods may panic, as those of a nil pointer do
+	if fiberErr, ok := errors.AsType[*fiber.Error](err); ok {
+		if fiberErr != nil {
+			status = fiberErr.Code
+		}
+	} else if isRequestBindError(err) {
+		status = fiber.StatusBadRequest
+	}
+	return status
 }
 
 // isRequestBindError reports malformed request input; RespHeader binds the server's own response.
@@ -357,7 +392,7 @@ func (cb *CircuitBreaker) admitProbeLocked(now time.Time) (bool, admission, func
 	cb.probes = slices.DeleteFunc(cb.probes, func(p probe) bool {
 		return !now.Before(p.admitted.Add(cb.timeout))
 	})
-	if len(cb.probes) >= cb.halfOpenMaxConcurrent {
+	if len(cb.probes) >= cb.halfOpenMaxConcurrent+cb.extraSlots {
 		cb.rejectedRequests.Add(1)
 		return false, admission{state: StateHalfOpen}, func() {}
 	}
@@ -365,7 +400,7 @@ func (cb *CircuitBreaker) admitProbeLocked(now time.Time) (bool, admission, func
 	cb.lastTicket++
 	ticket := cb.lastTicket
 	cb.probes = append(cb.probes, probe{ticket: ticket, admitted: now})
-	return true, admission{state: StateHalfOpen, gen: cb.gen}, func() { cb.releaseProbe(ticket) }
+	return true, admission{state: StateHalfOpen, gen: cb.gen, at: now}, func() { cb.releaseProbe(ticket) }
 }
 
 // releaseProbe gives back the slot taken under ticket. A probe whose slot was
@@ -402,6 +437,8 @@ func (cb *CircuitBreaker) recoverLocked(now time.Time) {
 // the admissions of the generation that just ended stale.
 func (cb *CircuitBreaker) nextGenLocked() {
 	cb.probes = nil
+	cb.extraSlots = 0
+	cb.neutralTime = 0
 	cb.gen++
 }
 
@@ -495,6 +532,31 @@ func (cb *CircuitBreaker) recordSuccess(now time.Time, adm admission) bool {
 
 	cb.closeLocked(now)
 	return true
+}
+
+// recordNeutral adds a half-open slot when probes that say nothing about the
+// service take up all of them: the first at once, another after each further
+// Timeout they held them. Otherwise a client whose requests all end that way
+// could keep everybody else out, and the circuit would never get its answer.
+// That includes a probe that outlasted its slot: the next request of that
+// client may have taken it over.
+func (cb *CircuitBreaker) recordNeutral(now time.Time, adm admission) {
+	if adm.state != StateHalfOpen {
+		return
+	}
+
+	cb.mutex.Lock()
+	defer cb.mutex.Unlock()
+
+	if !adm.current(cb.gen) {
+		return
+	}
+	cb.neutralTime += now.Sub(adm.at)
+	full := len(cb.probes) >= cb.halfOpenMaxConcurrent+cb.extraSlots
+	if full && (cb.extraSlots == 0 || cb.neutralTime >= cb.timeout) {
+		cb.extraSlots++
+		cb.neutralTime = 0
+	}
 }
 
 // dropExpiredFailuresLocked forgets accumulated failures once the Interval
