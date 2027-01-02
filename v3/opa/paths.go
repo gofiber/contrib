@@ -32,6 +32,8 @@ var (
 	slashes = strings.NewReplacer("%2F", "/", "%5C", "/", `\`, "/")
 	// rawDelims undoes url.PathEscape for the bytes a path may hold as they are.
 	rawDelims = strings.NewReplacer("%21", "!", "%27", "'", "%28", "(", "%29", ")", "%2A", "*", "%2C", ",", "%3B", ";")
+	// textInParam is set for the versions of Fiber that take the text behind a constraint for a part of the param.
+	textInParam = !fiber.RoutePatternMatch("/1x", "/:n<int>x")
 )
 
 // routePaths returns the path as sent and every other spelling of it that the router or a handler may work with for
@@ -45,7 +47,13 @@ func routePaths(c fiber.Ctx, method string, allowAmbiguousSlashes bool) ([]strin
 	}
 	// OPA may keep the path, so it must not view the pooled path buffer.
 	path := utils.CopyString(c.Path())
-	if plainPath.MatchString(path) && fold(path) == path {
+	var routes []*fiber.Route
+	if i := slices.Index(cfg.RequestMethods, method); i >= 0 {
+		routes = c.App().Stack()[i]
+	}
+	if plainPath.MatchString(path) && fold(path) == path && !slices.ContainsFunc(routes, func(route *fiber.Route) bool {
+		return len(route.Params) > 0 && mayServe(route, path) && sharesSegment(route)
+	}) {
 		return []string{path}, true
 	}
 	// The "." of a regular expression does not match a line feed, so regex.match would miss the path.
@@ -77,25 +85,16 @@ func routePaths(c fiber.Ctx, method string, allowAmbiguousSlashes bool) ([]strin
 		return nil, false
 	}
 	// Endpoint leaves out the handlers of a Use and what runs after a Next, so every route is looked at.
-	endpoint, slashed, host := c.Endpoint(), path+"/", servedHost(c)
+	endpoint, host := c.Endpoint(), servedHost(c)
 	exact := cfg
 	exact.CaseSensitive = true
-	var routes []*fiber.Route
-	if i := slices.Index(cfg.RequestMethods, method); i >= 0 {
-		routes = c.App().Stack()[i]
-	}
 	for _, route := range routes {
-		// Most routes differ from the path before their first param already.
-		lead := utils.TrimRight(route.Path, '/')
-		if i := strings.IndexAny(lead, `:*+\`); i >= 0 {
-			lead = lead[:i]
-		}
-		if lead == "" || !utils.HasPrefixFold(slashed, lead) || !servesHost(route, host) {
+		if !mayServe(route, path) || !servesHost(route, host) {
 			continue
 		}
 		known := len(paths)
-		pattern, err := routePattern(route)
-		if err != nil || !serve(pattern...) {
+		pattern, ok := routePattern(route, fold)
+		if !ok || !serve(pattern...) {
 			return nil, false
 		}
 		if route.IsMiddleware() {
@@ -132,6 +131,18 @@ func routePaths(c fiber.Ctx, method string, allowAmbiguousSlashes bool) ([]strin
 	return paths, len(paths) <= maxPaths
 }
 
+// mayServe reports whether the route can serve the path. Most routes differ from it before their first param already.
+func mayServe(route *fiber.Route, path string) bool {
+	lead := utils.TrimRight(route.Path, '/')
+	if i := strings.IndexAny(lead, `:*+\`); i >= 0 {
+		lead = lead[:i]
+	}
+	if len(lead) == len(path)+1 {
+		lead = strings.TrimSuffix(lead, "/") // "/docs/:id?" serves "/docs"
+	}
+	return lead != "" && utils.HasPrefixFold(path, lead)
+}
+
 // servedHost returns the host as Domain routes match it.
 func servedHost(c fiber.Ctx) string {
 	return utilsstrings.ToLower(utils.TrimRight(c.Hostname(), '.'))
@@ -150,25 +161,87 @@ func servesHost(route *fiber.Route, host string) bool {
 	return true
 }
 
-// routePattern returns the path of the route as the router compares it, cut in front of every param. The parts behind
-// the first one begin with ":" for a param, "~" for one that may be optional or "+" for a wildcard.
-func routePattern(route *fiber.Route) ([]string, error) {
-	kind := "\x00:"
-	if strings.Contains(route.Path, "?") {
-		kind = "\x00~" // only the router knows which param it belongs to
+// routePattern returns the folded path of the route, cut in front of every param. Those parts begin with ":", "~" if the
+// param is optional or "+" for a wildcard. It reports false if Fiber finds another number of params.
+func routePattern(route *fiber.Route, fold func(string) string) ([]string, bool) {
+	rest := fold(route.Path)
+	parts := []string{""}
+	for rest != "" {
+		start := nextParam(rest)
+		parts[len(parts)-1] += fiber.RemoveEscapeChar(rest[:start])
+		if rest = rest[start:]; rest == "" {
+			break
+		}
+		kind, end := "+", 1
+		if rest[0] == ':' {
+			if kind, end = ":", paramEnd(rest); rest[end-1] == '?' {
+				kind = "~"
+			}
+		}
+		parts, rest = append(parts, kind), rest[end:]
 	}
-	params := make(fiber.Map, len(route.Params))
-	for _, param := range route.Params {
-		params[param] = kind
-		if strings.IndexAny(param, "*+") == 0 {
-			params[param] = "\x00+"
+	parts[len(parts)-1] = utils.TrimRight(parts[len(parts)-1], '/')
+	return parts, len(parts)-1 == len(route.Params)
+}
+
+// sharesSegment reports whether a param of the route has more than a slash behind it in its segment. Such a param can be
+// a dot or hold a slash where the path looks plain, and its clean name is another one.
+func sharesSegment(route *fiber.Route) bool {
+	rest, params := route.Path, 0
+	for {
+		if rest = rest[nextParam(rest):]; rest == "" {
+			return params != len(route.Params)
+		}
+		params++
+		end := 1
+		if rest[0] == ':' {
+			end = paramEnd(rest)
+		}
+		if rest = rest[end:]; rest != "" && rest[0] != '/' {
+			return true
 		}
 	}
-	// URL takes an escape at the start for a second slash and fails, so it gets the route without escapes.
-	plain := *route
-	plain.Path = fiber.RemoveEscapeChar(route.Path)
-	link, err := plain.URL(params)
-	return strings.Split(utils.TrimRight(link, '/'), "%00"), err
+}
+
+// nextParam returns where the first param of the pattern starts. Behind a constant part, only the last one of several
+// start characters in a row starts a param, unless the first of them is a "*".
+func nextParam(pattern string) int {
+	for i := range len(pattern) {
+		if !isParamStart(pattern[i]) || i > 0 && pattern[i-1] == '\\' {
+			continue
+		}
+		for first := pattern[i]; i > 0 && first != '*' && i+1 < len(pattern) && isParamStart(pattern[i+1]); {
+			i++
+		}
+		return i
+	}
+	return len(pattern)
+}
+
+func isParamStart(b byte) bool {
+	return b == ':' || b == '*' || b == '+'
+}
+
+// paramEnd returns where the named param at the start of the pattern ends, with its constraints and its "?".
+func paramEnd(pattern string) int {
+	opened, closed, end := 0, 0, 1
+	for ; end < len(pattern); end++ {
+		escaped := end > 1 && pattern[end-1] == '\\'
+		if opened == 0 && pattern[end] == '<' && !escaped {
+			opened = end
+		} else if opened > 0 && pattern[end] == '>' && !escaped {
+			closed = end
+		} else if (opened == 0) == (closed == 0) && strings.IndexByte(`/-.:\?`, pattern[end]) >= 0 {
+			break
+		}
+	}
+	if closed > 0 && !textInParam {
+		end = closed + 1
+	}
+	if end < len(pattern) && pattern[end] == '?' {
+		end++
+	}
+	return end
 }
 
 // servedPaths returns the padded path as a route with the pattern can serve it: the constant parts folded, and every
@@ -261,7 +334,7 @@ func paramLengths(pattern []string, path string) []int {
 	text := cmp.Or(utils.TrimRight(next, '/'), next) // what the router looks for
 	switch {
 	case wildcard && next != "":
-		lengths := []int{max(strings.LastIndex(path, next), 0)} // in a prefix, where the text ends a segment
+		var lengths []int
 		for _, path := range []string{path, utils.TrimRight(path, '/')} {
 			length, count := find(text), strings.Count(path, text)
 			if count > 1 {
@@ -271,22 +344,23 @@ func paramLengths(pattern []string, path string) []int {
 					length = strings.LastIndex(path[:length], text)
 				}
 			}
-			lengths = appendNew(lengths, length)
+			lengths = appendNew(lengths, length, max(strings.LastIndex(path, next), 0)) // or where the text ends a segment
 		}
 		return lengths
 	case wildcard:
 		return []int{len(path)}
 	case inFront:
-		length := 0
-		if pattern[1][0] != '+' {
-			length = min(len(path), 1)
-		} else if next != "" {
-			length = find(text)
+		lengths := []int{min(len(path), 1)}
+		if pattern[1][0] == '+' {
+			// It ends with its segment, in front of the text at the end of that or where the text is found first.
+			segment, _, _ := strings.Cut(path, "/")
+			tail, _, _ := strings.Cut(text, "/")
+			lengths = appendNew([]int{len(segment)}, len(strings.TrimSuffix(segment, tail)), find(text))
 		}
 		if pattern[0] == "~" {
-			return appendNew([]int{length}, 0) // left out if the rest does not match otherwise
+			lengths = appendNew(lengths, 0) // left out if the rest does not match otherwise
 		}
-		return []int{length}
+		return lengths
 	case next == "" || next[0] == '/':
 		return []int{find("/")}
 	default:
