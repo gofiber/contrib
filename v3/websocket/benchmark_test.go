@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fasthttp/websocket"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -17,8 +17,7 @@ import (
 //
 //	go test -run '^$' -bench . -benchmem
 //
-// BenchmarkUpgrade and BenchmarkCoalescingConn measure the middleware alone.
-// The loopback benchmarks include the client and the kernel, so compare them
+// BenchmarkUpgrade measures the middleware alone. The loopback benchmarks include the client and the kernel, so compare them
 // across commits on one machine rather than against other servers.
 
 var payloadSizes = []struct {
@@ -187,8 +186,7 @@ func BenchmarkEcho(b *testing.B) {
 }
 
 // BenchmarkEchoPipelined sends sixteen 5-byte frames in one write and reads
-// the sixteen replies, the shape that write coalescing answers with one
-// syscall.
+// the sixteen replies.
 func BenchmarkEchoPipelined(b *testing.B) {
 	const frames = 16
 	app := fiber.New()
@@ -212,9 +210,7 @@ func BenchmarkEchoPipelined(b *testing.B) {
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*frames), "ns/frame")
 }
 
-// BenchmarkPush streams messages from the handler to a client that only
-// reads: nothing is pending on the read side, so every write goes straight
-// out.
+// BenchmarkPush streams messages from the handler to a client that only reads.
 func BenchmarkPush(b *testing.B) {
 	for _, s := range payloadSizes {
 		b.Run(s.name, func(b *testing.B) {
@@ -288,23 +284,24 @@ func newFrameBench(b *testing.B) *frameBench {
 	return &frameBench{server: server, client: client}
 }
 
-// BenchmarkReadMessage reads frames a raw client keeps the socket full of:
-// the library's ReadMessage against the middleware's pooled one.
+// BenchmarkReadMessage reads frames a raw client keeps the socket full of,
+// whole by the library and, with a read limit, through the pooled buffer.
 func BenchmarkReadMessage(b *testing.B) {
 	for _, impl := range []struct {
-		name   string
-		pooled bool
-	}{{"library", false}, {"pooled", true}} {
+		name  string
+		limit int64
+	}{{"library", 0}, {"pooled", 1 << 20}} {
 		for _, s := range payloadSizes {
 			b.Run(impl.name+"/"+s.name, func(b *testing.B) {
-				benchmarkReadMessage(b, s.size, impl.pooled)
+				benchmarkReadMessage(b, s.size, impl.limit)
 			})
 		}
 	}
 }
 
-func benchmarkReadMessage(b *testing.B, size int, pooled bool) {
+func benchmarkReadMessage(b *testing.B, size int, limit int64) {
 	fb := newFrameBench(b)
+	fb.server.SetReadLimit(limit)
 	payload := patterned(size)
 	frame := benchFrame(payload)
 	batch := frame
@@ -322,56 +319,12 @@ func benchmarkReadMessage(b *testing.B, size int, pooled bool) {
 	b.SetBytes(int64(size))
 	b.ReportAllocs()
 	for b.Loop() {
-		var msg []byte
-		var err error
-		if pooled {
-			_, msg, err = fb.server.ReadMessage()
-		} else {
-			_, msg, err = fb.server.Conn.ReadMessage()
-		}
+		_, msg, err := fb.server.ReadMessage()
 		if err != nil {
 			b.Fatal(err)
 		}
 		if len(msg) != size || msg[size/2] != payload[size/2] {
 			b.Fatalf("bad message of %d bytes", len(msg))
 		}
-	}
-}
-
-// fillConn answers every Read with fill bytes and swallows writes: a socket
-// with no kernel behind it, leaving the wrapper's own work.
-type fillConn struct{ fill int }
-
-func (c *fillConn) Read([]byte) (int, error)       { return c.fill, nil }
-func (*fillConn) Write(p []byte) (int, error)      { return len(p), nil }
-func (*fillConn) Close() error                     { return nil }
-func (*fillConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
-func (*fillConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
-func (*fillConn) SetDeadline(time.Time) error      { return nil }
-func (*fillConn) SetReadDeadline(time.Time) error  { return nil }
-func (*fillConn) SetWriteDeadline(time.Time) error { return nil }
-
-// BenchmarkCoalescingConn is one exchange through the wrapper alone: a fill
-// holding the given number of 5-byte client frames, a reply per frame, and
-// the flush the next read triggers. One frame takes the direct path.
-func BenchmarkCoalescingConn(b *testing.B) {
-	reply := make([]byte, 7) // header plus 5 bytes
-	for _, frames := range []int{1, 16} {
-		b.Run(fmt.Sprintf("%dframes", frames), func(b *testing.B) {
-			c := newCoalescingConn()
-			c.attach(&fillConn{fill: 11 * frames})
-			buf := make([]byte, 1024)
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, err := c.Read(buf); err != nil {
-					b.Fatal(err)
-				}
-				for range frames {
-					if _, err := c.Write(reply); err != nil {
-						b.Fatal(err)
-					}
-				}
-			}
-		})
 	}
 }

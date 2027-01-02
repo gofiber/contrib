@@ -13,12 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fasthttp/websocket"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	vws "github.com/valyala/fasthttp/websocket"
 )
 
 func TestWebSocketMiddlewareDefaultConfig(t *testing.T) {
@@ -164,7 +165,6 @@ func TestWebSocketMiddlewareConfigOrigin(t *testing.T) {
 		conn, resp, err := websocket.DefaultDialer.Dial("ws://localhost:3000/ws/message", http.Header{
 			"Origin": []string{"http://localhost:5000"},
 		})
-		defer conn.Close()
 		assert.Equal(t, err.Error(), "websocket: bad handshake")
 		assert.Equal(t, fiber.StatusForbidden, resp.StatusCode)
 		assert.Equal(t, "13", resp.Header.Get(fiber.HeaderSecWebSocketVersion))
@@ -523,16 +523,12 @@ func setupTestApp(cfg Config, h func(c *Conn)) *fiber.App {
 }
 
 func TestWebSocketIsCloseError(t *testing.T) {
-	closeError := IsCloseError(&websocket.CloseError{
-		Code: websocket.CloseNormalClosure,
-	}, websocket.CloseNormalClosure)
+	closeError := IsCloseError(vws.CloseError{Code: vws.StatusNormalClosure}, CloseNormalClosure)
 	assert.Equal(t, true, closeError)
 }
 
 func TestWebSocketIsUnexpectedCloseError(t *testing.T) {
-	closeError := IsUnexpectedCloseError(&websocket.CloseError{
-		Code: websocket.CloseNormalClosure,
-	}, websocket.CloseAbnormalClosure)
+	closeError := IsUnexpectedCloseError(vws.CloseError{Code: vws.StatusNormalClosure}, CloseAbnormalClosure)
 	assert.Equal(t, true, closeError)
 }
 
@@ -820,7 +816,7 @@ func TestWebSocketRejectedHandshakeExposesReason(t *testing.T) {
 		cfg     Config
 		before  fiber.Handler // middleware in front of the upgrade
 		status  int
-		// The upgrader's HandshakeError is matched on a keyword, so a reworded
+		// Accept's error is matched on a keyword, so a reworded
 		// message in a dependency bump does not fail the test; reasons this
 		// middleware gives itself are matched exactly.
 		keyword string
@@ -843,20 +839,19 @@ func TestWebSocketRejectedHandshakeExposesReason(t *testing.T) {
 			name:    "unsupported version",
 			headers: handshake([2]string{fiber.HeaderSecWebSocketVersion, "12"}),
 			status:  fiber.StatusBadRequest,
-			keyword: "version",
+			keyword: "Version",
 		},
 		{
 			name:    "upgrade without connection",
 			headers: [][2]string{{fiber.HeaderUpgrade, "websocket"}},
 			status:  fiber.StatusBadRequest,
-			keyword: "'Connection' header",
+			keyword: "upgrade request",
 		},
 		{
-			// The upgrader answers 426; the middleware turns it into 400.
 			name:    "connection without upgrade",
 			headers: [][2]string{{fiber.HeaderConnection, "Upgrade"}},
 			status:  fiber.StatusBadRequest,
-			keyword: "'Upgrade' header",
+			keyword: "upgrade request",
 		},
 		{
 			name:    "method not GET",
@@ -928,10 +923,7 @@ func TestWebSocketRejectedHandshakeExposesReason(t *testing.T) {
 				assert.ErrorIs(t, got, tc.reason)
 				return
 			}
-			var he websocket.HandshakeError
-			require.ErrorAs(t, got, &he)
-			assert.Equal(t, he, ue.Err)
-			assert.Contains(t, he.Error(), tc.keyword)
+			assert.Contains(t, ue.Err.Error(), tc.keyword)
 		})
 	}
 }
@@ -1360,8 +1352,7 @@ func TestReadLimitBoundsDecompressedMessage(t *testing.T) {
 			return err
 		},
 	}
-	// A few KiB on the wire, under the limit the library checks; what it
-	// inflates to is not.
+	// A few KiB on the wire, under the limit; what it inflates to is not.
 	payload := []byte(`"` + strings.Repeat("a", 1<<20) + `"`)
 
 	for name, read := range reads {
@@ -1371,7 +1362,7 @@ func TestReadLimitBoundsDecompressedMessage(t *testing.T) {
 				c.SetReadLimit(4096)
 				err := read(c)
 				readErr <- err
-				assert.Same(t, err, read(c), "ErrReadLimit is sticky, as the library's is")
+				assert.Same(t, err, read(c), "ErrReadLimit is sticky, as gorilla's is")
 			})
 			defer app.Shutdown()
 
@@ -1393,7 +1384,7 @@ func TestReadLimitBoundsDecompressedMessage(t *testing.T) {
 
 			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
 			_, _, err = conn.ReadMessage()
-			require.True(t, IsCloseError(err, CloseMessageTooBig), "expected a 1009 close, got %v", err)
+			require.True(t, websocket.IsCloseError(err, websocket.CloseMessageTooBig), "expected a 1009 close, got %v", err)
 		})
 	}
 }
@@ -1425,15 +1416,5 @@ func TestReadLimitErrorStopsNextReader(t *testing.T) {
 		require.ErrorIs(t, err, ErrReadLimit, "NextReader returned the message pipelined behind the oversized one")
 	case <-time.After(5 * time.Second):
 		t.Fatal("NextReader blocked after ErrReadLimit")
-	}
-}
-
-func TestSentinelErrorsMatchTheLibrary(t *testing.T) {
-	for _, pair := range [][2]error{
-		{websocket.ErrBadHandshake, ErrBadHandshake},
-		{websocket.ErrCloseSent, ErrCloseSent},
-		{websocket.ErrReadLimit, ErrReadLimit},
-	} {
-		require.ErrorIs(t, pair[0], pair[1])
 	}
 }

@@ -238,7 +238,7 @@ updates:
           - dependency-name: "github.com/gobwas/glob"
             versions: [">= 1.0.0"]
           # 1.21.0 breaks compression in fasthttp/websocket ("short write", fasthttp/websocket#52).
-          # Lift with contrib#2916, which moves websocket and socketio off that package.
+          # Lift once socketio requires a websocket version without that package (contrib#2916, contrib#3040).
           - dependency-name: "github.com/klauspost/compress"
             versions: [">= 1.21.0"]
       directories:

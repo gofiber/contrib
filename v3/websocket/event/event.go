@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gofiber/contrib/v3/websocket"
+	"github.com/gofiber/contrib/v3/websocket/internal/wsconn"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
 	"github.com/google/uuid"
@@ -77,8 +78,6 @@ var (
 	// panics on a connection still being accepted fires both, unless it had
 	// already closed the connection.
 	ErrorCallbackPanic = errors.New("connection callback panicked")
-
-	errInvalidUTF8 = errors.New("websocket/event: text message is not valid UTF-8")
 )
 
 var (
@@ -874,10 +873,10 @@ func (kws *Websocket) writeClose(code int, reason string, cause error) {
 
 // sanitizeCloseCode replaces a status code the peer would reject with a normal
 // closure. RFC 6455 section 7.4.1 forbids sending 1005, 1006 and 1015 and
-// leaves 1004 reserved, and this library accepts only 1000-1003, 1007-1013 and
-// 3000-4999 on receive, so anything else fails the connection with a protocol
-// error. 1005 passes through: FormatCloseMessage renders it as the empty
-// payload, which is how "no status" is expressed.
+// leaves 1004 reserved, and gorilla-based peers accept only 1000-1003,
+// 1007-1013 and 3000-4999, so anything else fails the connection with a
+// protocol error. 1005 passes through: FormatCloseMessage renders it as the empty
+// payload, which the connection sends as a normal closure.
 func sanitizeCloseCode(code int) int {
 	switch code {
 	case websocket.CloseNoStatusReceived:
@@ -1071,8 +1070,7 @@ func (kws *Websocket) run(ctx context.Context, cancelFunc context.CancelFunc, wg
 			return nil
 		})
 		conn.SetPingHandler(func(data string) error {
-			// Same short circuit as the pong handler. The pong is skipped too: Close writes
-			// its Close frame right after setting closing, and the library refuses writes after it.
+			// Same short circuit as the pong handler.
 			if kws.closing.Load() {
 				return nil
 			}
@@ -1085,15 +1083,7 @@ func (kws *Websocket) run(ctx context.Context, cancelFunc context.CancelFunc, wg
 			// deadline restarts here too.
 			_ = conn.SetReadDeadline(time.Now().Add(kws.settings.readIdleTimeout))
 			kws.fireOwnedEvent(EventPing, []byte(data), nil)
-			deadline := time.Now().Add(kws.settings.writeTimeout)
-			err := conn.WriteControl(PongMessage, []byte(data), deadline)
-			if errors.Is(err, websocket.ErrCloseSent) {
-				return nil
-			}
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				return nil
-			}
-			return err
+			return nil // the library has sent the pong already
 		})
 	}
 
@@ -1161,13 +1151,6 @@ func (kws *Websocket) read(ctx context.Context) {
 		if now := time.Now(); now.After(nextRefresh) {
 			_ = conn.SetReadDeadline(now.Add(kws.settings.readIdleTimeout))
 			nextRefresh = now.Add(refreshEvery)
-		}
-
-		// RFC 6455 section 8.1. The library leaves the check to its caller.
-		if mType == TextMessage && !utf8.Valid(msg) {
-			kws.writeClose(websocket.CloseInvalidFramePayloadData, "invalid UTF-8", errInvalidUTF8)
-			kws.disconnected(errInvalidUTF8)
-			return
 		}
 
 		switch mType {
@@ -1250,7 +1233,7 @@ func (kws *Websocket) endIfClosed() {
 	if !alive || conn == nil {
 		return
 	}
-	if c, ok := conn.NetConn().(interface{ Closed() bool }); ok && c.Closed() {
+	if wsconn.Closed(conn.Conn) {
 		kws.disconnected(net.ErrClosed)
 	}
 }
@@ -1288,6 +1271,12 @@ func (kws *Websocket) releaseClose() {
 // accepted the report waits for that however long it takes, so the listeners
 // see all that the New callback and EventConnect have set up.
 func (kws *Websocket) sendFailed(err error) {
+	if conn := kws.conn(); conn != nil && kws.closeCause.Load() == nil {
+		err = wsconn.EndedBy(conn.Conn, err)
+	}
+	if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+		err = nil // as in read
+	}
 	kws.end(kws.cause(err))
 	kws.settle(!kws.isPending())
 }
@@ -1310,15 +1299,14 @@ func (kws *Websocket) finishAccept() {
 	})
 }
 
-// unblockRead closes the underlying network connection so a read goroutine
-// blocked in ReadMessage returns immediately.
+// unblockRead closes the connection so that a read goroutine blocked in
+// ReadMessage returns, after a close frame once the peer has answered it or
+// 100 ms have passed.
 //
-// Close is the only read-unblocking operation the websocket package documents
-// as safe to call concurrently with the read methods, so it is used here
-// instead of SetReadDeadline, which the package classifies as a read method
-// and which a pong handler could immediately push back into the future. The
-// Conn field is deliberately left in place: closeConn performs the final
-// cleanup once the goroutines have exited, and closing twice is harmless.
+// SetReadDeadline would not do: a pong handler could immediately push it back
+// into the future. The Conn field is deliberately left in place: closeConn
+// performs the final cleanup once the goroutines have exited, and closing twice
+// is harmless.
 func (kws *Websocket) unblockRead() {
 	if conn := kws.conn(); conn != nil {
 		_ = conn.Close()

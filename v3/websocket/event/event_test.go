@@ -20,11 +20,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/fasthttp/websocket"
 	fws "github.com/gofiber/contrib/v3/websocket"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -491,6 +491,89 @@ func TestCloseAllSendsGoingAway(t *testing.T) {
 	require.Empty(t, pool.snapshot())
 }
 
+// Close and CloseAll return once the close frames are out. The process may exit next, which closing the sockets stands for.
+func TestCloseFramesAreOutOnReturn(t *testing.T) {
+	resetState()
+	const numConn = 20
+	accepted := make(chan *Websocket, numConn)
+	app := fiber.New()
+	ln := fasthttputil.NewInmemoryListener()
+	defer func() {
+		_ = app.Shutdown()
+		_ = ln.Close()
+	}()
+	app.Use(upgradeMiddleware)
+	app.Get("/", New(func(kws *Websocket) { accepted <- kws }))
+	go func() { _ = app.Listener(ln) }()
+
+	dialer := &websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) { return ln.Dial() }}
+	var clients []*websocket.Conn
+	var sockets []net.Conn
+	for i := range numConn {
+		client, _, err := dialWithRetry(dialer, "ws://"+ln.Addr().String())
+		require.NoError(t, err)
+		defer client.Close()
+		clients = append(clients, client)
+		kws := <-accepted
+		sockets = append(sockets, kws.Conn.NetConn())
+		if i%2 == 0 {
+			kws.Close()
+			_ = sockets[i].Close()
+		}
+	}
+	require.NoError(t, CloseAll(context.Background(), websocket.CloseGoingAway, "bye"))
+	for i, client := range clients {
+		_ = sockets[i].Close()
+		_, _, err := client.ReadMessage()
+		require.True(t, websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway), "connection %d: %v", i, err)
+	}
+}
+
+// CloseAll lets a message on its way to a slow peer finish, but not past its context.
+func TestCloseAllWithAMessageInFlight(t *testing.T) {
+	const size = 32 << 20
+	for name, timeout := range map[string]time.Duration{"in time": 10 * time.Second, "expired": 200 * time.Millisecond} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			ln, err := net.Listen("tcp", "127.0.0.1:0") // an in-memory connection never blocks a write
+			require.NoError(t, err)
+			accepted := make(chan *Websocket, 1)
+			app := fiber.New()
+			defer func() { _ = app.Shutdown() }()
+			app.Use(upgradeMiddleware)
+			app.Get("/", New(func(kws *Websocket) { accepted <- kws }))
+			go func() { _ = app.Listener(ln) }()
+			client, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String(), nil)
+			require.NoError(t, err)
+			defer client.Close()
+			(<-accepted).Emit(make([]byte, size), BinaryMessage)
+			_, r, err := client.NextReader() // the message has begun
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- CloseAll(ctx, websocket.CloseGoingAway, "bye") }()
+			if name == "expired" {
+				select {
+				case err := <-done:
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				case <-time.After(2 * time.Second):
+					t.Fatal("CloseAll went on past its context")
+				}
+				return
+			}
+			time.Sleep(300 * time.Millisecond)
+			msg, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.Len(t, msg, size)
+			_, _, err = client.ReadMessage()
+			require.True(t, websocket.IsCloseError(err, websocket.CloseGoingAway), "expected a 1001 close, got %v", err)
+			require.NoError(t, <-done)
+		})
+	}
+}
+
 // An upgrade joins the pool only once its 101 is out. One that was asked for
 // before CloseAll has to get the close frame all the same.
 func TestCloseAllCoversUpgradesUnderWay(t *testing.T) {
@@ -786,12 +869,13 @@ func TestPingIsSentAtInterval(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 
 	pings := make(chan struct{}, 4)
-	conn.SetPingHandler(func(_ string) error {
+	// Answered as gorilla's default handler does: the server keeps one ping in flight.
+	conn.SetPingHandler(func(data string) error {
 		select {
 		case pings <- struct{}{}:
 		default:
 		}
-		return nil
+		return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
 	})
 
 	go func() {
@@ -955,8 +1039,8 @@ func TestReadLimitRejectsOversizedCompressedMessage(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 	require.Contains(t, resp.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate")
 
-	// 1 MiB of zeros is a few KiB on the wire: under the limit as the library
-	// counts it, far over it once inflated.
+	// 1 MiB of zeros is a few KiB on the wire: under the limit there, far over
+	// it once inflated.
 	conn.EnableWriteCompression(true)
 	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, make([]byte, 1<<20)))
 
@@ -2788,7 +2872,7 @@ func TestTextThatIsNotUTF8EndsTheConnection(t *testing.T) {
 	for _, event := range []string{EventDisconnect, EventError} {
 		p := <-fired
 		require.Equal(t, event, p.Name)
-		require.ErrorContains(t, p.Error, "not valid UTF-8")
+		require.True(t, fws.IsCloseError(p.Error, fws.CloseInvalidFramePayloadData), "%v", p.Error)
 	}
 }
 
@@ -2815,9 +2899,9 @@ func TestAFailureAfterTheCloseFrameIsNotTheCause(t *testing.T) {
 	}
 
 	kws := createWS()
-	kws.writeClose(websocket.CloseInvalidFramePayloadData, "invalid UTF-8", errInvalidUTF8)
+	kws.writeClose(websocket.CloseInternalServerErr, "internal error", ErrorCallbackPanic)
 	kws.sendFailed(websocket.ErrCloseSent)
-	require.ErrorIs(t, <-causes, errInvalidUTF8)
+	require.ErrorIs(t, <-causes, ErrorCallbackPanic)
 }
 
 func BenchmarkFireEventNoListeners(b *testing.B) {
