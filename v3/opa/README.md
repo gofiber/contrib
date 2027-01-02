@@ -77,7 +77,7 @@ OPA Fiber middleware sends the following example data to the policy engine as in
 
 So write policy paths lower-case, without trailing slashes and without other escapes, such as `/r&d` and `/%c3%bcber`. A path is refused with `DeniedStatusCode` without asking the policy if such a separator leads to a `..` segment, if a param is `..` itself, if it has too many spellings or, with `UnescapePath`, if it has a line feed. An `InputCreationMethod` that sets `path` to `ctx.Path()` gets the same check.
 
-If params are ids that can hold an escaped slash, such as `group%2Fapp`, and nothing uses them as file names, set `AllowAmbiguousSlashes`. A wildcard that starts inside a segment, such as `/dl-*`, matches both `/dl-x` and `/dl-/x`, so a handler that uses it as a file name has to check the value itself.
+If params are ids that can hold an escaped slash, such as `group%2Fapp`, and nothing uses them as file names, set `AllowAmbiguousSlashes`. A wildcard that starts or ends inside a segment, such as `/dl-*`, matches both `/dl-x` and `/dl-/x`, so a handler that uses it as a file name has to check the value itself.
 
 Unless `DisableHeadAutoRegister` is set, the router answers `HEAD` with the handlers of `GET` routes, so a `HEAD` request is evaluated again with `method` set to `GET` and needs both allowed, even on a route with its own `HEAD` handler; this applies when `method` is `ctx.Method()`. Clients that only send `HEAD`, such as health checks, need `GET` allowed too, or set `DisableHeadAutoRegister`.
 
