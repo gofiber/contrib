@@ -412,6 +412,7 @@ func TestOpaRequestPathIsEvaluatedInEverySpelling(t *testing.T) {
 		{desc: "constant part that starts with an escape", route: `/\:Status/:id`, path: "/:Status/Bob", want: []string{"/:Status/Bob", "/:status/Bob", "/:status/bob"}},
 		{desc: "constant part in the segment of a param", route: "/export/:name.json", path: "/export/ABC.JSON", want: []string{"/export/ABC.JSON", "/export/ABC.json", "/export/abc.json"}},
 		{desc: "param that holds a slash", route: "/export/:name.:ext", path: "/Export/A/B.Csv", want: []string{"/Export/A/B.Csv", "/export/A/B.Csv", "/export/a/b.csv"}},
+		{desc: "param that ends in a slash", route: "/export/:name.:ext", path: "/export/a/.csv", want: []string{"/export/a/.csv", "/export/a.csv"}},
 		{desc: "wildcard that starts inside a segment", route: "/files*", path: "/files/Report.PDF", want: []string{"/files/Report.PDF", "/files/report.pdf"}},
 		{desc: "wildcard that ends inside a segment", route: "/*v1*/proxy", path: "/shop/v1/Cart/proxy", want: []string{"/shop/v1/Cart/proxy", "/shop/v1/cart/proxy"}},
 		{desc: "wildcard that is only a slash", route: "/files*.json", path: "/files/.JSON", want: []string{"/files/.JSON", "/files/.json"}},
