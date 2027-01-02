@@ -216,9 +216,11 @@ func readings(pattern []string, path, folded string, allowAmbiguousSlashes bool)
 				if !strings.HasPrefix(folded[way.at+length:], constant) || i == len(pattern)-1 && next.at != len(path) {
 					continue
 				}
-				name, ok := cleanName(param)
-				if allowAmbiguousSlashes {
-					name, ok = param, true
+				name, ok := param, true
+				if !allowAmbiguousSlashes {
+					if name, ok = cleanName(param); pattern[i][0] == '+' {
+						name = withSlashes(way.served, param, name, constant)
+					}
 				}
 				if next.judged = way.judged && ok && len(longer) < maxReadings; !next.judged {
 					longer = appendNew(longer, next)
@@ -309,6 +311,19 @@ func cleanName(param string) (string, bool) {
 	names := strings.Split(slashes.Replace(param), "/")
 	names = slices.DeleteFunc(names, func(name string) bool { return name == "" || name == "." })
 	return strings.Join(names, "/"), !slices.Contains(names, "..")
+}
+
+// withSlashes returns the clean name of a wildcard that is between before and after. It keeps one slash where the param
+// has any at an end that is inside a segment, as "/files*" serves "/files/a".
+func withSlashes(before, param, name, after string) string {
+	param = slashes.Replace(param)
+	if name != "" && strings.HasSuffix(param, "/") && !strings.HasPrefix(after, "/") {
+		name += "/"
+	}
+	if strings.HasPrefix(param, "/") && !strings.HasSuffix(before, "/") {
+		name = "/" + name
+	}
+	return name
 }
 
 // appendNew appends those of more that list does not hold yet.
