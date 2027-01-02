@@ -14,6 +14,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/fiber/v3/middleware/cache"
 )
 
 // go test -run Test_Non_Fgprof_Path
@@ -249,13 +250,55 @@ func Test_Fgprof_ConfigDefault_Prefix(t *testing.T) {
 	assert.Equal(t, 200, resp.StatusCode)
 }
 
-// go test -run Test_Fgprof_Connect
-func Test_Fgprof_Connect(t *testing.T) {
+// go test -run Test_Fgprof_Cache
+func Test_Fgprof_Cache(t *testing.T) {
+	requests := 0
+	app := fiber.New()
+	app.Use(cache.New(), New(Config{
+		Next: func(fiber.Ctx) bool {
+			requests++
+			return requests > 1 // only the first request gets a profile
+		},
+	}))
+
+	for _, status := range []int{200, 404} {
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/debug/fgprof?seconds=1", nil), fiber.TestConfig{Timeout: 5 * time.Second})
+		assert.Equal(t, nil, err)
+		assert.Equal(t, status, resp.StatusCode)
+	}
+}
+
+// go test -run Test_Fgprof_Method
+func Test_Fgprof_Method(t *testing.T) {
 	app := fiber.New()
 	app.Use(New())
 
-	// RFC 9110, 9.3.6: a 2xx would announce a tunnel
-	resp, err := app.Test(httptest.NewRequest(fiber.MethodConnect, "/debug/fgprof?seconds=1", nil), fiber.TestConfig{Timeout: 5 * time.Second})
-	assert.Equal(t, nil, err)
-	assert.Equal(t, 404, resp.StatusCode)
+	for _, method := range app.Config().RequestMethods {
+		status, allow := 405, "GET, HEAD"
+		if method == fiber.MethodGet || method == fiber.MethodHead {
+			status, allow = 200, ""
+		}
+
+		resp, err := app.Test(httptest.NewRequest(method, "/debug/fgprof?seconds=1", nil), fiber.TestConfig{Timeout: 5 * time.Second})
+		assert.Equal(t, nil, err)
+		assert.Equal(t, status, resp.StatusCode, method)
+		assert.Equal(t, allow, resp.Header.Get(fiber.HeaderAllow), method)
+		assert.Equal(t, "no-store", resp.Header.Get(fiber.HeaderCacheControl), method)
+	}
+}
+
+// go test -run Test_Fgprof_Refused_Request
+func Test_Fgprof_Refused_Request(t *testing.T) {
+	passedOn := false
+	app := fiber.New(fiber.Config{BodyLimit: 1})
+	app.Use(New(), func(c fiber.Ctx) error {
+		passedOn = true
+		return c.Next()
+	})
+
+	// For a request the server could not read, Test returns the read error and no response
+	req := httptest.NewRequest(fiber.MethodGet, "/debug/fgprof?seconds=1", strings.NewReader("too large"))
+	_, err := app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
+	assert.Error(t, err)
+	assert.True(t, passedOn)
 }
