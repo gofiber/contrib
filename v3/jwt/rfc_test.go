@@ -759,8 +759,8 @@ func TestQueryTokenKeepsEveryPolicyLine(t *testing.T) {
 	t.Parallel()
 
 	for expected, lines := range map[string][]string{
-		"(private, )?no-store": {"no-store"},
-		"private, max-age=60":  {`ext="unterminated`, "public", "private, max-age=60"},
+		"(private, )?no-store, max-age=60": {"no-store", "max-age=60"},
+		"private, max-age=60":              {`ext="unterminated`, "public", "private, max-age=60"},
 	} {
 		app := fiber.New()
 		app.Use(jwtware.New(jwtware.Config{
