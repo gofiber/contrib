@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -421,6 +422,167 @@ func TestErrorOnlyHandledOnce(t *testing.T) {
 	assert.Equal(t, 1, timesHandlingError)
 }
 
+// The error of a chain the error handler restarted is returned to it: it does not run for that one too.
+func TestErrorHandlerRestartsRouting(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	app, sr := newTracedApp(t, fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+		if calls++; calls > 10 {
+			return err // ends the recursion before the stack overflows
+		}
+		c.Path("/error")
+		if c.RestartRouting() != nil {
+			return fiber.DefaultErrorHandler(c, err)
+		}
+		return nil
+	}})
+	app.Get("/error", func(c fiber.Ctx) error { return c.SendStatus(http.StatusTeapot) })
+
+	for i, tc := range []struct {
+		method string
+		status int
+	}{
+		{http.MethodPost, http.StatusNotFound}, // no POST /error either, so the restarted chain fails
+		{http.MethodGet, http.StatusTeapot},
+	} {
+		resp, err := app.Test(httptest.NewRequest(tc.method, "/missing", nil))
+		require.NoError(t, err)
+		assert.Equal(t, tc.status, resp.StatusCode)
+		assert.Equal(t, i+1, calls)
+
+		spans := sr.Ended()
+		require.Len(t, spans, i+1)
+		assert.Contains(t, spans[i].Attributes(), semconv.HTTPResponseStatusCode(tc.status))
+	}
+}
+
+// Each instance records the request once, and the handler that restarted routing gets the error, as would a cache
+// in between. What Next skipped stays skipped.
+func TestHandlerRestartsRouting(t *testing.T) {
+	t.Parallel()
+
+	for path, recorded := range map[string]int{"/traced": 1, "/skipped": 0} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+
+			app := fiber.New()
+			recorders := []*tracetest.SpanRecorder{tracetest.NewSpanRecorder(), tracetest.NewSpanRecorder()}
+			for _, sr := range recorders {
+				app.Use(New(
+					WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))),
+					WithNext(func(c fiber.Ctx) bool { return c.Path() == "/skipped" }),
+				))
+			}
+			app.Get(path, func(c fiber.Ctx) error {
+				c.Path("/missing")
+				err := c.RestartRouting()
+				assert.ErrorIs(t, err, fiber.ErrNotFound)
+				return err
+			})
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, path, nil))
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+			for _, sr := range recorders {
+				assert.Len(t, sr.Ended(), recorded)
+			}
+		})
+	}
+}
+
+// A restart by middleware in front comes after the request was recorded, or Next panicked, so it is traced again.
+func TestRestartInFrontIsTracedAgain(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		errorHandler fiber.ErrorHandler
+		next         func(fiber.Ctx) bool
+		traced       int
+	}{
+		"error handled": {traced: 2},
+		"error handler panicked": {errorHandler: func(c fiber.Ctx, err error) error {
+			if c.Path() == "/missing" {
+				panic(err)
+			}
+			return fiber.DefaultErrorHandler(c, err)
+		}, traced: 2},
+		"Next panicked": {next: func(c fiber.Ctx) bool {
+			if c.Path() == "/missing" {
+				panic("Next")
+			}
+			return false
+		}, traced: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			sr := tracetest.NewSpanRecorder()
+			app := fiber.New(fiber.Config{ErrorHandler: tc.errorHandler})
+			app.Use(func(c fiber.Ctx) error {
+				if err := c.Next(); c.Path() == "/again" {
+					return err
+				}
+				c.Path("/again")
+				return c.RestartRouting()
+			}, recoverer.New(), New(
+				WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))),
+				WithNext(tc.next),
+			))
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/missing", nil))
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+			assert.Len(t, sr.Ended(), tc.traced)
+		})
+	}
+}
+
+// Fiber runs the Use chain for a request it refused to read, and then the error handler, once, for the refusal.
+func TestRefusedRequestIsLeftToFiber(t *testing.T) {
+	t.Parallel()
+
+	fails := func(fiber.Ctx) error { return fiber.ErrForbidden }
+	answers := func(c fiber.Ctx) error { return c.SendStatus(http.StatusNoContent) }
+	for name, tc := range map[string]struct {
+		next             fiber.Handler
+		transferEncoding []string
+		refusal          *fiber.Error
+	}{
+		"chain fails":   {next: fails, refusal: fiber.ErrRequestEntityTooLarge},
+		"chain answers": {next: answers, refusal: fiber.ErrRequestEntityTooLarge},
+		"not recorded":  {next: answers, transferEncoding: []string{"gzip", "chunked"}, refusal: fiber.ErrNotImplemented},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var handled []error
+			app, sr := newTracedApp(t, fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+				if handled = append(handled, err); len(handled) < 10 {
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(tc.next)
+
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("too large"))
+			req.TransferEncoding = tc.transferEncoding
+			_, err := app.Test(req)
+			require.Error(t, err, "Test reports the read error of a refused request")
+			assert.Equal(t, []error{tc.refusal}, handled)
+
+			spans := sr.Ended()
+			if tc.refusal.Code >= http.StatusInternalServerError {
+				require.Empty(t, spans)
+				return
+			}
+			require.Len(t, spans, 1)
+			assert.Contains(t, spans[0].Attributes(), semconv.HTTPResponseStatusCode(tc.refusal.Code))
+			assert.NotContains(t, spans[0].Attributes(), semconv.HTTPResponseBodySize(0), "Fiber writes the body later")
+		})
+	}
+}
+
 // The middleware must run the error handler Fiber would pick for a mounted app.
 func TestErrorUsesMountedAppErrorHandler(t *testing.T) {
 	t.Parallel()
@@ -568,6 +730,153 @@ func TestTimedOutRequestReturnsTheTimeoutError(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	require.NoError(t, <-errs)
+}
+
+// A timed-out handler goes on using its request: nothing of it is read or written, and no callback gets it.
+func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
+	t.Parallel()
+
+	unavailable := semconv.HTTPResponseStatusCode(http.StatusServiceUnavailable)
+	for name, tc := range map[string]struct {
+		// byHand puts the handler in an app run on c.RequestCtx(): timeout.New then abandons that app's Ctx.
+		byHand, underLongerTimeout, panics bool
+		// "/missing" gets to the handler by a restart of the error handler, which may return another error than the chain.
+		target   string
+		returns  func(chainErr error) error
+		recorded attribute.KeyValue
+	}{
+		"same app":                               {target: "/", recorded: unavailable},
+		"same app, then a panic":                 {target: "/", panics: true, recorded: panicErrorType},
+		"restarted chain":                        {target: "/missing", recorded: unavailable},
+		"restarted chain, error kept":            {target: "/missing", returns: func(error) error { return nil }, recorded: unavailable},
+		"restarted chain, other error":           {target: "/missing", returns: func(error) error { return fiber.ErrNotFound }, recorded: unavailable},
+		"app run by hand":                        {target: "/", byHand: true, recorded: unavailable},
+		"app run by hand under a longer timeout": {target: "/", byHand: true, underLongerTimeout: true, recorded: unavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var calls atomic.Int32
+			attributes := func(fiber.Ctx) []attribute.KeyValue {
+				calls.Add(1)
+				return nil
+			}
+			sr := tracetest.NewSpanRecorder()
+			reader := metric.NewManualReader()
+			mw := New(
+				WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))),
+				WithMeterProvider(metric.NewMeterProvider(metric.WithReader(reader))),
+				WithTraceResponseHeader("X-Trace-Id"),
+				WithCustomResponseAttributes(attributes),
+				WithCustomResponseMetricAttributes(attributes),
+				WithSpanNameFormatter(func(fiber.Ctx) string {
+					calls.Add(1)
+					return "custom"
+				}),
+			)
+			if tc.underLongerTimeout {
+				mw = timeout.New(mw, timeout.Config{Timeout: time.Minute})
+			}
+
+			// What the handler finds on its request after the client got its answer.
+			var header string
+			var marked bool
+			var contextErr error
+			answered, done := make(chan struct{}), make(chan struct{})
+			handler := timeout.New(func(c fiber.Ctx) error {
+				defer close(done)
+				c.Request().Header.SetProtocol("HTTP/1.0")
+				<-answered
+				header, contextErr = c.Response().Header.String(), c.Context().Err()
+				c.RequestCtx().VisitUserValuesAll(func(key, value any) {
+					if _, ok := key.(handlingErrorKey); ok {
+						marked = value != nil
+					}
+				})
+				return nil
+			}, timeout.Config{Timeout: 10 * time.Millisecond})
+			if tc.byHand {
+				inner := fiber.New()
+				inner.Get("/", handler)
+				handler = func(c fiber.Ctx) error {
+					inner.Handler()(c.RequestCtx())
+					return nil
+				}
+			}
+
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+				c.Path("/")
+				err := c.RestartRouting()
+				if tc.returns != nil {
+					return tc.returns(err)
+				}
+				return err
+			}})
+			var returned error
+			app.Use(func(c fiber.Ctx) error {
+				returned = c.Next()
+				return returned
+			}, recoverer.New(), mw)
+			if tc.panics {
+				app.Use(func(c fiber.Ctx) error { panic(c.Next()) })
+			}
+			app.Get("/", handler)
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, tc.target, nil))
+			close(answered)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+			<-done
+			var timeoutErr *fiber.Error
+			require.ErrorAs(t, returned, &timeoutErr, "middleware before us is not kept off the handler's response")
+			assert.Equal(t, http.StatusServiceUnavailable, timeoutErr.Code)
+			assert.Contains(t, header, "200 OK")
+			assert.NotContains(t, header, "X-Trace-Id")
+			assert.True(t, marked, "the handler's locals were written to")
+			assert.ErrorIs(t, contextErr, context.DeadlineExceeded)
+			assert.Zero(t, calls.Load(), "callbacks that got c")
+
+			spans := sr.Ended()
+			require.Len(t, spans, 1)
+			assert.Equal(t, "GET /", spans[0].Name())
+			assert.Contains(t, spans[0].Attributes(), tc.recorded)
+
+			var metrics metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(context.Background(), &metrics))
+			require.Len(t, metrics.ScopeMetrics, 1)
+			durations := metricPoints(t, metrics.ScopeMetrics[0])[MetricNameHTTPServerRequestDuration]
+			require.Len(t, durations, 1)
+			version, _ := durations[0].Value(semconv.NetworkProtocolVersionKey)
+			assert.Equal(t, "1.1", version.AsString())
+		})
+	}
+}
+
+// go test -race: fasthttp may be sending the timeout response while headers are captured from it.
+// Not parallel: other tests would put the two in order by accident.
+func TestCapturedHeadersOfTimeoutResponse(t *testing.T) {
+	sr := tracetest.NewSpanRecorder()
+	app := fiber.New(fiber.Config{ServerHeader: "Fiber"})
+	app.Use(timeout.New(New(
+		WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))),
+		WithoutMetrics(true),
+		WithCapturedResponseHeaders("Server"),
+	), timeout.Config{
+		Timeout:   10 * time.Millisecond,
+		OnTimeout: func(c fiber.Ctx) error { return c.SendStatus(http.StatusServiceUnavailable) },
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		for c.RequestCtx().LastTimeoutErrorResponse() == nil { // what it does next is not ordered with the sending
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	})
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	require.Eventually(t, func() bool { return len(sr.Ended()) == 1 }, 5*time.Second, time.Millisecond)
+	assert.Contains(t, sr.Ended()[0].Attributes(), attribute.StringSlice("http.response.header.server", []string{"Fiber"}))
 }
 
 func TestGetSpanNotInstrumented(t *testing.T) {
@@ -2201,6 +2510,7 @@ func TestInvalidUTF8RequestValuesAreReplaced(t *testing.T) {
 			sr := tracetest.NewSpanRecorder()
 			app := fiber.New(fiber.Config{
 				DisableHeaderNormalizing: disableNormalizing,
+				UnescapePath:             true,
 				// app.Test connects from 0.0.0.0.
 				TrustProxy:       true,
 				TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}},
@@ -2217,7 +2527,7 @@ func TestInvalidUTF8RequestValuesAreReplaced(t *testing.T) {
 				return c.SendStatus(http.StatusNoContent)
 			})
 
-			// fasthttp decodes %ff in the path to the byte 0xff; the query keeps it encoded, so send it raw.
+			// UnescapePath decodes %ff in the path to the byte 0xff; the query keeps it encoded, so send it raw.
 			r := httptest.NewRequest(http.MethodGet, "/users/%ff?q=\xff", nil)
 			// Fiber v3.9 refuses such a Host, but not one that a trusted proxy reports.
 			r.Header["X-Forwarded-Host"] = []string{"a\xffb"}
@@ -2317,6 +2627,49 @@ func TestInvalidUTF8ErrorAndSpanNameAreReplaced(t *testing.T) {
 	assert.Contains(t, spans[0].Events()[0].Attributes, semconv.ExceptionMessage("no user \uFFFD"))
 }
 
+// Exporters refuse such a string, and a metric series keeps it for as long as the process runs.
+func TestInvalidUTF8CallbackAttributesAreReplaced(t *testing.T) {
+	t.Parallel()
+
+	attributes := func(text string) []attribute.KeyValue {
+		return []attribute.KeyValue{
+			attribute.String("key"+text, text),
+			attribute.StringSlice("list", []string{"ok", text}),
+			{Key: "nested", Value: attribute.MapValue(
+				attribute.KeyValue{Key: attribute.Key(text), Value: attribute.SliceValue(attribute.StringValue(text), attribute.IntValue(1))},
+			)},
+		}
+	}
+	returned := attributes("\xff")
+	callback := func(fiber.Ctx) []attribute.KeyValue { return returned }
+	reader := metric.NewManualReader()
+	app, sr := newTracedApp(t, fiber.Config{},
+		WithoutMetrics(false),
+		WithMeterProvider(metric.NewMeterProvider(metric.WithReader(reader))),
+		WithCustomAttributes(callback), WithCustomResponseAttributes(callback),
+		WithCustomMetricAttributes(callback), WithCustomResponseMetricAttributes(callback),
+	)
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	require.NoError(t, err)
+
+	spans := sr.Ended()
+	require.Len(t, spans, 1)
+	recorded := map[string][]attribute.KeyValue{"span": spans[0].Attributes()}
+	var metrics metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &metrics))
+	require.Len(t, metrics.ScopeMetrics, 1)
+	for name, sets := range metricPoints(t, metrics.ScopeMetrics[0]) {
+		require.Len(t, sets, 1, name)
+		recorded[name] = sets[0].ToSlice()
+	}
+	require.Len(t, recorded, 5)
+	for name, attrs := range recorded {
+		assert.Subset(t, attrs, attributes("\uFFFD"), name)
+		assert.NotContains(t, attrs, returned[0], name)
+	}
+	assert.Equal(t, attributes("\xff"), returned, "the callback's slice was written to")
+}
+
 func TestErrorMessageOutlivesRequest(t *testing.T) {
 	t.Parallel()
 
@@ -2359,6 +2712,22 @@ func TestRedactedQueryParams(t *testing.T) {
 	assert.Contains(t, spans[0].Attributes(), semconv.URLQuery("token=REDACTED&q=otel&sig=REDACTED&api_key=REDACTED&Token=kept"))
 }
 
+// Bind().Query reads token[] as token and auth[secret] as auth.secret, and a name may be given in either form.
+// However odd a name is, it matches itself.
+func TestRedactedQueryParamsInBrackets(t *testing.T) {
+	t.Parallel()
+
+	app, sr := newTracedApp(t, fiber.Config{}, WithRedactedQueryParams("token", "key[]", "auth[secret]", "", "[]", ".", "api[]key"))
+
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/?token[]=a&key=b&auth[secret]=c&auth.secret=d&q[]=otel&[]=e&.=f&api[]key=g", nil))
+	require.NoError(t, err)
+
+	spans := sr.Ended()
+	require.Len(t, spans, 1)
+	assert.Contains(t, spans[0].Attributes(), semconv.URLQuery(
+		"token[]=REDACTED&key=REDACTED&auth[secret]=REDACTED&auth.secret=REDACTED&q[]=otel&[]=REDACTED&.=REDACTED&api[]key=REDACTED"))
+}
+
 func TestResponsePropagators(t *testing.T) {
 	t.Parallel()
 
@@ -2370,8 +2739,9 @@ func TestResponsePropagators(t *testing.T) {
 		traceparent bool
 		baggage     bool
 	}{
-		{name: "default: the extracting propagators", traceparent: true, baggage: true},
+		{name: "default: the extracting propagators, without baggage", traceparent: true},
 		{name: "trace context only", propagators: propagation.TraceContext{}, traceparent: true},
+		{name: "baggage by choice", propagators: propagation.Baggage{}, baggage: true},
 		{name: "none", propagators: propagation.NewCompositeTextMapPropagator()},
 	}
 
@@ -2389,11 +2759,13 @@ func TestResponsePropagators(t *testing.T) {
 
 			r := httptest.NewRequest(http.MethodGet, "/", nil)
 			r.Header.Set("traceparent", traceparent)
+			r.Header.Set("tracestate", "vendor=value")
 			r.Header.Set("baggage", "tenant=acme")
 			resp, err := app.Test(r)
 			require.NoError(t, err)
 
 			assert.Equal(t, tc.traceparent, resp.Header.Get("traceparent") != "")
+			assert.Empty(t, resp.Header.Get("tracestate"))
 			assert.Equal(t, tc.baggage, resp.Header.Get("baggage") == "tenant=acme")
 		})
 	}
@@ -3397,6 +3769,72 @@ func TestMiddleware_StreamedRequestIgnoresDeclaredLength(t *testing.T) {
 		"streamed request reported a body size; the declared length is not a measurement")
 }
 
+// fasthttp leaves a form with such a boundary in the body; parsed here, it would get past the handler's limit.
+func TestMiddleware_BufferedFormIsLeftToTheHandler(t *testing.T) {
+	t.Parallel()
+
+	app, sr := newTracedApp(t, fiber.Config{})
+	app.Post("/upload", func(c fiber.Ctx) error {
+		if _, err := c.Request().MultipartFormWithLimit(1024); errors.Is(err, fasthttp.ErrBodyTooLarge) {
+			return fiber.ErrRequestEntityTooLarge
+		}
+		return nil
+	})
+
+	form := "--a*b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\n" + strings.Repeat("A", 2048) + "\r\n--a*b--\r\n"
+	request := httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader(form))
+	request.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=a*b")
+	resp, err := app.Test(request)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
+
+	spans := sr.Ended()
+	require.Len(t, spans, 1)
+	assert.Contains(t, spans[0].Attributes(), semconv.HTTPRequestBodySize(len(form)))
+}
+
+// A form parsed off a stream is all that is left of the body, and Body would write it back with its files.
+// Not parallel: it reads the allocations of the whole process.
+func TestMiddleware_ParsedFormIsNotWrittenBack(t *testing.T) {
+	const fileSize = 1 << 20
+	form := "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n" +
+		strings.Repeat("A", fileSize) + "\r\n--b--\r\n"
+
+	for name, chunked := range map[string]bool{"known length": false, "chunked": true} {
+		t.Run(name, func(t *testing.T) {
+			// The app in front reads the request and runs the traced one, whose own setting tells nothing about it.
+			host, sr := newTracedApp(t, fiber.Config{StreamRequestBody: !chunked})
+			var before, after runtime.MemStats
+			front := fiber.New(fiber.Config{StreamRequestBody: true})
+			front.Use(func(c fiber.Ctx) error {
+				_ = c.FormValue("token")
+				runtime.ReadMemStats(&before)
+				host.Handler()(c.RequestCtx())
+				runtime.ReadMemStats(&after)
+				return nil
+			})
+
+			request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form))
+			request.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=b")
+			if chunked {
+				request.ContentLength, request.TransferEncoding = -1, []string{"chunked"}
+			}
+			_, err := front.Test(request)
+			require.NoError(t, err)
+			assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(fileSize))
+
+			spans := sr.Ended()
+			require.Len(t, spans, 1)
+			attrs := spanAttrs(spans[0])
+			size, known := attrs.Value(semconv.HTTPRequestBodySizeKey)
+			assert.Equal(t, !chunked, known)
+			if known {
+				assert.Equal(t, int64(len(form)), size.AsInt64())
+			}
+		})
+	}
+}
+
 // fasthttp rejects these with the body unread, and Fiber still runs the Use chain for them.
 func TestMiddleware_UnreadRequestIgnoresDeclaredLength(t *testing.T) {
 	t.Parallel()
@@ -3623,6 +4061,8 @@ func TestAppendRedactedQuery(t *testing.T) {
 		{name: "invalid escape kept", query: "s%zzg=abc", want: "s%zzg=abc"},
 		{name: "extra name", query: "token=abc&q=1", extra: []string{"token"}, want: "token=REDACTED&q=1"},
 		{name: "encoded extra name", query: "to%6Ben=abc", extra: []string{"token"}, want: "to%6Ben=REDACTED"},
+		{name: "list, map and nested key", query: "sig%5B%5D=a&s[]ig=b&sig[k]=c&a[0][sig]=d&a[sigs]=e", want: "sig%5B%5D=REDACTED&s[]ig=REDACTED&sig[k]=REDACTED&a[0][sig]=REDACTED&a[sigs]=e"},
+		{name: "nested name", query: "a[b]=1&a[0][b]=2&a=3&b=4", extra: []string{"a.b"}, want: "a[b]=REDACTED&a[0][b]=REDACTED&a=3&b=4"},
 	}
 
 	for _, tc := range testCases {

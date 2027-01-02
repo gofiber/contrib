@@ -106,8 +106,8 @@ func (s *serverMetrics) enabled(ctx context.Context) bool {
 
 // startMetrics resolves the shared metric attributes and counts the request as active.
 func (m *middleware) startMetrics(c fiber.Ctx, r *request) {
-	r.method = c.Method()
 	r.scheme = c.Scheme()
+	r.http11 = c.Request().Header.IsHTTP11()
 
 	if !m.metrics.cacheable {
 		var custom []attribute.KeyValue
@@ -116,7 +116,7 @@ func (m *middleware) startMetrics(c fiber.Ctx, r *request) {
 		}
 		// Room for the attributes the histograms add.
 		r.metricAttrs = m.appendRequestMetricAttributes(make([]attribute.KeyValue, 0, 3+len(custom)+6), r)
-		r.metricAttrs = append(r.metricAttrs, custom...)
+		r.metricAttrs = appendValid(r.metricAttrs, custom)
 	}
 
 	// Set last: if the callback panics, there are no attributes to record with.
@@ -160,7 +160,7 @@ func (m *middleware) activeRequestOptions(r *request) []metric.AddOption {
 	return opts
 }
 
-func (m *middleware) recordMetrics(c fiber.Ctx, r *request) {
+func (m *middleware) recordMetrics(r *request) {
 	if r.activeOpts != nil {
 		m.metrics.activeRequests.Add(r.ctx, -1, r.activeOpts...)
 	}
@@ -172,7 +172,7 @@ func (m *middleware) recordMetrics(c fiber.Ctx, r *request) {
 		return
 	}
 
-	opts := m.recordOptions(c, r)
+	opts := m.recordOptions(r)
 	if recordDuration {
 		m.metrics.duration.Record(r.ctx, time.Since(r.start).Seconds(), opts...)
 	}
@@ -184,15 +184,13 @@ func (m *middleware) recordMetrics(c fiber.Ctx, r *request) {
 	}
 }
 
-func (m *middleware) recordOptions(c fiber.Ctx, r *request) []metric.RecordOption {
-	http11 := c.Request().Header.IsHTTP11()
-
+func (m *middleware) recordOptions(r *request) []metric.RecordOption {
 	if !m.metrics.cacheable {
-		attrs := m.appendResponseMetricAttributes(r.metricAttrs, r, http11)
+		attrs := m.appendResponseMetricAttributes(r.metricAttrs, r)
 		return []metric.RecordOption{metric.WithAttributeSet(attribute.NewSet(attrs...))}
 	}
 
-	key := recordKey{method: r.method, scheme: r.scheme, route: r.route, http11: http11, phase: r.phase}
+	key := recordKey{method: r.method, scheme: r.scheme, route: r.route, http11: r.http11, phase: r.phase}
 	if r.phase == phaseDone {
 		key.status = r.status
 	}
@@ -201,7 +199,7 @@ func (m *middleware) recordOptions(c fiber.Ctx, r *request) []metric.RecordOptio
 	}
 
 	attrs := m.appendRequestMetricAttributes(make([]attribute.KeyValue, 0, 9), r)
-	attrs = m.appendResponseMetricAttributes(attrs, r, http11)
+	attrs = m.appendResponseMetricAttributes(attrs, r)
 	opts := []metric.RecordOption{metric.WithAttributeSet(attribute.NewSet(attrs...))}
 	m.metrics.recordSets.store(key, opts)
 
@@ -209,9 +207,9 @@ func (m *middleware) recordOptions(c fiber.Ctx, r *request) []metric.RecordOptio
 }
 
 // appendResponseMetricAttributes appends the protocol and the request's outcome.
-func (*middleware) appendResponseMetricAttributes(attrs []attribute.KeyValue, r *request, http11 bool) []attribute.KeyValue {
+func (*middleware) appendResponseMetricAttributes(attrs []attribute.KeyValue, r *request) []attribute.KeyValue {
 	attrs = append(attrs, httpProtocolNameAttr, http10VersionAttr)
-	if http11 {
+	if r.http11 {
 		attrs[len(attrs)-1] = http11VersionAttr
 	}
 	if r.route != "" {
@@ -224,10 +222,10 @@ func (*middleware) appendResponseMetricAttributes(attrs []attribute.KeyValue, r 
 		if status, _ := internal.SpanStatusFromHTTPStatusCodeAndSpanKind(r.status, oteltrace.SpanKindServer); status == codes.Error {
 			attrs = append(attrs, statusErrorType(r.status))
 		}
-		attrs = append(attrs, r.customMetricAttrs...)
+		attrs = appendValid(attrs, r.customMetricAttrs)
 	case phaseCallbacks:
 		// The recovery middleware decides the status later.
-		attrs = append(attrs, r.customMetricAttrs...)
+		attrs = appendValid(attrs, r.customMetricAttrs)
 		attrs = append(attrs, callbackPanicErrorType)
 	case phaseChain:
 		attrs = append(attrs, panicErrorType)

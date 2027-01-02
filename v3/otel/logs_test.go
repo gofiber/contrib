@@ -182,6 +182,31 @@ func Test_LoggerProvider_SeveritiesAndErrors(t *testing.T) {
 	require.Contains(t, excMsg, "boom ")
 }
 
+// An error may quote the whole request body, and the text is kept until the next export.
+func Test_LongErrorTextIsCut(t *testing.T) {
+	t.Parallel()
+
+	kept := strings.Repeat("a", 4095)
+	for text, want := range map[string]string{
+		kept + "é and more":           kept,                            // the limit falls inside the two-byte rune
+		strings.Repeat("\xffa", 4096): strings.Repeat("\uFFFDa", 1024), // mending makes it longer
+	} {
+		lp := &recordingLoggerProvider{}
+		app, sr := newTracedApp(t, fiber.Config{}, WithLoggerProvider(lp))
+		app.Get("/fail", func(fiber.Ctx) error { return errors.New(text) })
+		_, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/fail", nil))
+		require.NoError(t, err)
+
+		spans := sr.Ended()
+		require.Len(t, spans, 1)
+		require.Len(t, spans[0].Events(), 1)
+		require.Contains(t, spans[0].Events()[0].Attributes, attribute.String("exception.message", want))
+		recs := lp.records()
+		require.Len(t, recs, 1)
+		require.Equal(t, want, recs[0].attrs["exception.message"].AsString())
+	}
+}
+
 func Test_LoggerProvider_PanicEmitsErrorRecord(t *testing.T) {
 	t.Parallel()
 
@@ -357,4 +382,22 @@ func Test_LoggerProvider_PanicInFormatterKeepsRecord(t *testing.T) {
 	require.Len(t, recs, 1)
 	require.Equal(t, otellog.SeverityError, recs[0].record.Severity())
 	require.Equal(t, "panic", recs[0].attrs["error.type"].AsString())
+}
+
+// fasthttp's own path resolves an encoded slash and empty segments before "..", and so names another resource.
+func Test_RecordedPathIsTheRoutedPath(t *testing.T) {
+	t.Parallel()
+
+	lp := &recordingLoggerProvider{}
+	app, sr := newTracedApp(t, fiber.Config{}, WithLoggerProvider(lp))
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/users/42/..%2f77%2fx/..", nil))
+	require.NoError(t, err)
+
+	spans := sr.Ended()
+	require.Len(t, spans, 1)
+	require.Contains(t, spans[0].Attributes(), attribute.String("url.path", "/users/42/"))
+	recs := lp.records()
+	require.Len(t, recs, 1)
+	require.Equal(t, "/users/42/", recs[0].attrs["url.path"].AsString())
+	require.Equal(t, "GET /users/42/", recs[0].record.Body().AsString())
 }

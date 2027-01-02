@@ -3,6 +3,7 @@ package otel
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -36,10 +37,10 @@ const querySlack = 16
 // copied into one buffer, since fasthttp reuses its own once the handler returns.
 func (m *middleware) startAttributes(c fiber.Ctx, r *request, settings *appSettings) []attribute.KeyValue {
 	request := c.Request()
-	uri := request.URI()
 	host := c.Hostname()
-	path := uri.Path()
-	rawQuery := uri.QueryString()
+	// Not URI().Path(), which resolves an encoded slash before "..", and so may name another path than the routed one.
+	path := c.Path()
+	rawQuery := request.URI().QueryString()
 	rawUserAgent := request.Header.UserAgent()
 
 	var (
@@ -164,7 +165,7 @@ func (m *middleware) startAttributes(c fiber.Ctx, r *request, settings *appSetti
 		}
 	}
 
-	return append(attrs, custom...)
+	return appendValid(attrs, custom)
 }
 
 // serverPort is the configured port, or else the one the Host header names.
@@ -258,12 +259,29 @@ func validString(value string) string {
 	return strings.ToValidUTF8(value, "�")
 }
 
-// exceptionAttributes is RecordError's event for err, its message validated and copied off request buffers.
+// maxExceptionMessage limits exception.message, in bytes: an error may quote the decompressed request
+// body, processors keep the text until the next export, and the SDK cuts no attribute of a span event.
+const maxExceptionMessage = 4096
+
+// exceptionAttributes is RecordError's event for err, its message cut, validated and copied off request buffers.
 func exceptionAttributes(err error) []attribute.KeyValue {
+	// Cut before it is copied, or the rest would be kept too, and again as validString can make it longer.
+	message := cutMessage(validString(cutMessage(err.Error())))
+
 	return []attribute.KeyValue{
 		semconv.ExceptionType(exceptionType(err)),
-		semconv.ExceptionMessage(strings.Clone(validString(err.Error()))),
+		semconv.ExceptionMessage(utils.CopyString(message)),
 	}
+}
+
+// cutMessage cuts message to maxExceptionMessage, or a little shorter rather than in the middle of a rune.
+func cutMessage(message string) string {
+	end := min(len(message), maxExceptionMessage)
+	for end < len(message) && end > maxExceptionMessage-utf8.UTFMax && !utf8.RuneStart(message[end]) {
+		end--
+	}
+
+	return message[:end]
 }
 
 // exceptionType names err's type as the SDK's RecordError does.
@@ -283,6 +301,36 @@ func validStrings(values []string) []string {
 	}
 
 	return values
+}
+
+// appendValid appends what a callback returned, replacing invalid UTF-8 in the appended copies. Prometheus
+// refuses every scrape with such a label, and a metric series keeps its attributes.
+func appendValid(dst, attrs []attribute.KeyValue) []attribute.KeyValue {
+	for _, attr := range attrs {
+		dst = append(dst, attribute.KeyValue{Key: attribute.Key(validString(string(attr.Key))), Value: validValue(attr.Value)})
+	}
+
+	return dst
+}
+
+// validValue is validString over each string in value, nested ones too; the As* accessors return copies.
+func validValue(value attribute.Value) attribute.Value {
+	switch value.Type() {
+	case attribute.STRING:
+		return attribute.StringValue(validString(value.AsString()))
+	case attribute.STRINGSLICE:
+		return attribute.StringSliceValue(validStrings(value.AsStringSlice()))
+	case attribute.SLICE:
+		values := value.AsSlice()
+		for i := range values {
+			values[i] = validValue(values[i])
+		}
+		return attribute.SliceValue(values...)
+	case attribute.MAP:
+		return attribute.MapValue(appendValid(nil, value.AsMap())...)
+	default:
+		return value
+	}
 }
 
 func httpProtocolVersionAttr(c fiber.Ctx) attribute.KeyValue {
@@ -313,38 +361,27 @@ func requestBodySize(c fiber.Ctx) (int64, bool) {
 		return bodyStreamSize(request.BodyStream())
 	}
 
-	// Content-Length avoids re-marshaling a parsed multipart body into memory, but Fiber also runs
-	// the chain for a request fasthttp rejected unread (over BodyLimit, invalid URI).
-	if contentLength := request.Header.ContentLength(); contentLength > 0 {
-		if !requestBodyRead(c) {
-			return 0, false
+	// A limit of one byte parses nothing and leaves the form to the handler and its own limit. No error
+	// means that something in front parsed it: Body would write a form that was read off a stream back
+	// into memory, files included. ErrBodyTooLarge is for one fasthttp parsed itself or left in the body.
+	_, formErr := request.MultipartFormWithLimit(1)
+	switch contentLength := request.Header.ContentLength(); {
+	case contentLength > 0:
+		if formErr == nil || errors.Is(formErr, fasthttp.ErrBodyTooLarge) || len(request.Body()) > 0 {
+			return int64(contentLength), true
 		}
-
-		return int64(contentLength), true
+		// Fiber also runs the chain for a request fasthttp rejected unread (over BodyLimit, invalid URI).
+		return 0, false
+	case formErr == nil:
+		return 0, false
+	default:
+		return int64(len(request.Body())), true
 	}
-
-	return int64(len(request.Body())), true
-}
-
-// requestBodyRead reports whether fasthttp read the body Content-Length announces.
-func requestBodyRead(c fiber.Ctx) bool {
-	request := c.Request()
-	header := &request.Header
-	// fasthttp's pre-parse conditions: a form it parsed leaves no body behind, and MultipartForm
-	// returns it cached or fails at once on an empty body, so nothing is re-marshaled here.
-	if !c.App().Server().DisablePreParseMultipartForm &&
-		len(header.MultipartFormBoundary()) > 0 && len(header.ContentEncoding()) == 0 {
-		if _, err := request.MultipartForm(); err == nil {
-			return true
-		}
-	}
-
-	return len(request.Body()) > 0
 }
 
 // responseBodySize returns the response body size and whether it is known.
-func responseBodySize(c fiber.Ctx, response *fasthttp.Response) (int64, bool) {
-	if responseBodySuppressed(c, response) {
+func responseBodySize(method string, response *fasthttp.Response) (int64, bool) {
+	if responseBodySuppressed(method, response) {
 		return 0, true
 	}
 
@@ -379,8 +416,8 @@ func bodyStreamSize(stream io.Reader) (int64, bool) {
 }
 
 // responseBodySuppressed mirrors fasthttp's mustSkipBody, and Fiber, which drops a 205's body: only headers are sent.
-func responseBodySuppressed(c fiber.Ctx, response *fasthttp.Response) bool {
-	if c.Method() == fiber.MethodHead || response.SkipBody {
+func responseBodySuppressed(method string, response *fasthttp.Response) bool {
+	if method == fiber.MethodHead || response.SkipBody {
 		return true
 	}
 
@@ -414,7 +451,8 @@ func routePattern(c fiber.Ctx) string {
 		return ""
 	}
 
-	// A registered route always carries a handler; the synthetic one does not.
+	// A registered route always carries a handler; the synthetic one does not. After a timeout the handler may
+	// be routing on, and this is the route it moved on to: a pointer to data that does not change.
 	route := c.Route()
 	if route == nil || len(route.Handlers) == 0 {
 		return ""
@@ -460,19 +498,34 @@ func appendRedactedQuery(dst, query []byte, extra []string) []byte {
 	}
 }
 
+// isKeyNotation reports the characters Fiber's binder takes a query key apart at, as in auth[token].
+func isKeyNotation(r rune) bool {
+	return r == '[' || r == ']' || r == '.'
+}
+
 // isSensitiveQueryParam matches the name as Fiber decodes it, case-sensitively, as semconv specifies.
+// A nested key is matched by its parts, as an index or a map key may be among them; the binder drops
+// empty brackets.
 func isSensitiveQueryParam(key []byte, extra []string) bool {
 	if bytes.ContainsAny(key, "%+") {
 		var decoded [64]byte
 		key = fasthttp.AppendUnquotedArg(decoded[:0], key)
 	}
-	for _, sensitive := range sensitiveQueryParams {
-		if string(key) == sensitive {
-			return true
+	matches := func(name string) bool { return string(key) == name }
+	if bytes.ContainsFunc(key, isKeyNotation) {
+		parts := strings.FieldsFunc(strings.ReplaceAll(string(key), "[]", ""), isKeyNotation)
+		matches = func(name string) bool {
+			found := false
+			for part := range strings.FieldsFuncSeq(name, isKeyNotation) {
+				if found = slices.Contains(parts, part); !found {
+					break
+				}
+			}
+			return found || string(key) == name
 		}
 	}
 
-	return slices.Contains(extra, string(key))
+	return slices.ContainsFunc(sensitiveQueryParams[:], matches) || slices.ContainsFunc(extra, matches)
 }
 
 // HasBasicAuth returns the username of a Basic Authorization header value, if it is one.
