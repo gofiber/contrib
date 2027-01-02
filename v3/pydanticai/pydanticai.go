@@ -437,7 +437,8 @@ func (l requestLimits) checkElements(elements int) error {
 
 // arrayElements returns how many elements the arrays of a JSON text have in total. What
 // follows a [, a { or a comma is an element or the member of an object, and each member
-// has a colon. An empty array or object counts as one element.
+// has a colon. An empty array or object counts as one element. Invalid text never counts
+// as less than zero, which would make room for another one.
 func arrayElements[T string | []byte](text T) (elements int) {
 	for i := 0; i < len(text); i++ {
 		switch text[i] {
@@ -453,7 +454,7 @@ func arrayElements[T string | []byte](text T) (elements int) {
 			}
 		}
 	}
-	return elements
+	return max(elements, 0)
 }
 
 // read returns the body if it is within the limits. A streamed body that it reads

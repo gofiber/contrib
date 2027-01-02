@@ -4327,3 +4327,14 @@ func Benchmark_AGUI(b *testing.B) {
 func Benchmark_Vercel(b *testing.B) {
 	benchmarkStream(b, "/chat", vercelBody, Vercel[struct{}, string])
 }
+
+func Test_InvalidPendingMessagesDoNotRaiseTheElementLimit(t *testing.T) {
+	t.Parallel()
+
+	limits := requestLimits{maxArrayElements: 10}
+	pending := func(text string) vercel.UIMessage {
+		return vercel.UIMessage{Metadata: map[string]any{ai.PendingMessagesMetadataKey: text}}
+	}
+	messages := []vercel.UIMessage{pending(strings.Repeat(":", 100)), pending("[" + strings.Repeat("0,", 50) + "0]")}
+	require.ErrorIs(t, limits.checkPending(messages, 0), errTooManyElements)
+}
