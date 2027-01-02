@@ -139,6 +139,11 @@ type SigningKey struct {
 	JWTAlg string
 	// Key is the cryptographic key used to sign JWTs. For supported types, please see
 	// https://github.com/golang-jwt/jwt.
+	//
+	// RFC 7518 requires an HMAC key of at least 256, 384 or 512 bits for HS256,
+	// HS384 and HS512, and an RSA key of at least 2048 bits. New panics for a
+	// smaller one. Without a JWTAlg it can only ask for the least of these, and
+	// a token whose algorithm needs a larger key is refused.
 	Key any
 }
 
@@ -204,6 +209,7 @@ func makeCfg(config []Config) (cfg Config) {
 			if cfg.SigningKeys != nil {
 				givenKeys = make(map[string]keyfunc.GivenKey, len(cfg.SigningKeys))
 				for kid, key := range cfg.SigningKeys {
+					panicIfUndersized(key)
 					givenKeys[kid] = keyfunc.NewGivenCustom(key.Key, keyfunc.GivenKeyOptions{
 						Algorithm: key.JWTAlg,
 					})
@@ -219,6 +225,7 @@ func makeCfg(config []Config) (cfg Config) {
 				cfg.KeyFunc = keyfunc.NewGiven(givenKeys).Keyfunc
 			}
 		} else {
+			panicIfUndersized(cfg.SigningKey)
 			cfg.KeyFunc = signingKeyFunc(cfg.SigningKey)
 		}
 	}
@@ -235,9 +242,9 @@ func makeCfg(config []Config) (cfg Config) {
 
 	// RFC 7515 Section 4.1.11 requires critical header parameters to be
 	// understood before the JWS is accepted, and github.com/golang-jwt/jwt does
-	// not check them. The guard wraps a caller supplied key function too, so the
-	// rule holds however the keys are resolved.
-	cfg.KeyFunc = criticalHeaderGuard(cfg.KeyFunc, knownCriticalHeaders(cfg.KnownCriticalHeaders))
+	// not check them. Both guards wrap a caller supplied key function too, so
+	// their rules hold however the keys are resolved.
+	cfg.KeyFunc = criticalHeaderGuard(tokenGuard(cfg.KeyFunc), knownCriticalHeaders(cfg.KnownCriticalHeaders))
 
 	return cfg
 }
@@ -432,7 +439,8 @@ func fetchFailure(err error) string {
 // maxJWKSetSize bounds a JWK Set after decompression; real ones are a few KB.
 const maxJWKSetSize = 1 << 20
 
-// extractJWKSet is keyfunc.ResponseExtractorStatusOK with a size limit.
+// extractJWKSet is keyfunc.ResponseExtractorStatusOK with a size limit, and
+// hands on only what understoodKeys leaves of the set.
 func extractJWKSet(_ context.Context, resp *http.Response) (json.RawMessage, error) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
@@ -445,7 +453,7 @@ func extractJWKSet(_ context.Context, resp *http.Response) (json.RawMessage, err
 	if len(body) > maxJWKSetSize {
 		return nil, fmt.Errorf("JWK Set is larger than %d bytes", maxJWKSetSize)
 	}
-	return body, nil
+	return understoodKeys(body)
 }
 
 // signingKeyFunc returns the key function for a single configured key. A key

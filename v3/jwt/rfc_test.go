@@ -50,7 +50,8 @@ func protectedApp(cfg jwtware.Config) *fiber.App {
 		if token == nil {
 			return c.SendStatus(fiber.StatusInternalServerError)
 		}
-		name, _ := token.Claims.(jwt.MapClaims)["name"].(string)
+		claims, _ := token.Claims.(jwt.MapClaims)
+		name, _ := claims["name"].(string)
 		return c.SendString("OK " + name)
 	})
 	return app
