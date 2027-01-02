@@ -29,6 +29,8 @@ go get -u github.com/gofiber/contrib/v3/fgprof
 > [!WARNING]
 > The profiler shows the stacks of every goroutine and each profile costs CPU and memory while it runs. Do not expose it to untrusted clients: serve it on an internal listener, or put authentication in front of it (for example with `Next` or a middleware on `Prefix`).
 
+`GET` and `HEAD` are supported. Other methods return `405 Method Not Allowed`. Responses carry `Cache-Control: no-store`, so a cache in front does not replay a profile.
+
 ## Config
 
 | Property | Type                      | Description                                                                                                                                      | Default |

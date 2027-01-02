@@ -24,7 +24,7 @@ go get -u github.com/gofiber/contrib/v3/pydanticai
 go get -u github.com/Kludex/pydantic-ai-go/ai
 ```
 
-The module needs Fiber v3.7 or later.
+The module needs Fiber v3.8 or later.
 
 ## Signatures
 
@@ -119,7 +119,7 @@ app.Post("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[Deps]{
 }))
 ```
 
-The `ctx` of a tool carries the values of `c.Context()`, such as the span of the [otel](https://github.com/gofiber/contrib/tree/main/v3/otel) middleware, and ends with the run. Pass it to database and HTTP calls, so that they stop with the run, for example when the client of `AGUI` or `Vercel` disconnects. What `Deps` read from `c` stays valid for the whole run. Do not use `c` itself after the run.
+The `ctx` of a tool carries the values of `c.Context()`, such as the span of the [otel](https://github.com/gofiber/contrib/tree/main/v3/otel) middleware, and ends with the run. Pass it to database and HTTP calls, so that they stop with the run, for example when the client of `AGUI` or `Vercel` disconnects. What `Deps` and `RunOptions` read from `c` stays valid for the whole run. Copy a string that is kept for longer with `utils.CopyString` of `github.com/gofiber/utils/v2`, such as a conversation ID, or a token that is sent unchanged in a header: an HTTP/2 connection remembers the values of headers. Do not use `c` itself after the run.
 
 ### Run options
 
@@ -165,8 +165,8 @@ app.Post("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[Deps]{
 
 - **What the client reads.** A failed run is reported inside the stream. By default the client reads the kind of failure and none of its details, because the error of a provider or a tool can name a host or a part of a credential: the message is the reason phrase of the status in the table below. Return `err.Error()` from `ErrorMessage` to see the error in the browser during development.
 - **What you log.** `OnRunEnd` is called once for every run, also for one that failed, timed out or lost its client, with what the run consumed. `OnClose` is called once when the stream is over, with `nil` for a normal end. Both receive the error itself. The end of the response waits for them, so keep them short. A request that the handler turns away gets neither, even after `Deps` ran for it, as one whose body does not decode: it is answered with an error status instead of a stream. Count requests in a middleware. Every stream that the handler set up gets both, also one that is never sent because a later middleware or the error handler replaces the response: the run is `nil` then, and the error matches `ai.ErrRunCancelled`. The one exception is a response that is dropped because the `timeout` middleware answered just as the stream was set up: it may get neither.
-- **Tool results.** What a tool returns to the model is part of both protocols and reaches the client as it is, whatever `ErrorMessage` says.
-- **Panics.** A panic in a tool, also one that runs concurrently with other tool calls, is logged with its stack and fails the run, and by default the client reads `Internal Server Error`. `AGUI`, `Vercel` and `MCP` treat a panic in the model the same way, and recover one in `OnRunEnd`, `OnClose` or `ErrorMessage`. Code that pydantic-ai-go runs for you outside a tool call, such as an event listener of the agent, is not covered.
+- **Tool results.** What a tool returns to the model is part of both protocols and reaches the client as it is, whatever `ErrorMessage` says. Only the error of a connection, such as that to an [MCP server](#mcp) which is down, can name a URL with a key in it: it is logged with the host of the URL only, and the model and the client read `[details in the server log]` instead.
+- **Panics.** A panic in a tool, also one that runs concurrently with other tool calls, is logged with its stack and fails the run, and by default the client reads `Internal Server Error`. `AGUI`, `Vercel` and `MCP` treat a panic in the model the same way, and recover one in `OnRunEnd`, `OnClose` or `ErrorMessage`. Code that pydantic-ai-go runs for you outside a tool call, such as an event listener of the agent, is not covered, nor is the `MarshalJSON` of the arguments of a call that a hook of the agent defers.
 
 `StatusCode` maps the error of a run to a status. A `*fiber.Error` in the chain keeps its own status if that is a 4xx or 5xx status with a reason phrase.
 
@@ -352,7 +352,7 @@ app.Post("/mcp", pydanticai.MCP(agent, pydanticai.MCPConfig[Deps]{
 - **The tool.** The client sees one tool, `ask`, with the argument `question`. Its result is the output of the agent as text, and as structured content too when the output is a JSON object. `Tool` and `Description` name the tool and tell the model of the client what it is for.
 - **Callers.** Derive `Deps` from the authenticated request, never from the arguments of the tool. `Deps` and `RunOptions` are called for every message of a client, also for those that only list the tool, so keep them cheap.
 - **Browsers.** A request with an `Origin` header gets `403` unless `AllowedOrigins` lists that origin. A client that is not a browser sends none.
-- **Messages.** The server keeps no session and answers every message with one JSON response, so it cannot send progress, sampling or elicitation requests. A JSON-RPC batch gets `400`, and a message of more than 4 MiB `413`.
+- **Messages.** The server keeps no session and answers every message with one JSON response, so it cannot send progress, sampling or elicitation requests. A JSON-RPC batch gets `400`, and a message of more than 4 MiB or 100,000 array elements `413`.
 - **Errors.** A failed run is an error of the tool, with the text described under [Errors, logging and usage](#errors-logging-and-usage). A run that ends with deferred tool calls, such as a tool that needs approval, fails too (`Not Implemented` by default).
 
 ## Model providers
@@ -374,6 +374,8 @@ Both are forms of one type, `StreamConfig`, whose `Adapter` is an `agui.Config` 
 | OnClose           | `func(Deps, error)`                       | Called once when the stream is over. The error is `nil` for a normal end.                                    | `nil`                                  |
 | OnRunEnd          | `func(Deps, *ai.RunInfo, error)`          | Called once when the run has ended, before `OnClose`, with what the run consumed.                            | `nil`                                  |
 | Adapter           | `agui.Config` or `vercel.Config`          | Settings of the protocol: its version, the request limits and the sanitization of the history of the client. | the zero value                         |
+| MaxIDBytes        | `int`                                     | Limits each ID that the client chooses: `threadId` and `runId` of AG-UI, the chat `id` of Vercel AI.         | `256`                                  |
+| MaxArrayElements  | `int`                                     | Limits the elements that the arrays of the body have in total: messages, their parts, lists in tool results. | `100_000`                              |
 | Timeout           | `time.Duration`                           | Ends a run that takes longer.                                                                                | `0` (no timeout)                       |
 | WriteTimeout      | `time.Duration`                           | Closes the connection of a client that has not taken a write for that long. A negative value turns it off.   | `5 * time.Second`                      |
 | HeartbeatInterval | `time.Duration`                           | Interval of the comment lines that keep a stream open and reveal a client that left.                         | `5 * time.Second`                      |
@@ -391,6 +393,7 @@ Both are forms of one type, `StreamConfig`, whose `Adapter` is an `agui.Config` 
 | Respond          | `func(fiber.Ctx, *ai.RunResult[Output]) error` | Writes the response for a completed run.                                                     | JSON `{"output", "run_id", "conversation_id"}` |
 | OnRunEnd         | `func(Deps, *ai.RunInfo, error)`               | Called once the agent has run, with what the run consumed and the error that ended it.       | `nil`                                          |
 | MaxRequestBytes  | `int64`                                        | Limits the body that the default `Prompt` reads.                                             | 10 MiB                                         |
+| MaxIDBytes       | `int`                                          | Limits the `conversation_id` that the default `Prompt` reads.                                | `256`                                          |
 | Timeout          | `time.Duration`                                | Ends a run that takes longer, with `504`. A negative value turns it off.                     | `5 * time.Minute`                              |
 | CancelOnShutdown | `bool`                                         | Cancels the run when the server starts shutting down, with `503`, instead of waiting for it. | `false`                                        |
 
@@ -413,7 +416,7 @@ Both are forms of one type, `StreamConfig`, whose `Adapter` is an `agui.Config` 
 
 - **Disconnects.** While a stream is open, `AGUI` and `Vercel` write a comment line every `HeartbeatInterval`. A write that fails cancels the run, so a client that closed its connection is noticed within a few heartbeats. With `DisableHeartbeat`, it is noticed only when the next event fails to write, so set a `Timeout` as well.
 - **Timeout.** `AGUI` and `Vercel` have none by default: set one to bound a run. `Run` and `MCP` cannot notice a client that left at all, so their default is 5 minutes.
-- **Clients that stop reading.** A client that keeps its connection open without reading makes the writes to it block instead of fail, once the socket buffers are full. When a write of `AGUI` or `Vercel` has been blocked for `WriteTimeout`, 5 seconds by default, the connection is closed and the run canceled, and `OnRunEnd` and `OnClose` receive `sse.ErrWriteTimeout`. A run that completed before its last events or the end of the response reached the client has reported its end already, with nil: the connection is still closed once that write has been blocked for `WriteTimeout`. A stream that waits for the next event is not cut, however long it waits. A negative `WriteTimeout` turns the cut off: a write to a client that stopped reading then stays blocked until the deadline of `fiber.Config.WriteTimeout`, and without one, neither `Timeout` nor a shutdown ends that stream.
+- **Clients that stop reading.** A client that keeps its connection open without reading makes the writes to it block instead of fail, once the socket buffers are full. When a write of `AGUI` or `Vercel` has been blocked for `WriteTimeout`, 5 seconds by default, the connection is closed and the run canceled, and `OnRunEnd` and `OnClose` receive `sse.ErrWriteTimeout`. A run that completed before its last events or the end of the response reached the client has reported its end already, with nil: the connection is still closed once that write has been blocked for `WriteTimeout`. A stream that waits for the next event is not cut, however long it waits. Once `Timeout` has cut off a run, or the server shuts down with `CancelOnShutdown`, the rest of the stream has `WriteTimeout` in total to be written, however steadily the client reads. A negative `WriteTimeout` turns the cut off: a write to a client that stopped reading then stays blocked until the deadline of `fiber.Config.WriteTimeout`, and without one, neither `Timeout` nor a shutdown ends that stream.
 - **Shutdown.** A shutdown waits for the runs in flight. With `CancelOnShutdown`, the handlers cancel them when the server starts shutting down, and `OnRunEnd` and `OnClose` receive an error that wraps `ai.ErrRunCancelled`.
 - **`WriteTimeout`.** `fiber.Config.WriteTimeout` sets a deadline for the writes of a whole response, such as one of `Run` or `MCP`. It does not apply to the streams of `AGUI` and `Vercel`, whose writes each get their own `WriteTimeout`, as above, unless that is turned off: then the first write of a stream after the deadline fails and ends it. An idle stream without heartbeats is not cut until it writes again; `Timeout` bounds the run itself.
 
@@ -458,8 +461,9 @@ app.Post("/chat", pydanticai.Vercel(agent, pydanticai.VercelConfig[Deps]{Deps: d
 |:-------|:----------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `405`  | The method is not `POST`.                                                                                                                                 |
 | `415`  | The content type is not `application/json`, or the body has a `Content-Encoding` other than `identity`: bodies are not decompressed.                      |
-| `413`  | The body is larger than `MaxRequestBytes`, 10 MiB by default.                                                                                             |
+| `413`  | The body is larger than `MaxRequestBytes`, 10 MiB by default, or its arrays have more than `MaxArrayElements` elements in total, 100,000 by default.      |
 | `400`  | The body does not decode into the request of the protocol, or a `Run` request has no `prompt`, or a blank `prompt` or `conversation_id`.                  |
+| `400`  | An ID that the client chose is longer than `MaxIDBytes`, 256 by default.                                                                                  |
 | `400`  | The adapter rejects the messages or tools of the request, such as a tool without a name or a Vercel AI request without a chat `id`. The message says why. |
 
 - **Body limit.** Fiber's `BodyLimit`, 4 MiB by default, applies as well: raise it to accept larger bodies, such as inline images. `AGUI` and `Vercel` release a body of more than 64 KiB once it is decoded, so a middleware that runs after them sees an empty body.

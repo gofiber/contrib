@@ -18,6 +18,8 @@ import (
 	"unsafe"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/cache"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/jcmturner/goidentity/v6"
 	"github.com/jcmturner/gokrb5/v8/credentials"
 	"github.com/jcmturner/gokrb5/v8/keytab"
@@ -275,6 +277,91 @@ func TestAnUnusableSessionIsNoSession(t *testing.T) {
 			require.Equal(t, spnegoBareChallenge, wwwAuthenticate(ctx), name)
 			requireAccepted(t, send(kdc.forge(t).header), "alice@"+testRealm)
 		}
+	}
+}
+
+// A shared cache stores no response to a request with an Authorization header unless told to. The
+// requests of a session have none, and still one client must not get the page of another.
+func TestSharedCachesKeepSessionsApart(t *testing.T) {
+	kdc := newTestKDC(t, testEtype)
+	cfg := Config{KeytabLookup: kdc.lookup, SessionManager: &cookieSessions{}}
+	signIn := protectedApp(t, cfg)
+	guard, err := New(cfg)
+	require.NoError(t, err)
+	page := func(c fiber.Ctx) error {
+		identity, _ := GetAuthenticatedIdentityFromContext(c)
+		return c.SendString(identity.UserName())
+	}
+	// Like static and SendFile, it only sets a lifetime if there is no policy yet.
+	lasting := func(c fiber.Ctx) error {
+		if c.GetRespHeader(fiber.HeaderCacheControl) == "" {
+			c.Set(fiber.HeaderCacheControl, "max-age=60")
+		}
+		return page(c)
+	}
+	// Like proxy, it replaces all headers.
+	replacing := func(c fiber.Ctx) error {
+		c.Response().Reset()
+		return page(c)
+	}
+	ignoringVary := cache.Config{DisableVaryHeaders: true}
+	for name, tc := range map[string]struct {
+		chain  []any
+		policy string
+	}{
+		"in front":                  {[]any{cache.New(ignoringVary), guard, lasting}, "max-age=60, private"},
+		"in front of other headers": {[]any{cache.New(ignoringVary), guard, replacing}, "private"},
+		"behind":                    {[]any{guard, cache.New(), lasting}, "max-age=60, private"},
+	} {
+		app := fiber.New()
+		app.Use(tc.chain...)
+		get := func(decorate func(*fasthttp.RequestCtx)) *fasthttp.RequestCtx {
+			ctx := &fasthttp.RequestCtx{}
+			decorate(ctx)
+			app.Handler()(ctx)
+			return ctx
+		}
+		var ctx *fasthttp.RequestCtx
+		for _, client := range []string{"alice", "bob"} {
+			ctx = signIn(kdc.forge(t, as(client)).header)
+			require.Empty(t, ctx.Response.Header.Peek(fiber.HeaderCacheControl), "a request with credentials needs none")
+			ctx = get(inSession(sessionStarted(t, ctx)))
+			require.Equal(t, client, string(ctx.Response.Body()), name)
+		}
+		require.Equal(t, tc.policy, string(ctx.Response.Header.Peek(fiber.HeaderCacheControl)), name)
+		requireRejected(t, get(fromAddress("192.0.2.7")))
+	}
+}
+
+// After a timeout, the context and its response belong to the handler, which may still use them.
+// That also goes for a timeout in an app that the handler runs on the same request.
+func TestALateHandlerKeepsItsResponse(t *testing.T) {
+	kdc := newTestKDC(t, testEtype)
+	cfg := Config{KeytabLookup: kdc.lookup, SessionManager: &recordingSessionManager{}}
+	requireAccepted(t, protectedApp(t, cfg)(kdc.forge(t).header), "alice@"+testRealm)
+	guard, err := New(cfg)
+	require.NoError(t, err)
+	over := make(chan struct{})
+	defer close(over)
+	late := timeout.New(func(fiber.Ctx) error { <-over; return nil }, timeout.Config{Timeout: time.Millisecond})
+	inner := fiber.New()
+	inner.Use(late)
+	behindATimeout := timeout.New(guard, timeout.Config{Timeout: time.Minute})
+	runInner := func(c fiber.Ctx) error { inner.Handler()(c.RequestCtx()); return nil }
+	for name, chain := range map[string][]any{
+		"with another timeout in front":                 {behindATimeout, late},
+		"in an app that a handler runs":                 {guard, runInner},
+		"in such an app, with another timeout in front": {behindATimeout, runInner},
+	} {
+		var used fiber.Ctx
+		app := fiber.New()
+		app.Use(func(c fiber.Ctx) error { used = c; return c.Next() })
+		app.Use(chain...)
+		ctx := &fasthttp.RequestCtx{}
+		app.Handler()(ctx)
+		require.NotNil(t, ctx.LastTimeoutErrorResponse(), name)
+		require.Empty(t, ctx.Response.Header.Peek(fiber.HeaderCacheControl), name)
+		require.True(t, used.IsAbandoned(), name)
 	}
 }
 

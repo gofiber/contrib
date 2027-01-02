@@ -32,14 +32,23 @@ type Config struct {
 	Lookup func(fiber.Ctx) string
 
 	// Unauthorized defines the response body for unauthorized responses.
-	// A custom handler that answers 401 should send its own WWW-Authenticate challenge.
+	// It runs with the 401 status already set, which it may replace. A custom
+	// handler that answers 401 should send its own WWW-Authenticate challenge.
 	// Optional. Default: 401 with `WWW-Authenticate: Bearer realm="Restricted"`,
 	// unless the response already has a challenge.
 	Unauthorized fiber.Handler
 
 	// Forbidden defines the response body for forbidden responses.
+	// It runs with the 403 status already set, which it may replace.
 	// Optional. Default: func(c fiber.Ctx) error { return c.SendStatus(403) }
 	Forbidden fiber.Handler
+
+	// AllowAmbiguousSlashes makes RoutePermission leave "%2F", "%5C", "\" and "//"
+	// in the path as they are. By default it also enforces the path with all of them
+	// read as separators, as a handler does that uses a route param as a file name.
+	// Set it only if the params are opaque ids to every handler and upstream.
+	// Optional. Default: false
+	AllowAmbiguousSlashes bool
 }
 
 var ConfigDefault = Config{

@@ -47,10 +47,17 @@ casbin.New(config ...casbin.Config) *casbin.Middleware
 | Lookup        | `func(fiber.Ctx) string`  | Look up for current subject              | `""`                                                              |
 | Unauthorized  | `func(fiber.Ctx) error`   | Response body for unauthorized responses | `Unauthorized`                                                      |
 | Forbidden     | `func(fiber.Ctx) error`   | Response body for forbidden responses    | `Forbidden`                                                         |
+| AllowAmbiguousSlashes | `bool`            | Keep `RoutePermission` from reading `%2F`, `%5C`, `\` and `//` in the path as separators | `false`            |
+
+A `Config` without an `Enforcer` always gets one of its own, never the one set in `ConfigDefault`.
 
 The default `Unauthorized` handler sends `WWW-Authenticate: Bearer realm="Restricted"` with the 401, unless the response already has a challenge. If your app uses another authentication scheme or a custom `Unauthorized` handler, send your own `WWW-Authenticate` challenge.
 
-Cached enforcers (`*casbin.CachedEnforcer`, `*casbin.SyncedCachedEnforcer`) keep answering from their cache after policies or roles change, so a revoked permission can still pass, and cached decisions never expire by default. Call `InvalidateCache()` after such changes. A request enforced before the change can still write its old result back afterward, so also call `SetExpireTime` before serving requests (it only applies to decisions cached later), or stop requests while changing policies. If policies change while requests are served, use `*casbin.SyncedCachedEnforcer` or synchronize enforcement and policy updates yourself. Their default cache has no size limit, and `SetExpireTime` does not remove a decision that is not asked for again. `RoutePermission` caches a decision for every path a client sends, so give it a size-limited cache with `SetCache` or an uncached enforcer. Every enforcer also caches role function results (`g`, `g2`) per argument set without a limit, so with a model that passes the path or another client value to them, such as `g2(r.obj, p.obj)`, build the enforcer yourself, call `EnableGFunctionCache(false)` on it before serving requests and again after `LoadModel` or `SetModel`, and pass it as `Enforcer`.
+Custom `Unauthorized` and `Forbidden` handlers run with the 401 or 403 already set and may replace it. One that lets the request through with `c.Next()` has to reset it.
+
+Cached enforcers (`*casbin.CachedEnforcer`, `*casbin.SyncedCachedEnforcer`) drop their cached decisions when policies, roles or the model change through the enforcer, `LoadPolicy` included. They do not notice any other change, such as one in the data that a function of the matcher reads, or one made on the role manager itself. Call `InvalidateCache()` after it, or let decisions expire with `SetExpireTime`, since by default they never do. If policies change while requests are served, use `*casbin.SyncedCachedEnforcer` or synchronize enforcement and policy updates yourself. The default cache holds 100,000 decisions and starts over when it is full; set another one with `SetCache`. Every enforcer also caches role function results (`g`, `g2`) per argument set without a limit, so with a model that passes the path or another client value to them, such as `g2(r.obj, p.obj)`, build the enforcer yourself, call `EnableGFunctionCache(false)` on it before serving requests and again after `LoadModel` or `SetModel`, and pass it as `Enforcer`.
+
+With `MatchAllRule`, Casbin's synchronized enforcers (`*casbin.SyncedEnforcer`, `*casbin.SyncedCachedEnforcer` and others) check several permissions against one version of the policy and without the decision cache. Any other enforcer is asked once for each permission, so a policy change in between can add up permissions of the old and the new policy.
 
 ### Examples
 - [Gorm Adapter](https://github.com/svcg/-fiber_casbin_demo)
@@ -100,7 +107,18 @@ func main() {
 
 ## RoutePermission
 
-Unless `fiber.Config.CaseSensitive` and `StrictRouting` are set, the router matches routes on the lower-cased path without trailing slashes, while route params are cut from the path without trailing slashes in the client's letter case. `RoutePermission` enforces the request path and each of these forms that differs from it, so write path objects lower-case and without trailing slashes. Unless `DisableHeadAutoRegister` is set, the router answers `HEAD` with the handlers of `GET` routes, so a `HEAD` request needs `GET` allowed as well, even on a route with its own `HEAD` handler. Subjects that only send `HEAD`, such as health checks, need the `GET` rule too, or set `DisableHeadAutoRegister`.
+`RoutePermission` enforces the path as sent and every other spelling of it that the router or a handler may work with, and the policy has to allow all of them:
+
+- without trailing slashes, unless `fiber.Config.StrictRouting` is set and the route itself ends in a slash
+- in lower case, as a whole and in the constant parts of the route alone, unless `CaseSensitive` is set
+- with only those bytes escaped that a path cannot hold raw
+- with `%2F`, `%5C`, backslashes and `//` read as separators, as they are in a file name
+
+So write path objects lower-case, without trailing slashes and without other escapes, such as `/r&d` and `/%c3%bcber`. A path is forbidden without asking the policy if such a separator leads to a `..` segment, if a param is `..` itself or if it has too many spellings. With `UnescapePath`, so is a path with a line feed, and a `?` also has to be allowed as `=` and as `@`, because `keyMatch5` stops reading there.
+
+If params are ids that can hold an escaped slash, such as `group%2Fapp`, and nothing uses them as file names, set `AllowAmbiguousSlashes`. A wildcard or param that starts or ends inside a segment can hold a slash there: `/dl-*` matches both `/dl-x` and `/dl-/x`. So a handler that uses it as a file name has to check the value itself.
+
+Unless `DisableHeadAutoRegister` is set, the router answers `HEAD` with the handlers of `GET` routes, so a `HEAD` request needs `GET` allowed as well, even on a route with its own `HEAD` handler. Subjects that only send `HEAD`, such as health checks, need the `GET` rule too, or set `DisableHeadAutoRegister`.
 
 ```go
 package main

@@ -64,8 +64,9 @@ func (h *HCaptcha) Validate(c fiber.Ctx) error {
 
 	// Send the request to the HCaptcha API.
 	// Error details name network addresses, so they go to the log, not the client.
+	// They can repeat text the peer chose, such as the names in its certificate, hence %.512q.
 	if err = fasthttp.Do(req, res); err != nil {
-		log.Errorf("hcaptcha: error sending request to HCaptcha API: %v", err)
+		log.Errorf("hcaptcha: error sending request to HCaptcha API: %.512q", err)
 		return fiber.NewError(fiber.StatusInternalServerError, "error sending request to HCaptcha API")
 	}
 
@@ -90,18 +91,30 @@ func (h *HCaptcha) Validate(c fiber.Ctx) error {
 	if h.ValidateFunc != nil {
 		validationErr = h.ValidateFunc(o.Success, c)
 	} else if !o.Success {
-		validationErr = errors.New("unable to check that you are not a robot")
+		return fiber.NewError(fiber.StatusForbidden, "unable to check that you are not a robot")
 	}
 
 	if validationErr != nil {
 		statusCode := c.Response().StatusCode()
-		if statusCode == 0 || statusCode == fiber.StatusOK {
-			c.Status(fiber.StatusForbidden)
+		statusSet := statusCode != fiber.StatusOK
+		if !statusSet {
+			statusCode = fiber.StatusForbidden
 		}
-		if len(c.Response().Body()) == 0 {
-			return c.SendString(validationErr.Error())
+		// A body or a redirect is ValidateFunc's own answer.
+		if c.Written() || statusCode/100 == 3 && c.GetRespHeader(fiber.HeaderLocation) != "" {
+			c.Status(statusCode)
+			return nil
 		}
-		return nil
+		refusal := fiber.NewError(statusCode)
+		if fiberErr, ok := errors.AsType[*fiber.Error](validationErr); ok {
+			if !statusSet {
+				return validationErr
+			}
+			// The text of any other error may be internal.
+			refusal.Message = fiberErr.Message
+		}
+		// %.0w adds the refusal for errors.As and leaves the text as it is.
+		return fmt.Errorf("%.0w%w", refusal, validationErr)
 	}
 
 	return c.Next()

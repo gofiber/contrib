@@ -1118,6 +1118,75 @@ func TestConnCaptureResolvesRepeatedNamesLikeFiber(t *testing.T) {
 	assert.Equal(t, c.Get("X-Empty"), conn.Headers("X-Empty"))
 }
 
+// Middleware in front of the upgrade and the handler ask the same question and get the same answer.
+func TestConnGettersAnswerLikeFiber(t *testing.T) {
+	type get = func(key string, defaultValue ...string) string
+	type getters struct{ params, query, cookies, headers get }
+	cookieLine := func(g getters) []string { return []string{g.headers("Cookie", "none")} }
+	parsesCookies := func(c fiber.Ctx) bool { return c.Cookies("skip") != "" }
+
+	for _, tc := range []struct {
+		name   string
+		app    fiber.Config
+		cfg    Config
+		route  string
+		path   string
+		header http.Header
+		read   func(getters) []string
+		want   []string
+	}{
+		{name: "wildcard and case", route: "/ws/:roomID/*", path: "/ws/lobby/a/b", read: func(g getters) []string {
+			return []string{g.params("*"), g.params("*1"), g.params("roomid"), g.params("*2", "none")}
+		}, want: []string{"a/b", "a/b", "lobby", "none"}},
+		{name: "plus", route: "/ws/+", path: "/ws/a/b", read: func(g getters) []string {
+			return []string{g.params("+")}
+		}, want: []string{"a/b"}},
+		{name: "case sensitive", app: fiber.Config{CaseSensitive: true}, route: "/ws/:roomID", path: "/ws/lobby", read: func(g getters) []string {
+			return []string{g.params("roomID"), g.params("roomid", "none")}
+		}, want: []string{"lobby", "none"}},
+		{
+			name: "empty values", route: "/ws/:room?", path: "/ws?q=&q=later",
+			header: http.Header{"Cookie": {"c=; c=later"}, "X-Team": {""}},
+			read: func(g getters) []string {
+				return []string{g.params("room", "P"), g.query("q", "Q"), g.cookies("c", "C"), g.headers("X-Team", "H"), g.query("q")}
+			},
+			want: []string{"P", "Q", "C", "H", ""},
+		},
+		{name: "cookie lines", header: http.Header{"Cookie": {"theme=dark", "team=red"}}, read: cookieLine, want: []string{"theme=dark"}},
+		{name: "cookie as sent", header: http.Header{"Cookie": {`team= "red"`}}, read: cookieLine, want: []string{`team= "red"`}},
+		{
+			name: "cookies parsed by Next", cfg: Config{Next: parsesCookies},
+			header: http.Header{"Cookie": {"theme=dark", "team=red"}}, read: cookieLine, want: []string{"theme=dark"},
+		},
+		{
+			name:   "cookies parsed for the IP",
+			app:    fiber.Config{TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Loopback: true}, ProxyHeader: fiber.HeaderXForwardedFor},
+			header: http.Header{"Cookie": {"theme=dark", "team=red"}}, read: cookieLine, want: []string{"theme=dark"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.route == "" {
+				tc.route, tc.path = "/ws", "/ws"
+			}
+			middleware, handler := make(chan []string, 1), make(chan []string, 1)
+			app := fiber.New(tc.app)
+			app.Get(tc.route, func(c fiber.Ctx) error {
+				middleware <- tc.read(getters{c.Params, c.Query, c.Cookies, c.Get})
+				return c.Next()
+			}, New(func(c *Conn) {
+				defer c.Close()
+				handler <- tc.read(getters{c.Params, c.Query, c.Cookies, c.Headers})
+			}, tc.cfg))
+
+			conn, _, err := websocket.DefaultDialer.Dial("ws://"+listenTestApp(t, app)+tc.path, tc.header)
+			require.NoError(t, err)
+			defer conn.Close()
+			assert.Equal(t, tc.want, <-middleware, "fiber.Ctx")
+			assert.Equal(t, tc.want, <-handler, "Conn")
+		})
+	}
+}
+
 func TestConnHeadersLookup(t *testing.T) {
 	conn := &Conn{headers: map[string]string{
 		"Content-Type":  "application/json",

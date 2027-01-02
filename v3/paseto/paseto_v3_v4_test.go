@@ -349,6 +349,17 @@ func Test_PASETO_V2_ImplicitRejected(t *testing.T) {
 	})
 }
 
+func Test_PASETO_InvalidUTF8Rejected(t *testing.T) {
+	// JSON would turn the first name into the second, which is valid itself
+	names := map[string]error{"Jos\xff": ErrInvalidUTF8, "Jos\ufffd": nil}
+	for _, version := range []Version{Version2, Version3, Version4} {
+		for name, want := range names {
+			_, err := CreateTokenWithVersion([]byte(symmetricKey), name, durationTest, PurposeLocal, version, nil)
+			require.ErrorIs(t, err, want)
+		}
+	}
+}
+
 func Test_Config_StartupPanics(t *testing.T) {
 	t.Run("Unsupported version panics", func(t *testing.T) {
 		require.Panics(t, func() {

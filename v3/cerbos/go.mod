@@ -61,7 +61,7 @@ require (
 	github.com/lestrrat-go/dsig v1.5.1 // indirect
 	github.com/lestrrat-go/dsig-secp256k1 v1.0.0 // indirect
 	github.com/lestrrat-go/httpcc v1.0.2 // indirect
-	github.com/lestrrat-go/httprc/v3 v3.0.7 // indirect
+	github.com/lestrrat-go/httprc/v3 v3.1.0 // indirect
 	github.com/lestrrat-go/jwx/v3 v3.6.3 // indirect
 	github.com/lestrrat-go/option/v2 v2.0.0 // indirect
 	github.com/lufia/plan9stats v0.0.0-20260330125221-c963978e514e // indirect
@@ -87,7 +87,7 @@ require (
 	github.com/rogpeppe/go-internal v1.16.0 // indirect
 	github.com/rs/xid v1.6.0 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
-	github.com/shirou/gopsutil/v4 v4.26.11 // indirect
+	github.com/shirou/gopsutil/v4 v4.26.12 // indirect
 	github.com/sirupsen/logrus v1.10.2 // indirect
 	github.com/sourcegraph/conc v0.3.1-0.20240121214520-5f936abd7ae8 // indirect
 	github.com/tinylib/msgp v1.6.5 // indirect

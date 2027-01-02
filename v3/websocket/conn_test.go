@@ -8,9 +8,11 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gofiber/contrib/v3/websocket/internal/wsconn"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -290,6 +292,119 @@ func (l pipeListener) Accept() (net.Conn, error) { return <-l, nil }
 func (pipeListener) Close() error                { return nil }
 func (pipeListener) Addr() net.Addr              { return &net.TCPAddr{} }
 
+// writingConn writes before each read once it is on, as a TLS connection does to answer a key update.
+type writingConn struct {
+	net.Conn
+	on atomic.Bool
+}
+
+func (c *writingConn) Read(p []byte) (int, error) {
+	if c.on.Load() {
+		if _, err := c.Write([]byte{0x8a, 0}); err != nil { // an empty Pong
+			return 0, err
+		}
+	}
+	return c.Conn.Read(p)
+}
+
+// A read deadline also ends a read that is stuck in a write, because the peer has stopped reading.
+func TestReadDeadlineEndsAReadStuckInAWrite(t *testing.T) {
+	got := make(chan error, 1)
+	app := fiber.New()
+	app.Get("/", New(func(c *Conn) {
+		c.NetConn().(*writingConn).on.Store(true)
+		_ = c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		_, _, err := c.ReadMessage()
+		got <- err
+	}))
+	dialPipe(t, app) // reads nothing
+	err := receive(t, got)
+	assert.True(t, isTimeout(err), "expected a timeout, got %v", err)
+}
+
+func dialPipe(t *testing.T, app *fiber.App) *websocket.Conn {
+	t.Helper()
+	ln := make(pipeListener)
+	go func() { _ = app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
+	conn, _, err := (&websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) {
+		client, server := net.Pipe()
+		ln <- &writingConn{Conn: server}
+		return client, nil
+	}}).Dial("ws://pipe/", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// Close closes the socket while the handler still runs, also one of a type the library does not know.
+func TestCloseClosesAnySocket(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	app := fiber.New()
+	app.Get("/", New(func(c *Conn) {
+		_ = c.Close()
+		<-release
+	}))
+	conn := dialPipe(t, app)
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second)) // fails if the pipe is closed already
+	_, err := conn.NetConn().Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+}
+
+// ErrCloseSent does not tell a write that the peer ended the connection, or why. The event package asks for that.
+func TestEndedByNamesTheCloseFrame(t *testing.T) {
+	for code, end := range map[int]func(*websocket.Conn) error{
+		4000: func(c *websocket.Conn) error {
+			return c.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(4000, ""))
+		},
+		CloseInvalidFramePayloadData: func(c *websocket.Conn) error {
+			return c.WriteMessage(websocket.TextMessage, []byte{0xff})
+		},
+	} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			got := make(chan [2]error, 1)
+			app := setupTestApp(Config{}, func(c *Conn) {
+				_, _, _ = c.ReadMessage()
+				err := c.WriteMessage(TextMessage, []byte("late"))
+				got <- [2]error{err, wsconn.EndedBy(c.Conn, err)}
+			})
+			defer app.Shutdown()
+
+			require.NoError(t, end(dialTestApp(t)))
+			errs := receive(t, got)
+			require.ErrorIs(t, errs[0], ErrCloseSent)
+			require.True(t, IsCloseError(errs[1], code), "%v", errs[1])
+		})
+	}
+}
+
+// Reads fail once Close was called, also for messages that had already arrived.
+func TestReadsFailAfterClose(t *testing.T) {
+	for name, closing := range map[string]func(*Conn){
+		"before the read": func(c *Conn) {
+			time.Sleep(50 * time.Millisecond)
+			_ = c.Close()
+		},
+		"in a handler": func(c *Conn) { c.SetPongHandler(func(string) error { return c.Close() }) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := make(chan error, 1)
+			app := setupTestApp(Config{}, func(c *Conn) {
+				closing(c)
+				_, p, err := c.ReadMessage()
+				assert.Empty(t, p)
+				got <- err
+			})
+			defer app.Shutdown()
+
+			conn := dialTestApp(t)
+			require.NoError(t, conn.WriteMessage(websocket.PongMessage, nil))
+			_ = conn.WriteMessage(websocket.TextMessage, []byte("text"))
+			require.ErrorIs(t, receive(t, got), net.ErrClosed)
+		})
+	}
+}
+
 // Neither an unanswered Ping nor a NextWriter left open hides that the Close frame waits for a peer that is slow to read.
 func TestStuckCloseFrameIsWaitedFor(t *testing.T) {
 	for name, before := range map[string]func(*Conn){
@@ -304,19 +419,10 @@ func TestStuckCloseFrameIsWaitedFor(t *testing.T) {
 				_ = c.WriteControl(CloseMessage, FormatCloseMessage(4001, ""), time.Now().Add(5*time.Second))
 				_ = c.NetConn().Close()
 			}))
-			ln := make(pipeListener)
-			go func() { _ = app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
-			conn, _, err := (&websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) {
-				client, server := net.Pipe()
-				ln <- server
-				return client, nil
-			}}).Dial("ws://pipe/", nil)
-			require.NoError(t, err)
-			defer conn.Close()
-
+			conn := dialPipe(t, app)
 			conn.SetPingHandler(func(string) error { return nil })
 			time.Sleep(200 * time.Millisecond)
-			_, _, err = conn.ReadMessage()
+			_, _, err := conn.ReadMessage()
 			assert.True(t, websocket.IsCloseError(err, 4001), "expected a 4001 close, got %v", err)
 		})
 	}

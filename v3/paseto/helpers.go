@@ -40,6 +40,7 @@ var (
 	ErrUnsupportedPublicKey = errors.New("unsupported public key type for PASETO version")
 	ErrUnsupportedVersion   = errors.New("unsupported PASETO version")
 	ErrImplicitNotSupported = errors.New("implicit assertions are not supported in PASETO v2")
+	ErrInvalidUTF8          = errors.New("token data is not valid UTF-8")
 	pasetoObject            = o1eglpaseto.NewV2()
 )
 
@@ -52,7 +53,8 @@ type PayloadCreator func(key []byte, dataInfo string, duration time.Duration, pu
 
 // Public helper functions
 
-// CreateToken Create a new v2 Token Payload that will be stored in PASETO
+// CreateToken Create a new v2 Token Payload that will be stored in PASETO.
+// It returns ErrInvalidUTF8 if dataInfo is not valid UTF-8.
 func CreateToken(key []byte, dataInfo string, duration time.Duration, purpose TokenPurpose) (string, error) {
 	return CreateTokenWithVersion(key, dataInfo, duration, purpose, Version2, nil)
 }
@@ -60,6 +62,7 @@ func CreateToken(key []byte, dataInfo string, duration time.Duration, purpose To
 // CreateTokenWithVersion creates a new Token Payload for the specified PASETO version (Version2, Version3, or Version4).
 // For Version3 PurposePublic, key may be raw P-384 scalar bytes (48 bytes) or PKCS#8 DER-encoded ECDSA private key bytes.
 // For Version2, implicit must be empty or nil.
+// It returns ErrInvalidUTF8 if dataInfo is not valid UTF-8.
 func CreateTokenWithVersion(key []byte, dataInfo string, duration time.Duration, purpose TokenPurpose, version Version, implicit []byte) (string, error) {
 	switch version {
 	case Version2, Version3, Version4:

@@ -292,7 +292,7 @@ func FuzzBuildSIOEventWithAck(f *testing.F) {
 		if len(name) > MaxEventNameLength || isReservedEventName(name) {
 			return
 		}
-		if len(data) > 0 && !json.Valid(data) {
+		if len(data) > 0 && (!json.Valid(data) || deeperThan(data, MaxJSONDepth-1)) {
 			return
 		}
 		var args [][]byte
@@ -372,7 +372,7 @@ func FuzzBuildSIOAck(f *testing.F) {
 		if !isValidNamespace(ns) {
 			return
 		}
-		if len(data) > 0 && !json.Valid(data) {
+		if len(data) > 0 && (!json.Valid(data) || deeperThan(data, MaxJSONDepth-1)) {
 			return
 		}
 		var args [][]byte
@@ -509,6 +509,9 @@ func FuzzSplitJSONArray(f *testing.F) {
 		f.Add([]byte(seed))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
+		if deeperThan(data, MaxJSONDepth) {
+			return // refused, see TestMaxJSONDepth
+		}
 		got, err := splitJSONArray(data, nil)
 		var ref []json.RawMessage
 		refErr := json.Unmarshal(data, &ref)

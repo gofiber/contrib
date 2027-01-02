@@ -56,6 +56,7 @@ The middleware copies the credential before parsing it, so the string `TokenProc
 | TokenProcessorFunc | `func(token string) (string, error)` | TokenProcessorFunc processes the token extracted using the Extractor.                 | `nil`                        |
 | KeyFunc            | `jwt.Keyfunc`                        | User-defined function that supplies the public key for token validation.              | `nil` (uses internal default)|
 | JWKSetURLs         | `[]string`                           | List of JSON Web Key (JWK) Set URLs used to obtain signing keys for parsing JWTs. A set larger than 1 MiB is refused. | `nil`                        |
+| JWKSetMaxAge       | `time.Duration`                      | How long a JWK Set stays in use after its last successful refresh while refreshing it fails. After that, its keys are refused until a refresh succeeds. A negative value removes the limit. | `24 * time.Hour`             |
 | ParserOptions      | `[]jwt.ParserOption`                 | List of [`jwt.ParserOption`](https://pkg.go.dev/github.com/golang-jwt/jwt/v5#ParserOption), provides additional options for JWT parsing.                | `nil`                        |
 | KnownCriticalHeaders | `[]string`                         | JWS `crit` header parameters this application understands and processes itself.       | `nil`                        |
 
@@ -114,6 +115,9 @@ For an overview and additional examples, see the Fiber Extractors guide:
   whatever it likes out of the header, and a `SigningKey.Key` set to
   `jwt.UnsafeAllowNoneSignatureType` accepts `alg: none` by design; neither is
   something the middleware overrides.
+- **Unusable keys are refused**, whichever way they are configured: an empty key,
+  such as a `KeyFunc` returns when its lookup finds nothing, and an RSA key of
+  more than 8192 bits.
 - **Critical header parameters** (`crit`) are checked as
   [RFC 7515 Section 4.1.11](https://www.rfc-editor.org/rfc/rfc7515#section-4.1.11)
   requires: a token that marks a header parameter critical is rejected unless the
@@ -125,6 +129,23 @@ For an overview and additional examples, see the Fiber Extractors guide:
   be declared: it changes how the payload is encoded, which the parser has
   already settled before your code sees the token, so naming it panics at `New`
   and tokens carrying it are always rejected.
+- **Undersized keys are refused**, as [RFC 7518 Sections
+  3.2, 3.3 and 3.5](https://www.rfc-editor.org/rfc/rfc7518#section-3.2) require:
+  an HMAC key needs at least 256 bits (32 bytes) for `HS256`, 384 (48 bytes) for
+  `HS384` and 512 (64 bytes) for `HS512`, and an RSA key at least 2048 bits. `New`
+  panics when a key in `SigningKey` or `SigningKeys` is too small for its `JWTAlg`,
+  or without a `JWTAlg` for every algorithm it could serve. Otherwise a token
+  whose key is too small for its algorithm gets a 401. **This is a breaking
+  change**: v1.2.x and earlier accepted such keys, so replace a short secret and
+  reissue its tokens before you upgrade.
+- **`PS256`, `PS384` and `PS512` signatures need a salt as long as the hash** ([RFC
+  7518 Section 3.5](https://www.rfc-editor.org/rfc/rfc7518#section-3.5)). **This is
+  a breaking change** for issuers that still sign with `dgrijalva/jwt-go`, which uses
+  a longer one.
+- **Claim names are case-sensitive** ([RFC 7519 Section
+  4](https://www.rfc-editor.org/rfc/rfc7519#section-4)). Go's JSON decoder would store
+  `Exp` in the struct field for `exp`, so with a `Claims` struct a token that has a
+  registered name in another case is refused.
 - **`exp` and `nbf`** are validated by default on every request by
   `github.com/golang-jwt/jwt/v5` ([RFC 7519 Sections 4.1.4 and
   4.1.5](https://www.rfc-editor.org/rfc/rfc7519#section-4.1.4)). Use
@@ -202,10 +223,12 @@ For an overview and additional examples, see the Fiber Extractors guide:
 
   What decides this is whether the URL carries a credential, not which extractor
   supplied the one that authenticated: a chain that preferred a cookie still
-  answered a request whose URL a cache would key on. A request whose URL holds
-  nothing is untouched, including one to a chain that could have read the query
-  but found it absent or empty - `?token=` names the parameter without carrying
-  a credential, and the extractors read it as no credential too.
+  answered a request whose URL a cache would key on. The same goes for a request
+  that `Next` skips, or that your `ErrorHandler` passes on with `c.Next()`. A
+  request whose URL holds nothing is untouched, including one to a chain that
+  could have read the query but found it absent or empty - `?token=` names the
+  parameter without carrying a credential, and the extractors read it as no
+  credential too.
 
   The directive is set before the handler runs and checked again after it. A
   request Fiber's `timeout` middleware answered gets only the first: its
@@ -335,7 +358,7 @@ func main() {
 
  // JWT Middleware
  app.Use(jwtware.New(jwtware.Config{
-  SigningKey: jwtware.SigningKey{Key: []byte("secret")},
+  SigningKey: jwtware.SigningKey{Key: []byte("replace-with-32-or-more-random-bytes")},
   Extractor:  extractors.FromAuthHeader("Bearer"),
  }))
 
@@ -349,9 +372,9 @@ func login(c fiber.Ctx) error {
  user := c.FormValue("user")
  pass := c.FormValue("pass")
 
- // Throws Unauthorized error
+ // Throws Forbidden error
  if user != "john" || pass != "doe" {
-  return c.SendStatus(fiber.StatusUnauthorized)
+  return c.SendStatus(fiber.StatusForbidden)
  }
 
  // Create the Claims
@@ -365,7 +388,7 @@ func login(c fiber.Ctx) error {
  token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 
  // Generate encoded token and send it as response.
- t, err := token.SignedString([]byte("secret"))
+ t, err := token.SignedString([]byte("replace-with-32-or-more-random-bytes"))
  if err != nil {
   return c.SendStatus(fiber.StatusInternalServerError)
  }
@@ -403,7 +426,7 @@ func main() {
 
  // JWT Middleware with cookie extractor
  app.Use(jwtware.New(jwtware.Config{
-  SigningKey: jwtware.SigningKey{Key: []byte("secret")},
+  SigningKey: jwtware.SigningKey{Key: []byte("replace-with-32-or-more-random-bytes")},
   Extractor:  extractors.FromCookie("token"),
  }))
 
@@ -427,14 +450,14 @@ _Response_
 
 ```json
 {
-  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE0NjE5NTcxMzZ9.RB3arc4-OyzASAaUhC2W3ReWaXAt_z2Fd3BN4aWTgEY"
+  "token": "<token>"
 }
 ```
 
 _Request a restricted resource using the token in Authorization request header._
 
 ```bash
-curl localhost:3000/restricted -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE0NjE5NTcxMzZ9.RB3arc4-OyzASAaUhC2W3ReWaXAt_z2Fd3BN4aWTgEY"
+curl localhost:3000/restricted -H "Authorization: Bearer <token>"
 ```
 
 _Response_
@@ -506,9 +529,9 @@ func login(c fiber.Ctx) error {
  user := c.FormValue("user")
  pass := c.FormValue("pass")
 
- // Throws Unauthorized error
+ // Throws Forbidden error
  if user != "john" || pass != "doe" {
-  return c.SendStatus(fiber.StatusUnauthorized)
+  return c.SendStatus(fiber.StatusForbidden)
  }
 
  // Create the Claims
@@ -608,7 +631,7 @@ func customKeyFunc() jwt.Keyfunc {
   }
 
   // TODO custom implementation of loading signing key like from a database
-    signingKey := "secret"
+    signingKey := "replace-with-32-or-more-random-bytes"
 
   return []byte(signingKey), nil
  }

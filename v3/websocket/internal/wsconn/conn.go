@@ -75,6 +75,7 @@ type Conn struct {
 	inClose      atomic.Bool // a close handler is running, so the package has answered the peer
 	pinging      atomic.Bool
 	closeSent    atomic.Bool
+	closeCalled  atomic.Bool
 	closed       chan struct{} // closed once the close handshake WriteControl began has ended
 
 	// Read goroutine state.
@@ -115,7 +116,12 @@ func Options(c *Conn, opts websocket.AcceptOptions) *websocket.AcceptOptions {
 }
 
 // Attach binds the accepted connection to c.
-func Attach(c *Conn, ws *websocket.Conn) { c.ws = ws }
+func Attach(c *Conn, ws *websocket.Conn) {
+	c.ws = ws
+	nc := c.nc
+	hangUp := func() { _ = closeNow(ws, nc) } // without c, see Detach
+	c.readDeadline.hangUp, c.writeDeadline.hangUp = hangUp, hangUp
+}
 
 // Detach closes the connection once nothing refers to c any more, as the
 // finalizer of its socket would. The caller drops c and then calls wait, which
@@ -130,6 +136,25 @@ func Detach(c *Conn) (wait func()) {
 			c.writeDeadline.stop()
 		}
 	}
+}
+
+// Closed reports whether Close was called, which the event package asks.
+func Closed(c *Conn) bool { return c.closeCalled.Load() }
+
+// EndedBy returns the Close frame that ended the connection, the peer's or the
+// library's after a violation by the peer, if a write failed with err for that.
+// It is for the event package: err itself only says that the connection has ended.
+func EndedBy(c *Conn, err error) error {
+	if errors.Is(err, ErrCloseSent) || errors.Is(err, net.ErrClosed) {
+		select {
+		case <-c.ws.Context().Done(): // at once after the frame, unless it was one of WriteControl's
+			if cause := context.Cause(c.ws.Context()); closedByFrame(cause) {
+				return cause
+			}
+		case <-time.After(closeGrace):
+		}
+	}
+	return err
 }
 
 // controlHandler is a ping or pong handler; it may be set while a read runs.
@@ -379,7 +404,7 @@ func (c *Conn) endWrite(err error) error {
 // leaves gorilla's connection unusable too, so no write can wait on it.
 func (c *Conn) failWrite(err error) error {
 	c.writeDeadline.cancel(err)
-	_ = c.ws.CloseNow()
+	_ = closeNow(c.ws, c.nc)
 	return err
 }
 
@@ -488,14 +513,14 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 			return ErrCloseSent
 		}
 		ctx, cancel := deadlineContext(deadline)
-		ws, closed := c.ws, c.closed // not c, as with a Ping
+		ws, nc, closed := c.ws, c.nc, c.closed // not c, as with a Ping
 		go func() {
 			defer close(closed)
 			defer cancel()
 			// The library gives up on a frame behind a blocked write after five seconds.
 			for errors.Is(ws.Close(ctx, code, reason), context.DeadlineExceeded) && ctx.Err() == nil {
 			}
-			_ = ws.CloseNow()
+			_ = closeNow(ws, nc)
 		}()
 		return c.awaitCloseFrame(ctx)
 	case PingMessage:
@@ -559,13 +584,22 @@ func (c *Conn) closeFrameOut() bool {
 // Close closes the connection without sending a Close frame. After WriteControl
 // of one it first gives the peer up to 100 ms to answer.
 func (c *Conn) Close() error {
+	c.closeCalled.Store(true)
 	if c.closeSent.Load() {
 		select {
 		case <-c.closed:
 		case <-time.After(closeGrace):
 		}
 	}
-	return c.ws.CloseNow()
+	return closeNow(c.ws, c.nc)
+}
+
+// closeNow closes the connection and its socket. The library leaves a socket of
+// a type it does not know open until the hijack handler has returned.
+func closeNow(ws *websocket.Conn, nc net.Conn) error {
+	err := ws.CloseNow()
+	_ = nc.Close()
+	return err
 }
 
 // Subprotocol returns the negotiated subprotocol.
@@ -664,6 +698,7 @@ type deadline struct {
 
 	at     atomic.Int64 // the deadline as time since base, 0 for none
 	active atomic.Int32 // calls in progress
+	hangUp func()
 
 	mu    sync.Mutex // guards timer
 	timer *time.Timer
@@ -705,9 +740,12 @@ func (d *deadline) set(t time.Time) {
 }
 
 // fire runs when the timer expires; a deadline moved since then has not passed.
+// The library would close the connection too, but it only interrupts reads for a
+// read, which may be stuck in a write: TLS answers a key update with one.
 func (d *deadline) fire() {
 	if d.active.Load() > 0 && d.passed() {
 		d.cancelFn(os.ErrDeadlineExceeded)
+		d.hangUp()
 	}
 }
 

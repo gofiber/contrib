@@ -75,6 +75,24 @@ func (a attempt) startSession(req *http.Request, identity *credentials.Credentia
 	return nil
 }
 
+// keepPrivate runs the rest of the chain for a client that is in by its session. Shared caches
+// store no response to a request with an Authorization header unless told to, RFC 9111 section
+// 3.5, but the requests of a session do not need one.
+func keepPrivate(ctx fiber.Ctx) error {
+	// For a cache behind this middleware, which stores the response before Next returns.
+	ctx.Vary(fiber.HeaderCookie)
+	err := ctx.Next()
+	if ctx.RequestCtx().LastTimeoutErrorResponse() != nil {
+		// After a timeout, the response belongs to the handler, which may still be writing it. If the
+		// timeout was in an app that the handler ran on this request, only that app's Ctx is abandoned.
+		ctx.Abandon()
+		return err
+	}
+	// Not earlier, because static and SendFile only set their MaxAge if there is no policy yet.
+	ctx.Append(fiber.HeaderCacheControl, "private")
+	return err
+}
+
 // responseRecorder is the http.ResponseWriter a session manager gets. Only the
 // headers count: the status and the body belong to the handler the request is
 // being authenticated for.

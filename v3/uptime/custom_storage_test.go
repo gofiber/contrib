@@ -128,6 +128,26 @@ func TestProbeResultHookConcurrencyAndShutdown(t *testing.T) {
 	}
 }
 
+// Not parallel, because other tests read ConfigDefault.
+func TestNextFromConfigDefault(t *testing.T) {
+	original := uptime.ConfigDefault
+	t.Cleanup(func() { uptime.ConfigDefault = original })
+	uptime.ConfigDefault.Next = func(fiber.Ctx) bool { return true }
+
+	app := fiber.New()
+	app.Use(uptime.New(uptime.Config{App: app, Storage: newCustomStore(), ServiceID: "api"}))
+	t.Cleanup(func() { _ = app.Shutdown() })
+
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/uptime", nil))
+	if err != nil {
+		t.Fatalf("dashboard request: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != fiber.StatusNotFound {
+		t.Fatalf("status code = %d, want %d", resp.StatusCode, fiber.StatusNotFound)
+	}
+}
+
 type sampleKey struct {
 	serviceID string
 	day       string

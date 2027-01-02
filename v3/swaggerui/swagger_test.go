@@ -271,9 +271,15 @@ func TestNew(t *testing.T) {
 }
 
 func TestNegativeCacheAge(t *testing.T) {
-	for _, spec := range [][]byte{swaggerJSON, swaggerYAML} {
+	original := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = original })
+	ConfigDefault.FileContent, ConfigDefault.CacheAge = swaggerJSON, -1
+
+	for _, handler := range []fiber.Handler{
+		New(Config{FileContent: swaggerJSON, CacheAge: -1}), New(Config{FileContent: swaggerYAML}), New(),
+	} {
 		app := fiber.New()
-		app.Use(New(Config{FileContent: spec, CacheAge: -1}))
+		app.Use(handler)
 
 		resp := performRequest("GET", "/swagger.json", app)
 		require.NoError(t, resp.Body.Close())
@@ -868,4 +874,55 @@ func TestOAuth2Callback(t *testing.T) {
 		page = docsPage(t, Config{OAuth2CallbackURL: callbackURL, Template: "{{ .OAuth2CallbackURL }}"})
 		require.Equal(t, callbackURL, page)
 	})
+}
+
+// Fiber runs the Use chain for a request it refused to read and keeps the headers set there for its error response.
+func TestRefusedRequestIsLeftToFiber(t *testing.T) {
+	for _, target := range []string{"/docs", "/docs/oauth2-callback", "/swagger.json"} {
+		var headers map[string][]string
+		app := fiber.New(fiber.Config{Immutable: true, BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, _ error) error {
+			headers = c.GetRespHeaders()
+			return nil
+		}})
+		app.Use(New())
+
+		req := httptest.NewRequest(fiber.MethodPost, target, strings.NewReader("too large"))
+		_, err := app.Test(req, fiber.TestConfig{Timeout: 0})
+		require.Error(t, err, "Test reports the read error of a refused request")
+		require.Equal(t, map[string][]string{fiber.HeaderContentType: {fiber.MIMETextPlainCharsetUTF8}}, headers, target)
+	}
+}
+
+func TestMethods(t *testing.T) {
+	app := fiber.New()
+	app.Use(New())
+	app.Post("/tasks", func(c fiber.Ctx) error { return c.SendString("success") })
+
+	for _, target := range []string{"/docs", "/docs/oauth2-callback", "/swagger.json"} {
+		for _, method := range app.Config().RequestMethods {
+			status, allow := fiber.StatusMethodNotAllowed, "GET, HEAD"
+			if method == fiber.MethodGet || method == fiber.MethodHead {
+				status, allow = fiber.StatusOK, ""
+			}
+
+			resp := performRequest(method, target, app)
+			require.Equal(t, status, resp.StatusCode, "%s %s", method, target)
+			require.Equal(t, allow, resp.Header.Get(fiber.HeaderAllow), "%s %s", method, target)
+		}
+	}
+
+	// Routes on other paths keep their methods
+	require.Equal(t, fiber.StatusOK, performRequest(fiber.MethodPost, "/tasks", app).StatusCode)
+}
+
+func TestNextFromConfigDefault(t *testing.T) {
+	original := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = original })
+	ConfigDefault.Next = func(fiber.Ctx) bool { return true }
+
+	app := fiber.New()
+	app.Use(New(Config{Title: "Billing"}))
+
+	status, _ := getBody(t, app, "/docs")
+	require.Equal(t, fiber.StatusNotFound, status)
 }

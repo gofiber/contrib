@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/fnv"
+	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	fiberredis "github.com/gofiber/storage/redis/v3"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
 // IDGenerator generates instance IDs.
@@ -57,6 +61,9 @@ type runtime struct {
 	snapshotTTL      time.Duration
 	snapshotHasCache bool
 	snapshotErr      error
+	snapshotRefresh  context.Context // the refresh in flight; ends when requests stop waiting for it
+	snapshotWaiting  int
+	refreshes        sync.WaitGroup // lets close wait for the refresh in flight
 }
 
 type recordTarget struct {
@@ -79,6 +86,14 @@ const (
 	headerCacheControl        = "Cache-Control"
 	headerXContentTypeOptions = "X-Content-Type-Options"
 	headerAllow               = "Allow"
+
+	// The client converts the target of a redirect, which takes seconds for one of
+	// several megabytes, whatever the timeout. No ordinary endpoint sends this much.
+	probeMaxHeaderBytes = 256 << 10
+
+	// The shutdown waits this long for a store call or a callback that ignores its
+	// canceled context. A Redis client gives up after 5 seconds by default.
+	shutdownWait = 10 * time.Second
 )
 
 // New creates a Fiber handler that records uptime and serves the dashboard/API.
@@ -289,6 +304,67 @@ func newProbeHTTPClient() *http.Client {
 	}
 }
 
+// probeTransport returns a copy of base for a single probe. Its connections close
+// when ctx ends, because a context alone does not interrupt a write to a target
+// that has stopped reading, and the probe itself may wait for that write.
+func probeTransport(ctx context.Context, base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	shared, ok := base.(*http.Transport)
+	if !ok {
+		return base // Its connections may serve other requests, too.
+	}
+	transport := shared.Clone()
+	transport.DisableKeepAlives = true
+	if limit := transport.MaxResponseHeaderBytes; limit <= 0 || limit > probeMaxHeaderBytes {
+		transport.MaxResponseHeaderBytes = probeMaxHeaderBytes
+	}
+	if shared.TLSNextProto["h2"] != nil {
+		// The copied entry may put connections into a pool that the application uses.
+		// Without it, the dial function or another entry would turn HTTP/2 off.
+		delete(transport.TLSNextProto, "h2")
+		if transport.Protocols == nil {
+			transport.Protocols = new(http.Protocols)
+			transport.Protocols.SetHTTP1(true)
+			transport.Protocols.SetHTTP2(true)
+		}
+	}
+	legacyDial, legacyDialTLS := shared.Dial, shared.DialTLS //nolint:staticcheck // Deprecated, but still in effect.
+	dial := shared.DialContext
+	if dial == nil && legacyDial == nil {
+		dial = new(net.Dialer).DialContext
+	}
+	transport.DialContext = probeDial(ctx, dial, legacyDial)
+	transport.DialTLSContext = probeDial(ctx, shared.DialTLSContext, legacyDialTLS)
+	return transport
+}
+
+type dialFunc = func(ctx context.Context, network, address string) (net.Conn, error)
+
+// probeDial returns dial, or else the deprecated hook legacy, for connections that
+// close when ctx ends. It returns nil if there is neither.
+func probeDial(ctx context.Context, dial dialFunc, legacy func(network, address string) (net.Conn, error)) dialFunc {
+	if dial == nil {
+		if legacy == nil {
+			return nil
+		}
+		dial = func(_ context.Context, network, address string) (net.Conn, error) { return legacy(network, address) }
+	}
+	return func(_ context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil || conn == nil {
+			return conn, err
+		}
+		raw := conn
+		if secured, ok := conn.(interface{ NetConn() net.Conn }); ok {
+			raw = secured.NetConn() // Closing the TLS connection would wait for the write, too.
+		}
+		context.AfterFunc(ctx, func() { _ = raw.Close() })
+		return conn, nil
+	}
+}
+
 func registerShutdownHook(app *fiber.App, u *runtime) {
 	if app == nil || u == nil {
 		return
@@ -303,9 +379,22 @@ func (u *runtime) close() error {
 	var err error
 	u.closeOnce.Do(func() {
 		if u.cancel != nil {
-			u.cancel()
-			if u.done != nil {
-				<-u.done
+			u.snapshotMu.Lock()
+			u.cancel() // Under the lock, so that no refresh starts after it.
+			u.snapshotMu.Unlock()
+			stopped := make(chan struct{})
+			go func() {
+				defer close(stopped)
+				u.refreshes.Wait()
+				if u.done != nil {
+					<-u.done
+				}
+			}()
+			select {
+			case <-stopped:
+			case <-time.After(shutdownWait):
+				err = errors.New("uptime: a store call, probe or callback goes on although its context is canceled")
+				return
 			}
 		}
 		if u.store != nil {
@@ -333,12 +422,11 @@ func (u *runtime) handler() fiber.Handler {
 			return c.Next()
 		}
 
-		uiPath := u.config.UI.Path
-		route := matchUptimeRoute(c.Path(), uiPath)
-		if route == "" {
-			route = matchUptimeRoute(middlewareRelativePath(c), uiPath)
-		}
-		if route == "" {
+		page := dashboardPath(c, u.config.UI.Path)
+		route := matchUptimeRoute(c.Path(), page)
+		// No route guarding the page ran for a refused request, and the headers set for the page
+		// would be sent with Fiber's answer to the refusal.
+		if route == "" || refused(c) {
 			return c.Next()
 		}
 
@@ -350,7 +438,7 @@ func (u *runtime) handler() fiber.Handler {
 
 		switch route {
 		case routeDashboard:
-			return u.serveDashboard(c, dashboardAPIPath(c.Path()))
+			return u.serveDashboard(c, page+"/api/status")
 		case routeStatus:
 			return u.serveStatusJSON(c)
 		default:
@@ -359,46 +447,61 @@ func (u *runtime) handler() fiber.Handler {
 	}
 }
 
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refused reports whether the server refused this request while reading it. Fiber runs the Use
+// chain for such a request all the same, with the routes skipped, discards the error and the body
+// the chain produced, and sends its own answer with the headers the chain left.
+func refused(c fiber.Ctx) (marked bool) {
+	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		marked = marked || (key != nil && reflect.TypeOf(key).PkgPath() == replayPackage)
+	})
+	return marked
+}
+
 const (
 	routeDashboard = "dashboard"
 	routeStatus    = "status"
 )
 
-func matchUptimeRoute(path, uiPath string) string {
+func matchUptimeRoute(path, page string) string {
 	switch path {
-	case uiPath, uiPath + "/":
+	case page, page + "/":
 		return routeDashboard
-	case uiPath + "/api/status":
+	case page + "/api/status":
 		return routeStatus
 	default:
 		return ""
 	}
 }
 
-func middlewareRelativePath(c fiber.Ctx) string {
-	path := c.Path()
+// dashboardPath returns the path of the dashboard under the mount point that the
+// request came through. There is only one, so that the middleware an application
+// registers for that path always runs in front of the page.
+func dashboardPath(c fiber.Ctx, uiPath string) string {
+	uiPath = strings.TrimSuffix(uiPath, "/") // only the root has one
 	if !c.IsMiddleware() {
-		return path
+		return uiPath
 	}
-	prefix := strings.TrimSuffix(c.FullPath(), "/*")
-	if prefix == "" || prefix == "/" {
-		return path
+	// The router ignores a slash at the end of a pattern, and that of a mounted
+	// sub-app always has one.
+	mount := strings.TrimSuffix(strings.TrimRight(c.FullPath(), "/"), "/*")
+	if mount == "" {
+		return uiPath
 	}
-	if path == prefix {
-		return "/"
+	prefix, page := mount, uiPath
+	if !c.App().Config().CaseSensitive { // The router compares like this.
+		prefix, page = utilsstrings.ToLower(mount), utilsstrings.ToLower(uiPath)
 	}
-	if strings.HasPrefix(path, prefix+"/") {
-		return path[len(prefix):]
+	switch {
+	case strings.ContainsAny(mount, `:*+\`), // not a literal path
+		strings.HasPrefix(page+"/", prefix+"/"),
+		page != "" && prefix == page+"/api/status": // for the JSON alone
+		return uiPath
 	}
-	return path
-}
-
-func dashboardAPIPath(path string) string {
-	path = strings.TrimRight(path, "/")
-	if path == "" {
-		return "/api/status"
-	}
-	return path + "/api/status"
+	return mount + uiPath
 }
 
 func (u *runtime) serveStatusJSON(c fiber.Ctx) error {
@@ -609,10 +712,11 @@ func (u *runtime) probeEndpoint(ctx context.Context, probe *endpointProbe) (succ
 		req.Header.Set(key, value)
 	}
 
-	client := u.httpClient
-	if client == nil {
-		client = newProbeHTTPClient()
+	client := *newProbeHTTPClient()
+	if u.httpClient != nil {
+		client = *u.httpClient
 	}
+	client.Transport = probeTransport(probeCtx, client.Transport)
 	resp, err := client.Do(req)
 	if err != nil {
 		return false

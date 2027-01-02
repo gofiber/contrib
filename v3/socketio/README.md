@@ -25,9 +25,9 @@ This middleware implements the full Engine.IO v4 / Socket.IO v5 wire protocol. H
 - **Outbound acks.** Server-initiated `EmitWithAck`, `EmitWithAckTimeout`, and `EmitWithAckArgs` round-trip a callback id and invoke the supplied callback when the client acks (or on timeout/disconnect).
 - **Multi-arg events.** Inbound events expose every argument tuple as `EventPayload.Args [][]byte`; outbound `EmitArgs` / `EmitWithAckArgs` send pre-encoded JSON tuples.
 - **Deterministic heartbeat.** Server PINGs every `PingInterval`; the connection is torn down if no PONG arrives within `PingTimeout`. The heartbeat is a runtime timer, not a goroutine, and an idle read deadline of `PingInterval + PingTimeout` backs it up.
-- **Closing handshake.** `Close` queues the SIO DISCONNECT packet and a Close frame behind the emits already pending, keeps reading until the peer's Close frame arrives (bounded by `CloseTimeout`), then closes the socket, so `socket.io-client` reports `io server disconnect` and does not reconnect. A client SIO DISCONNECT is answered the same way. Once `Close` has begun, packets from the peer, acks included, are no longer dispatched: WebSocket frames are still read until the peer's Close frame arrives, and a polling `POST` gets `400` with Engine.IO error code 1. Every tear-down releases the socket, including when a write is stalled on a peer that stopped reading.
+- **Closing handshake.** `Close` queues the SIO DISCONNECT packet and a Close frame behind the emits already pending, keeps reading until the peer's Close frame arrives (bounded by `CloseTimeout`), then closes the socket, so `socket.io-client` reports `io server disconnect` and does not reconnect. A client SIO DISCONNECT is answered the same way. Once `Close` has begun, packets from the peer, acks included, are no longer dispatched: WebSocket frames are still read until the peer's Close frame arrives, and a polling `POST` gets `400` with Engine.IO error code 1. A polling session that was closed or refused stays until the client has fetched the rest with a `GET`, for at most `CloseTimeout`. Every tear-down releases the socket, including when a write is stalled on a peer that stopped reading.
 - **Two goroutines per connection.** The upgrade handler's goroutine runs the read loop and one goroutine serialises writes; polling sessions own no goroutine at all.
-- **Zero-copy inbound, SWAR outbound.** Inbound events are validated once and split into sub-slices of the frame they arrived in; outbound frames are built in a single pre-sized allocation with the SWAR JSON string encoder from `gofiber/utils`, and a broadcast builds each namespace's frame once for all its recipients.
+- **Zero-copy inbound, SWAR outbound.** Inbound events are validated once and split into sub-slices of the frame they arrived in; outbound frames are built in a single pre-sized allocation with the SWAR JSON string encoder from `gofiber/utils`, and a broadcast shares its encoded message between all recipients, whatever namespaces they chose.
 - **EIO 0x1E batched frames.** Multi-packet WebSocket frames separated by ASCII RS (`0x1E`) are parsed correctly, with a hard cap (`MaxBatchPackets`) to prevent slice-header amplification.
 - **Reserved-event-name guard.** User code cannot register or emit names reserved by the protocol (e.g. `connect`, `disconnect`).
 - **EIO version validation.** Handshakes that advertise an unsupported `EIO` version are rejected.
@@ -35,7 +35,7 @@ This middleware implements the full Engine.IO v4 / Socket.IO v5 wire protocol. H
 - **DoS hardening.** `MaxPayload`, `MaxBatchPackets`, `MaxEventNameLength`, `MaxNamespaceLength`, `MaxEventArgs`, and `MaxAuthPayload` bound every attacker-controlled length and count.
 - **Lock-free listener registry** plus `atomic.Bool isAlive`, removing the per-event mutex from the hot path.
 - **Optional drop-frames-on-overflow.** When `DropFramesOnOverflow` is true, a saturated send queue drops the offending frame and fires `EventError` instead of tearing down the connection.
-- **Graceful drain.** The package-level `Shutdown(ctx)` closes every active socket and waits for each worker to exit (or until `ctx` is cancelled).
+- **Graceful drain.** The package-level `Shutdown(ctx)` closes every active socket and waits for each worker to exit (or until `ctx` is cancelled). A client that connects while it runs is closed without reaching the `New` callback; a session that is inside that callback or an `EventConnect` listener is closed once it returns.
 
 ## Known limitations
 
@@ -56,7 +56,7 @@ This middleware implements the full Engine.IO v4 / Socket.IO v5 wire protocol. H
 
 ## Performance
 
-The hot paths avoid `encoding/json`'s reflection and copy nothing they do not have to. Inbound frames are handed over by the websocket middleware's pooled `ReadMessage`, validated once, and split into sub-slices; outbound frames are assembled in one pre-sized buffer with `gofiber/utils`' SWAR JSON string encoder; a broadcast builds each namespace's frame once and shares it between recipients. Each WebSocket connection costs two goroutines (the upgrade handler running the read loop, plus the writer) and one runtime timer instead of four goroutines; a polling session costs none.
+The hot paths avoid `encoding/json`'s reflection and copy nothing they do not have to. Inbound frames are handed over by the websocket middleware's pooled `ReadMessage`, validated once, and split into sub-slices; outbound frames are assembled in one pre-sized buffer with `gofiber/utils`' SWAR JSON string encoder; a broadcast shares its encoded message between recipients. Each WebSocket connection costs two goroutines (the upgrade handler running the read loop, plus the writer) and one runtime timer instead of four goroutines; a polling session costs none.
 
 `benchstat` over `go test -run '^$' -bench . -benchmem -count=6` on a 4 vCPU runner, before and after (in-memory listener, root namespace):
 
@@ -86,6 +86,7 @@ All tunables are package-level variables; override before the first connection i
 | `MaxEventNameLength`   | `256`              | Max length of an inbound SIO event name.                                      |
 | `MaxNamespaceLength`   | `256`              | Max length of the namespace a SIO CONNECT may bind to a session.              |
 | `MaxEventArgs`         | `256`              | Max elements (event name included) in an inbound SIO EVENT or ACK array.      |
+| `MaxJSONDepth`         | `128`              | Max nesting of arrays and objects in the SIO CONNECT auth and in an inbound SIO EVENT or ACK array. |
 | `CloseTimeout`         | `5s`               | One budget for the whole tear-down after `Close`: waiting for a slot in a saturated send queue, reading for the peer's Close frame and letting a stalled write finish all share it. Zero closes the socket as soon as the frames are queued. |
 | `WriteTimeout`         | `0` (disabled)     | Deadline for a single WebSocket frame write by the send goroutine; a peer that stops reading is otherwise only detected by the heartbeat. |
 | `OutboundAckTimeout`   | `30s`              | Default ack deadline for `EmitWithAck`.                                       |
@@ -95,9 +96,9 @@ All tunables are package-level variables; override before the first connection i
 | `MaxSendRetry`         | `5`                | Deprecated: no effect; see `RetrySendTimeout`.                                |
 | `ReadTimeout`          | `10ms`             | Deprecated: no longer consulted by the read loop; kept for backward compatibility. |
 | `EnablePolling`        | `false`            | If true, the handler returned from `New` also serves Engine.IO HTTP long-polling on `GET`/`POST`. |
-| `PollingMaxBufferSize` | `1_000_000`        | Cap on a single polling HTTP body (request POST or response GET drain). The drain that ends a session always carries the SIO DISCONNECT and EIO CLOSE packets; farewell frames that do not fit beside them are dropped. |
+| `PollingMaxBufferSize` | `1_000_000`        | Cap on a single polling HTTP body (request POST or response GET drain). The next `GET` fetches what does not fit, also after `Close`. |
 | `MaxPollWait`          | `30s`              | Maximum time a long-poll GET blocks waiting for outbound frames.                |
-| `PollQueueMaxFrames`   | `1024`             | Cap on buffered outbound frames per polling session; overflow honors `DropFramesOnOverflow`. The SIO DISCONNECT and EIO CLOSE packets queued by `Close` are exempt, so a queue an `EventClose` listener filled still ends the session cleanly. |
+| `PollQueueMaxFrames`   | `1024`             | Cap on buffered outbound frames per polling session; overflow honors `DropFramesOnOverflow`. The SIO DISCONNECT packet queued by `Close` is exempt, so a queue an `EventClose` listener filled still ends the session cleanly. |
 
 Use `socketio.Shutdown(ctx)` from `fiber.App.ShutdownWithContext` for a deterministic drain.
 
@@ -156,15 +157,17 @@ const socket = io("http://localhost:3000", {
 
 > CORS is not handled by the middleware. If your client connects from a different origin, mount your preferred CORS middleware (e.g. `github.com/gofiber/fiber/v3/middleware/cors`) upstream of the route. Long-polling holds a request open for up to ~25s by default, so reverse-proxy timeouts must accommodate (`proxy_read_timeout` >= 60s on nginx, `proxy_buffering off`).
 
-The `Next`, `Origins` and `AllowEmptyOrigin` fields of the `websocket.Config` passed to `New` apply to every polling request as well. A `Next` that skips every request that is not a WebSocket upgrade (for example `return !websocket.IsWebSocketUpgrade(c)`) therefore skips polling too. A refused origin gets `403` with Engine.IO error code 4. A polling `GET` may omit `Origin`, as browsers do on same-origin requests; a `POST` without one needs `AllowEmptyOrigin`.
+The `Next`, `Origins` and `AllowEmptyOrigin` fields of the `websocket.Config` passed to `New` apply to every polling request as well. A `Next` that skips every request that is not a WebSocket upgrade (for example `return !websocket.IsWebSocketUpgrade(c)`) therefore skips polling too, and a polling request with the headers of an upgrade gets `400` with Engine.IO error code 3. A refused origin gets `403` with Engine.IO error code 4. A polling `GET` may omit `Origin`, as browsers do on same-origin requests; a `POST` without one needs `AllowEmptyOrigin`. A session opened by such a `GET` fires no event, not even `EventDisconnect`, before its first `POST`. A `sid` is only valid on the host and path that issued it, and every request with it has to pass the `Config` of the handler that opened the session.
 
 #### Polling pitfalls
 
 - **Forgot to mount POST.** Polling clients send packets via POST; without `app.Post(path, h)` (or `app.All(...)`) the server returns 404 and the client loops with `transport error`. Always mount both `GET` and `POST` for polling routes.
 - **`kws.Conn` is nil on polling.** Use `kws.IsPolling()` to branch, or stick to the transport-agnostic `Emit`, `EmitEvent`, `EmitArgs`, `EmitWithAck*`, `Broadcast`, `Ack`, and `Close` methods. They all work identically on both transports.
-- **Snapshot vs live request state.** `kws.Locals`, `kws.Params`, `kws.Query`, `kws.Cookies` are captured at session-open time on polling sessions (because fasthttp recycles the request context after the OPEN handler returns). Store mutable per-connection data via `kws.SetAttribute` instead.
+- **Snapshot vs live request state.** `kws.Locals`, `kws.Params`, `kws.Query`, `kws.Cookies` are captured at session-open time on polling sessions (because fasthttp recycles the request context after the OPEN handler returns). They answer as the same getters of `fiber.Ctx` do, so an empty value gives way to the default. Store mutable per-connection data via `kws.SetAttribute` instead.
 - **Burst bigger than `PollQueueMaxFrames`.** With the default `DropFramesOnOverflow = false`, emitting more than `PollQueueMaxFrames` (1024) frames before any GET drains them tears the session down with `ErrSendQueueClosed`. Either pace bursts, raise `PollQueueMaxFrames`, or set `DropFramesOnOverflow = true` to drop the offending frames + fire `EventError(ErrSendQueueOverflow)` instead.
 - **Body limit collision.** If your Fiber app sets `BodyLimit` lower than `PollingMaxBufferSize`, fasthttp rejects the POST before our handler runs. Keep `BodyLimit` >= `PollingMaxBufferSize`.
+- **One `POST` at a time.** A `POST` that arrives while the previous one of the session is still being handled is answered with `400` and Engine.IO error code 3, like a second `GET`. `socket.io-client` waits for each answer; a client of your own must too.
+- **Compressed bodies.** A `POST` body may have one `gzip` or `deflate` coding. Any other one, or several, is answered with `400` and Engine.IO error code 3. A body that cannot be decoded, or is larger than `BodyLimit` once it is, ends the session as well.
 
 ### Tunable globals
 
@@ -183,14 +186,15 @@ These package-level variables can be overridden before the first connection is a
 | `MaxEventNameLength`| `256`              | Maximum length of an inbound Socket.IO event name.                                                   |
 | `MaxNamespaceLength`| `256`              | Maximum length in bytes of the namespace a Socket.IO CONNECT may bind to a session; longer ones get CONNECT_ERROR. |
 | `MaxEventArgs`      | `256`              | Maximum number of elements, event name included, in an inbound Socket.IO EVENT or ACK array.         |
+| `MaxJSONDepth`      | `128`              | Maximum nesting of arrays and objects in the Socket.IO CONNECT auth and in an inbound Socket.IO EVENT or ACK array. |
 | `OutboundAckTimeout`| `30 * time.Second` | Default timeout used by `EmitWithAck` when no per-call timeout is supplied.                          |
 | `DropFramesOnOverflow` | `false`         | If true, saturated outbound queues drop the offending frame and fire `EventError`.                   |
 | `RetrySendTimeout`  | `20 * time.Millisecond` | Deprecated: no effect; the send goroutine writes each frame exactly once.                       |
 | `MaxSendRetry`      | `5`                | Deprecated: no effect; see `RetrySendTimeout`.                                                       |
 | `EnablePolling`     | `false`            | If true, the handler also accepts Engine.IO HTTP long-polling on `GET`/`POST` (opt-in fallback).      |
-| `PollingMaxBufferSize` | `1_000_000`     | Cap on a single polling HTTP body (POST request body or GET drain response body), in bytes; the packets `Close` queues always fit in the drain that ends the session. |
+| `PollingMaxBufferSize` | `1_000_000`     | Cap on a single polling HTTP body (POST request body or GET drain response body), in bytes. |
 | `MaxPollWait`       | `30 * time.Second` | Maximum time a long-poll GET blocks waiting for outbound frames before returning an empty 200.        |
-| `PollQueueMaxFrames`| `1024`             | Maximum buffered outbound frames per polling session before overflow handling applies; the packets `Close` queues are exempt. |
+| `PollQueueMaxFrames`| `1024`             | Maximum buffered outbound frames per polling session before overflow handling applies; the packet `Close` queues is exempt. |
 
 ```go
 func init() {
@@ -279,7 +283,7 @@ socketio.On(socketio.EventConnect, func(ep *socketio.EventPayload) {
 })
 ```
 
-To reject a client, call `kws.Close()` from the `New` callback or the `EventConnect` listener. A panic in either place also ends the session. Listeners registered after the one that closed the session are skipped (`EventDisconnect`, `EventClose` and `EventError` always reach every listener). A session joins the `Broadcast` and `Fire` fan-out, and becomes an `EmitTo` and `EmitToList` target, only after the handshake, the `New` callback and the `EventConnect` listeners have completed without closing it, so nothing sent while a client is still connecting reaches a peer the application has not admitted. Use `kws.Emit` to address the connecting session itself from inside those callbacks.
+To reject a client, call `kws.Close()` from the `New` callback or the `EventConnect` listener. A panic in either place also ends the session. Listeners registered after the one that closed the session are skipped, also when the connection was lost or another goroutine had begun to close it just before (`EventDisconnect`, `EventClose` and `EventError` always reach every listener, and so does a `Fire` on a session that is already closed). A session joins the `Broadcast` and `Fire` fan-out, and becomes an `EmitTo` and `EmitToList` target, only after the handshake, the `New` callback and the `EventConnect` listeners have completed without closing it, so nothing sent while a client is still connecting reaches a peer the application has not admitted. Use `kws.Emit` to address the connecting session itself from inside those callbacks.
 
 ## Signatures
 
@@ -534,7 +538,7 @@ socket.on("disconnect", (reason) => {
 | EventMessage    | `message`    | Fired when a `socket.emit("message", …)` event is received from the client                                                                                |
 | EventPing       | `ping`       | Fired when a WebSocket PING control frame is received (RFC 6455); `Data` carries its payload. Engine.IO PING is server-originated and not surfaced via this event. |
 | EventPong       | `pong`       | Fired when an Engine.IO PONG (`"3"`) replies to the server's heartbeat or when a WebSocket PONG control frame is received.                                 |
-| EventDisconnect | `disconnect` | Fired exactly once on disconnection. `Error` is nil for a clean close (`Close`, a client SIO DISCONNECT, or a peer Close frame with code 1000, 1001 or none, RFC 6455 section 11.7) and carries the cause otherwise. A failed write or a send queue overflow while the `New` callback or an `EventConnect` listener runs is reported after they return. |
+| EventDisconnect | `disconnect` | Fired exactly once on disconnection. `Error` is nil for a clean close (`Close`, a client SIO DISCONNECT, or a peer Close frame with code 1000, 1001 or none, RFC 6455 section 11.7) and carries the cause otherwise. A lost connection (failed write, full send queue, missed heartbeat) is never reported inside the emit that noticed it, and only after a running `New` callback or listener of the same connection has returned; a listener can delay it by `CloseTimeout` at most. |
 | EventConnect    | `connect`    | Fired after the Engine.IO / Socket.IO handshake completes; `ep.HandshakeAuth` is populated with the client's `auth` payload (raw JSON, nil if not provided) |
 | EventClose      | `close`      | Fired exactly once when the connection is actively closed from the server via `Close`, before the closing frames are queued: frames a listener emits still reach the client. Different from client disconnection |
 | EventError      | `error`      | Fired when some error appears useful also for debugging websockets                                                                                         |
@@ -550,7 +554,7 @@ Custom events map directly to the event name used in `socket.emit("myEvent", …
 | SocketUUID       | `string`            | Unique connection UUID                                                                            |
 | SocketAttributes | `map[string]any`    | Snapshot of the connection's attributes at dispatch time; nil when none were set                  |
 | Error            | `error`             | (optional) Fired from disconnection or error events                                               |
-| Data             | `[]byte`            | Raw JSON of the event payload (first argument of `socket.emit`); a sub-slice of the frame the event arrived in, safe to retain |
+| Data             | `[]byte`            | Raw JSON of the event payload (first argument of `socket.emit`); a sub-slice of the frame the event arrived in, or a copy of what `Fire` was given; safe to retain |
 | Args             | `[][]byte`          | All raw JSON arguments after the event name; useful when the client emits multiple values         |
 | AckID            | `uint64`            | Ack id assigned by the client when it emitted with a callback (0 if `HasAck` is false)            |
 | HasAck           | `bool`              | True when the inbound event expects an ack reply; respond via `EventPayload.Ack(args...)`         |

@@ -10,7 +10,9 @@ import (
 	"time"
 )
 
-// Store persists uptime state. Implementations must be safe for concurrent use.
+// Store persists uptime state. Implementations must be safe for concurrent use,
+// and a call must return when its context ends: uptime runs one refresh of the
+// status at a time, and its shutdown waits for the calls in progress.
 //
 // Store does not define resource initialization or shutdown. A store must be
 // ready for use before it is passed to uptime.New, and its caller owns its

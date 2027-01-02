@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/corazawaf/coraza/v3 v3.9.0
 	github.com/gofiber/fiber/v3 v3.8.0
+	github.com/gofiber/utils/v2 v2.8.0
 	github.com/valyala/fasthttp v1.85.0
 )
 
@@ -13,7 +14,6 @@ require (
 	github.com/goccy/go-json v0.12.0 // indirect
 	github.com/goccy/go-yaml v1.19.2 // indirect
 	github.com/gofiber/schema v1.11.6 // indirect
-	github.com/gofiber/utils/v2 v2.8.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gotnospirit/makeplural v0.0.0-20180622080156-a5f48d94d976 // indirect
 	github.com/gotnospirit/messageformat v0.0.0-20221001023931-dfe49f1eb092 // indirect
@@ -26,7 +26,7 @@ require (
 	github.com/molecule-man/go-brrr v1.3.2-0.20261101111244-7f3bd1ff320b // indirect
 	github.com/petar-dambovaliev/aho-corasick v0.0.0-20250424160509-463d218d4745 // indirect
 	github.com/philhofer/fwd v1.2.1 // indirect
-	github.com/tidwall/gjson v1.22.3 // indirect
+	github.com/tidwall/gjson v1.22.4 // indirect
 	github.com/tidwall/match v1.2.3 // indirect
 	github.com/tidwall/pretty v1.4.0 // indirect
 	github.com/tinylib/msgp v1.6.5 // indirect

@@ -42,12 +42,14 @@ type Config struct {
 	// Optional. Default: yaml.Unmarshal
 	UnmarshalFunc i18n.UnmarshalFunc
 
-	// LangHandler is used to get the kind of language handled by fiber.Ctx and defaultLang
+	// LangHandler is used to get the kind of language handled by fiber.Ctx and defaultLang.
+	// Of a list, only the first 32 languages count.
 	//
 	// Optional. Default: The language type is retrieved from the request header: `Accept-Language` or query param : `lang`
 	LangHandler func(ctx fiber.Ctx, defaultLang string) string
 
 	bundle       *i18n.Bundle
+	matcher      language.Matcher
 	localizerMap *sync.Map
 }
 

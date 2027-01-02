@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -186,6 +187,102 @@ func TestHandshakeTimeoutBoundsUpgradeResponse(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, conn)
 	assert.Nil(t, resp)
+}
+
+// Middleware behind c.Next can still refuse the client. Its handler must not run then.
+func TestHandlerDoesNotRunWhenMiddlewareReplacesThe101(t *testing.T) {
+	for status, after := range map[int]fiber.Handler{
+		fiber.StatusUnauthorized: func(fiber.Ctx) error { return fiber.ErrUnauthorized },
+		fiber.StatusForbidden:    func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusForbidden) },
+		fiber.StatusOK:           func(c fiber.Ctx) error { c.Response().Reset(); return nil },
+	} {
+		app := fiber.New()
+		app.Use(func(c fiber.Ctx) error {
+			if err := c.Next(); err != nil {
+				return err
+			}
+			return after(c)
+		})
+		app.Get("/ws", New(func(c *Conn) {
+			defer c.Close()
+			_ = c.WriteMessage(TextMessage, []byte("welcome"))
+		}))
+		conn, err := net.Dial("tcp", listenTestApp(t, app))
+		require.NoError(t, err)
+		defer conn.Close()
+		req := httptest.NewRequest(fiber.MethodGet, "/ws", nil)
+		for _, h := range handshakeRequestHeaders() {
+			req.Header.Set(h[0], h[1])
+		}
+		require.NoError(t, req.Write(conn))
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		answer, err := io.ReadAll(conn) // to the end of the connection
+		require.NoError(t, err)
+		assert.Contains(t, string(answer), fmt.Sprintf("HTTP/1.1 %d ", status))
+		assert.NotContains(t, string(answer), "welcome")
+	}
+}
+
+type closerFunc func()
+
+func (f closerFunc) Close() error { f(); return nil }
+
+// The connection belongs to whoever holds it, on the app's own server as well
+// as on one that serves app.Handler(), like the front app in Fiber's FAQ. The
+// request ends with the handler.
+func TestHandedOffConnOutlivesTheHandler(t *testing.T) {
+	for _, throughHandler := range []bool{false, true} {
+		t.Run(fmt.Sprintf("app.Handler()=%v", throughHandler), func(t *testing.T) {
+			handedOff, ended := make(chan *Conn, 1), make(chan struct{})
+			app := fiber.New()
+			app.Get("/ws", func(c fiber.Ctx) error {
+				c.Locals("closer", closerFunc(func() { close(ended) }))
+				return c.Next()
+			}, New(func(c *Conn) { handedOff <- c }))
+			served := app
+			if throughHandler {
+				served = fiber.New()
+				served.Use(func(c fiber.Ctx) error { app.Handler()(c.RequestCtx()); return nil })
+			}
+			conn, _, err := websocket.DefaultDialer.Dial("ws://"+listenTestApp(t, served)+"/ws", nil)
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+
+			c := receive(t, handedOff)
+			receive(t, ended)
+			require.NoError(t, c.WriteMessage(TextMessage, []byte("late")))
+			_, msg, err := conn.ReadMessage()
+			require.NoError(t, err)
+			assert.Equal(t, "late", string(msg))
+			require.NoError(t, c.Close())
+			_, err = conn.NetConn().Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
+}
+
+// An upgrade does not keep fasthttp from closing connections the application hijacks itself.
+func TestUpgradeLeavesOtherHijacksToFasthttp(t *testing.T) {
+	app := fiber.New()
+	app.Get("/ws", New(echoHandler))
+	app.Get("/raw", func(c fiber.Ctx) error {
+		c.Hijack(func(conn net.Conn) { _, _ = conn.Write([]byte("bye")) })
+		return c.SendStatus(fiber.StatusSwitchingProtocols)
+	})
+	addr := listenTestApp(t, app)
+	ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/ws", nil)
+	require.NoError(t, err)
+	defer ws.Close()
+
+	raw, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	defer raw.Close()
+	_, err = raw.Write([]byte("GET /raw HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	require.NoError(t, err)
+	require.NoError(t, raw.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.ReadAll(raw)
+	require.NoError(t, err)
 }
 
 // listenTestApp serves app on a free port until the test ends and returns the

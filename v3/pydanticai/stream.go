@@ -1,10 +1,12 @@
 package pydanticai
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"slices"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/utils/v2"
+	"github.com/valyala/fasthttp"
 )
 
 const defaultHeartbeatInterval = 5 * time.Second
@@ -86,6 +89,21 @@ type StreamConfig[Deps, A any] struct {
 	// Optional. Default: the zero value
 	Adapter A
 
+	// MaxIDBytes bounds each ID that the client chooses, the threadId and the runId of
+	// AG-UI or the id of a Vercel AI chat: a longer one is answered with 400.
+	// pydantic-ai-go remembers the last conversations by their ID, for as long as a day,
+	// and repeats the runId in the events of a stream.
+	//
+	// Optional. Default: 256
+	MaxIDBytes int
+
+	// MaxArrayElements bounds how many elements the arrays of the body have in total:
+	// messages, their parts, and lists in the results of tools. A body with more is
+	// answered with 413, as an element takes far more memory than it has bytes.
+	//
+	// Optional. Default: 100_000
+	MaxArrayElements int
+
 	// Timeout bounds the duration of one run: when it elapses the run is canceled
 	// and the stream ends. The deadline of the request context does not apply.
 	//
@@ -96,11 +114,13 @@ type StreamConfig[Deps, A any] struct {
 	// its connection open without reading makes a write block instead of fail: once
 	// one has been blocked for this long, the connection is closed, which ends the
 	// run as well if it is still going, with sse.ErrWriteTimeout. Waiting for the
-	// next event does not count. A negative value turns the cut off: the deadline
-	// of fiber.Config.WriteTimeout then applies to the stream as to any response,
-	// and the first write after it fails and ends the stream. Without that deadline,
-	// a write to a client that stopped reading stays blocked, and neither Timeout
-	// nor a shutdown ends the stream. Timeout bounds the run itself.
+	// next event does not count. Once Timeout has cut off the run, or the server shuts
+	// down with CancelOnShutdown, the writes of the rest of the stream get this long in
+	// total. A negative value turns the cut off: the deadline of
+	// fiber.Config.WriteTimeout then applies to the stream as to any response, and the
+	// first write after it fails and ends the stream. Without that deadline, a write to
+	// a client that stopped reading stays blocked, and neither Timeout nor a shutdown
+	// ends the stream. Timeout bounds the run itself.
 	//
 	// Optional. Default: 5 * time.Second
 	WriteTimeout time.Duration
@@ -132,16 +152,15 @@ type AGUIConfig[Deps any] = StreamConfig[Deps, agui.Config]
 // events. A request whose messages or tools the adapter rejects, such as a tool
 // without a name, is answered with 400 and the reason of the adapter. Checking that
 // gives deps that implement agui.RunInputReceiver the input a first time, before
-// the run gives it to them. AGUI panics when agent is nil or the adapter config is
-// invalid.
+// the run gives it to them; the run fails if they refuse it either time. AGUI panics
+// when agent is nil or the adapter config is invalid.
 func AGUI[Deps, Output any](agent *ai.Agent[Deps, Output], config ...AGUIConfig[Deps]) fiber.Handler {
 	var cfg AGUIConfig[Deps]
 	if len(config) > 0 {
 		cfg = config[0]
 	}
 	adapter := agui.NewAdapter(agent, cfg.Adapter)
-	limits := newRequestLimits(cfg.Adapter.AllowedContentTypes, cfg.Adapter.MaxRequestBytes, cfg.Adapter.DisableContentTypeCheck)
-	limits.releaseBody = true
+	limits := cfg.limits(cfg.Adapter.AllowedContentTypes, cfg.Adapter.MaxRequestBytes, cfg.Adapter.DisableContentTypeCheck)
 
 	return func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {
@@ -150,6 +169,9 @@ func AGUI[Deps, Output any](agent *ai.Agent[Deps, Output], config ...AGUIConfig[
 
 		request, err := admit[Deps, agui.RunAgentInput](c, limits, "AG-UI", cfg.Deps, cfg.RunOptions)
 		if err != nil {
+			return err
+		}
+		if err = limits.checkIDs(request.input.ThreadID, request.input.RunID); err != nil {
 			return err
 		}
 		return stream(c, &cfg, request, &aguiProtocol, adapter.RunStream)
@@ -170,8 +192,7 @@ func Vercel[Deps, Output any](agent *ai.Agent[Deps, Output], config ...VercelCon
 		cfg = config[0]
 	}
 	adapter := vercel.NewAdapter(agent, cfg.Adapter)
-	limits := newRequestLimits(cfg.Adapter.AllowedContentTypes, cfg.Adapter.MaxRequestBytes, cfg.Adapter.DisableContentTypeCheck)
-	limits.releaseBody = true
+	limits := cfg.limits(cfg.Adapter.AllowedContentTypes, cfg.Adapter.MaxRequestBytes, cfg.Adapter.DisableContentTypeCheck)
 
 	return func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {
@@ -182,8 +203,62 @@ func Vercel[Deps, Output any](agent *ai.Agent[Deps, Output], config ...VercelCon
 		if err != nil {
 			return err
 		}
+		if err = limits.checkIDs(request.input.ID); err != nil {
+			return err
+		}
+		if err = limits.checkPending(request.input.Messages, request.elements); err != nil {
+			return err
+		}
 		return stream(c, &cfg, request, &vercelProtocol, adapter.RunStream)
 	}
+}
+
+// limits returns the limits of the adapter config together with those of cfg.
+func (cfg *StreamConfig[Deps, A]) limits(contentTypes []string, maxBytes int64, skipContentTypeCheck bool) requestLimits {
+	limits := newRequestLimits(contentTypes, maxBytes, skipContentTypeCheck)
+	limits.maxIDBytes = limitOf(cfg.MaxIDBytes, defaultMaxIDBytes, "ID bytes")
+	limits.maxArrayElements = limitOf(cfg.MaxArrayElements, defaultMaxArrayElements, "array elements")
+	limits.releaseBody = true
+	return limits
+}
+
+// checkPending is checkElements for the elements of a body and those in strings of its
+// messages, which the agent decodes, too: what an earlier run left pending is JSON in the
+// metadata, also in that of an enqueued message, with each group of messages as JSON in a
+// string again.
+func (l requestLimits) checkPending(messages []vercel.UIMessage, elements int) error {
+	all := slices.Clip(messages)
+	for _, message := range messages {
+		for _, part := range message.Parts {
+			if part.Type == string(vercel.ChunkDataEnqueuedMessages) {
+				// As the adapter does it: it ignores an error, and what is enqueued in these.
+				var data struct {
+					Messages []vercel.UIMessage `json:"messages"`
+				}
+				encoded, _ := json.Marshal(part.Data)
+				_ = json.Unmarshal(encoded, &data)
+				all = append(all, data.Messages...)
+			}
+		}
+	}
+	for _, message := range all {
+		pending, isString := message.Metadata[ai.PendingMessagesMetadataKey].(string)
+		if !isString {
+			continue
+		}
+		elements += arrayElements(pending)
+		if err := l.checkElements(elements); err != nil {
+			return err
+		}
+		var groups []struct {
+			Messages string `json:"messages"`
+		}
+		_ = json.Unmarshal([]byte(pending), &groups) // The run fails with the error.
+		for _, group := range groups {
+			elements += arrayElements(group.Messages)
+		}
+	}
+	return l.checkElements(elements)
 }
 
 func heartbeatInterval(interval time.Duration) time.Duration {
@@ -322,13 +397,20 @@ func stream[Deps, A, In, E any](
 	p *protocol[E],
 	runStream func(ctx context.Context, input In, deps Deps, options ...ai.RunOption) iter.Seq2[E, error],
 ) error {
-	if err := rejection(c.Context(), p, request, runStream); err != nil {
+	refused, err := rejection(c.Context(), p, request, runStream)
+	if err != nil {
 		return err
+	}
+	if refused != nil {
+		// The run fails with it. Do not ask the deps again: they may accept the input then.
+		runStream = func(context.Context, In, Deps, ...ai.RunOption) iter.Seq2[E, error] {
+			return func(yield func(E, error) bool) { yield(p.failure, refused) }
+		}
 	}
 	if p.header != "" {
 		c.Set(p.header, p.headerValue)
 	}
-	err := serveStream(c, cfg, request.deps, request.options,
+	err = serveStream(c, cfg, request.deps, request.options,
 		func(ctx context.Context, run *supervisedRun[Deps], options []ai.RunOption, send func([]byte) error) error {
 			return relay(ctx, p, func(ctx context.Context, options ...ai.RunOption) iter.Seq2[E, error] {
 				return runStream(ctx, request.input, request.deps, options...)
@@ -345,22 +427,22 @@ func stream[Deps, A, In, E any](
 // rejects, with its reason. The adapter reports that with the first item of its
 // stream, before it runs the agent, and the net/http handlers of pydantic-ai-go
 // answer it with 400 too. Taking that item prepares the input and no more, as the
-// agent starts with the next one. The stream then prepares the input again, and
-// recovers a panic of that where nothing else would: so one is dropped here.
+// agent starts with the next one. Another error of that item, such as that of deps
+// that refuse the input, or a panic is returned as refused: the run fails with it.
 func rejection[Deps, In, E any](
 	ctx context.Context,
 	p *protocol[E],
 	request *admission[Deps, In],
 	runStream func(ctx context.Context, input In, deps Deps, options ...ai.RunOption) iter.Seq2[E, error],
-) (rejected error) {
-	defer func() { _ = recover() }()
+) (refused, rejected error) {
+	defer recoverPanic(func(panicErr error) { refused = panicErr })
 	for _, err := range runStream(ctx, request.input, request.deps, request.options...) {
-		if err != nil && errors.Is(err, p.invalid) {
-			rejected = fiber.NewError(fiber.StatusBadRequest, err.Error())
+		if errors.Is(err, p.invalid) {
+			return nil, fiber.NewError(fiber.StatusBadRequest, err.Error())
 		}
-		break
+		return err, nil
 	}
-	return rejected
+	return nil, nil
 }
 
 // relay sends the events of a run and returns why the stream ended: nil when the
@@ -474,11 +556,12 @@ func serveStream[Deps, A any](
 	}
 
 	// The run outlives the handler: keep the request values, not its cancellation.
+	shutdown := shutdownSignal(c, opts.CancelOnShutdown)
 	run, options := supervise(context.WithoutCancel(parent), supervision[Deps]{
 		Deps:     deps,
 		OnRunEnd: opts.OnRunEnd,
 		Timeout:  opts.Timeout,
-		Shutdown: shutdownSignal(c, opts.CancelOnShutdown),
+		Shutdown: shutdown,
 	}, options)
 	end := newStreamEnd(run, func(err error) {
 		if opts.OnClose != nil {
@@ -495,7 +578,11 @@ func serveStream[Deps, A any](
 		Handler: func(_ fiber.Ctx, stream *sse.Stream) error {
 			err := serve(stream.Context(), run, options, func(data []byte) error {
 				// Safe: Event writes the string before it returns.
-				return stream.Event(sse.Event{Data: utils.UnsafeString(data)})
+				if err := stream.Event(sse.Event{Data: utils.UnsafeString(data)}); err != nil {
+					// A run that was cut off before its stream ended for that reason.
+					return cmp.Or(context.Cause(run.Context()), err)
+				}
+				return nil
 			})
 			// The verdict of serve is the end of the stream: the sse middleware would report
 			// a heartbeat that failed after the last event of a run that completed.
@@ -514,7 +601,12 @@ func serveStream[Deps, A any](
 	}
 	// sse derives the context of the stream from that of the request: make it the run's.
 	c.SetContext(run.Context())
-	err := sse.New(config)(c)
+	err := sse.New(config)(streamCtx{Ctx: c, body: &streamBody{
+		request: c.RequestCtx(),
+		// A run that ended within Timeout had its context canceled before the deadline.
+		overdue: func() bool { return isClosed(shutdown) || errors.Is(run.Context().Err(), context.DeadlineExceeded) },
+		left:    config.WriteTimeout,
+	}})
 	c.SetContext(parent)
 	// A middleware gave up on the request while the stream was set up: it is answered as
 	// above. The stream is taken back, and as it never started, there is no end of it to report.
@@ -531,6 +623,64 @@ func serveStream[Deps, A any](
 		return newError(cause)
 	}
 	return err
+}
+
+// streamCtx is the request as the sse middleware sees it: body goes around what it sends.
+type streamCtx struct {
+	fiber.Ctx
+	body *streamBody
+}
+
+func (c streamCtx) SendStream(stream io.Reader, size ...int) error {
+	if inner, ok := stream.(io.ReadCloser); ok && c.body.left > 0 {
+		c.body.ReadCloser = inner
+		stream = c.body
+	}
+	return c.Ctx.SendStream(stream, size...)
+}
+
+// streamBody cuts the response of an overdue stream once writing the rest has taken left
+// in total. The write timeout of sse starts again with every piece that the client takes,
+// and a run ends only when its events are written: a client that reads slowly would decide
+// how long a run that was cut off, or a shutdown, takes.
+type streamBody struct {
+	io.ReadCloser
+	request *fasthttp.RequestCtx
+	overdue func() bool
+	left    time.Duration
+	// due is when the write of what the last Read returned has used up left.
+	due atomic.Pointer[time.Time]
+}
+
+func (b *streamBody) Read(p []byte) (int, error) {
+	// The server is back for more, so it has written what the last Read returned.
+	if due := b.due.Load(); due != nil && b.overdue() {
+		if b.left = time.Until(*due); b.left <= 0 {
+			return 0, sse.ErrWriteTimeout
+		}
+	}
+	n, err := b.ReadCloser.Read(p)
+	due := time.Now().Add(b.left)
+	b.due.Store(&due)
+	b.setWriteDeadline(due) // sse has just set one a whole timeout away
+	return n, err
+}
+
+// Close closes the connection at once if the time is up: what follows waits for the end of
+// the run, which can take long, and sse does so only once its own timeout has passed.
+func (b *streamBody) Close() error {
+	if due := b.due.Load(); due != nil && time.Until(*due) <= 0 && b.setWriteDeadline(*due) {
+		conn := b.request.Conn()
+		go func() { _ = conn.Close() }() // with TLS, it can block for seconds
+	}
+	return b.ReadCloser.Close()
+}
+
+// setWriteDeadline sets deadline on the connection if the stream has one, and reports
+// whether it has: behind the adaptor of net/http there is a stand-in, which the next
+// request gets, too, and a request that was answered with a timeout has lost it.
+func (b *streamBody) setWriteDeadline(deadline time.Time) bool {
+	return b.request.ConnRequestNum() > 0 && b.request.SetWriteDeadline(deadline) == nil
 }
 
 // supervised is the run whose end a stream reports: a supervisedRun, or the fake of a test.

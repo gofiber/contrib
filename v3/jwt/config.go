@@ -2,6 +2,8 @@ package jwtware
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +11,10 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MicahParks/keyfunc/v2"
@@ -29,6 +34,7 @@ var (
 // Config defines the config for JWT middleware
 type Config struct {
 	// Next defines a function to skip this middleware when returned true.
+	// The response is still marked private if the URL carries a token.
 	//
 	// Optional. Default: nil
 	Next func(fiber.Ctx) bool
@@ -86,8 +92,16 @@ type Config struct {
 	// - Rate limit refreshes to once every 5 minutes.
 	// - Timeout refreshes after 10 seconds.
 	// - Refuse a JWK Set larger than 1 MiB once decompressed.
+	// - Stop using a set that cannot be refreshed, see JWKSetMaxAge.
 	// At least one of the following is required: KeyFunc, JWKSetURLs, SigningKeys, or SigningKey.
 	JWKSetURLs []string
+
+	// JWKSetMaxAge is how long a JWK Set stays in use after its last successful
+	// refresh while refreshing it fails. From then on its keys are refused until
+	// a refresh succeeds. A negative value removes the limit.
+	//
+	// Optional. Default: 24 * time.Hour
+	JWKSetMaxAge time.Duration
 
 	// ParserOptions provides additional options for JWT parsing.
 	//
@@ -125,6 +139,11 @@ type SigningKey struct {
 	JWTAlg string
 	// Key is the cryptographic key used to sign JWTs. For supported types, please see
 	// https://github.com/golang-jwt/jwt.
+	//
+	// RFC 7518 requires an HMAC key of at least 256, 384 or 512 bits for HS256,
+	// HS384 and HS512, and an RSA key of at least 2048 bits. New panics for a
+	// smaller one. Without a JWTAlg it can only ask for the least of these, and
+	// a token whose algorithm needs a larger key is refused.
 	Key any
 }
 
@@ -141,14 +160,10 @@ func makeCfg(config []Config) (cfg Config) {
 	}
 	if cfg.ErrorHandler == nil {
 		cfg.ErrorHandler = func(c fiber.Ctx, err error) error {
-			if errors.Is(err, extractors.ErrNotFound) {
+			if describe(err) == reasonMissing {
 				return c.Status(fiber.StatusBadRequest).SendString(ErrMissingToken.Error())
 			}
-			// A typed-nil *fiber.Error satisfies errors.As without being
-			// something to dereference; leave it to Fiber, as its own error
-			// handler does.
-			var fiberErr *fiber.Error
-			if errors.As(err, &fiberErr) && fiberErr != nil {
+			if fiberErr := asFiberError(err); fiberErr != nil {
 				return c.Status(fiberErr.Code).SendString(fiberErr.Message)
 			}
 			return c.Status(fiber.StatusUnauthorized).SendString("Invalid or expired JWT")
@@ -168,15 +183,18 @@ func makeCfg(config []Config) (cfg Config) {
 		}
 	}
 	if len(cfg.JWKSetURLs) > 0 {
-		for _, u := range cfg.JWKSetURLs {
+		for i, u := range cfg.JWKSetURLs {
 			parsed, err := url.Parse(u)
 			if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-				panic("Fiber: JWT middleware configuration: Invalid JWK Set URL (must be absolute http/https): " + u)
+				panic("Fiber: JWT middleware configuration: Invalid JWK Set URL (must be absolute http/https): " + jwkSetName(i))
 			}
 			if parsed.Scheme != "https" && parsed.Scheme != "http" {
 				panic("Fiber: JWT middleware configuration: Unsupported JWK Set URL scheme: " + parsed.Scheme)
 			}
 		}
+	}
+	if cfg.JWKSetMaxAge == 0 {
+		cfg.JWKSetMaxAge = 24 * time.Hour
 	}
 	if cfg.Claims == nil {
 		cfg.Claims = jwt.MapClaims{}
@@ -191,6 +209,7 @@ func makeCfg(config []Config) (cfg Config) {
 			if cfg.SigningKeys != nil {
 				givenKeys = make(map[string]keyfunc.GivenKey, len(cfg.SigningKeys))
 				for kid, key := range cfg.SigningKeys {
+					panicIfUndersized(key)
 					givenKeys[kid] = keyfunc.NewGivenCustom(key.Key, keyfunc.GivenKeyOptions{
 						Algorithm: key.JWTAlg,
 					})
@@ -198,7 +217,7 @@ func makeCfg(config []Config) (cfg Config) {
 			}
 			if len(cfg.JWKSetURLs) > 0 {
 				var err error
-				cfg.KeyFunc, err = multiKeyfunc(givenKeys, cfg.JWKSetURLs)
+				cfg.KeyFunc, err = multiKeyfunc(givenKeys, cfg.JWKSetURLs, cfg.JWKSetMaxAge)
 				if err != nil {
 					panic("Failed to create keyfunc from JWK Set URL: " + err.Error())
 				}
@@ -206,9 +225,11 @@ func makeCfg(config []Config) (cfg Config) {
 				cfg.KeyFunc = keyfunc.NewGiven(givenKeys).Keyfunc
 			}
 		} else {
+			panicIfUndersized(cfg.SigningKey)
 			cfg.KeyFunc = signingKeyFunc(cfg.SigningKey)
 		}
 	}
+	cfg.KeyFunc = usableKeys(cfg.KeyFunc)
 
 	// An extension that changes how the JWS is parsed cannot be handled by the
 	// application, whatever it declares: the parser has already decoded the
@@ -221,9 +242,9 @@ func makeCfg(config []Config) (cfg Config) {
 
 	// RFC 7515 Section 4.1.11 requires critical header parameters to be
 	// understood before the JWS is accepted, and github.com/golang-jwt/jwt does
-	// not check them. The guard wraps a caller supplied key function too, so the
-	// rule holds however the keys are resolved.
-	cfg.KeyFunc = criticalHeaderGuard(cfg.KeyFunc, knownCriticalHeaders(cfg.KnownCriticalHeaders))
+	// not check them. Both guards wrap a caller supplied key function too, so
+	// their rules hold however the keys are resolved.
+	cfg.KeyFunc = criticalHeaderGuard(tokenGuard(cfg.KeyFunc), knownCriticalHeaders(cfg.KnownCriticalHeaders))
 
 	return cfg
 }
@@ -273,52 +294,153 @@ func validAlgorithms(config []Config) []string {
 // of them the same refresh policy and taking the first key that matches.
 // Configured keys are asked first, not passed as Options.GivenKeys: keyfunc
 // merges those into fetched sets without their algorithm, dropping JWTAlg.
-func multiKeyfunc(givenKeys map[string]keyfunc.GivenKey, jwkSetURLs []string) (jwt.Keyfunc, error) {
-	opts := keyfuncOptions()
-	multiple := make(map[string]keyfunc.Options, len(jwkSetURLs))
-	for _, url := range jwkSetURLs {
-		multiple[url] = opts
-	}
-	multiOpts := keyfunc.MultipleOptions{
-		KeySelector: keyfunc.KeySelectorFirst,
-	}
-	multi, err := keyfunc.GetMultiple(multiple, multiOpts)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get multiple JWK Set URLs: %w", err)
-	}
-	if len(givenKeys) == 0 {
-		return multi.Keyfunc, nil
+func multiKeyfunc(givenKeys map[string]keyfunc.GivenKey, jwkSetURLs []string, maxAge time.Duration) (jwt.Keyfunc, error) {
+	sets := make([]*jwkSet, len(jwkSetURLs))
+	for i, url := range jwkSetURLs {
+		set := new(jwkSet)
+		keys, err := keyfunc.Get(url, set.keyfuncOptions(jwkSetName(i), maxAge))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %s", jwkSetName(i), fetchFailure(err))
+		}
+		set.JWKS = keys
+		sets[i] = set
 	}
 	given := keyfunc.NewGiven(givenKeys)
 	return func(token *jwt.Token) (any, error) {
 		key, err := given.Keyfunc(token)
-		if errors.Is(err, keyfunc.ErrKIDNotFound) {
-			return multi.Keyfunc(token)
+		if !errors.Is(err, keyfunc.ErrKIDNotFound) {
+			return key, err
 		}
-		return key, err
+		for _, set := range sets {
+			if key, setErr := set.Keyfunc(token); setErr == nil {
+				return key, nil
+			}
+		}
+		return nil, err
 	}, nil
+}
+
+// jwkSet is a JWK Set that keyfunc refreshes. While that fails, keyfunc goes on
+// with the keys it has, but a provider may have taken its endpoint down to
+// withdraw one. So the set is stale after Config.JWKSetMaxAge.
+type jwkSet struct {
+	*keyfunc.JWKS
+	latest  atomic.Pointer[keyfunc.JWKS] // as fetched last, which JWKS takes over a moment later
+	fetched time.Time                    // not locked, as keyfunc makes one refresh at a time
+	staleAt atomic.Pointer[time.Time]    // nil unless the last refresh failed
+	retry   sync.Mutex
 }
 
 // keyfuncOptions is the refresh policy every JWK Set in a configuration is
 // fetched under: hourly in the background, rate limited, and re-fetched on a
 // key ID the cache has not seen.
-func keyfuncOptions() keyfunc.Options {
+func (s *jwkSet) keyfuncOptions(name string, maxAge time.Duration) keyfunc.Options {
 	return keyfunc.Options{
 		RefreshErrorHandler: func(err error) {
-			log.Printf("Failed to perform background refresh of JWK Set: %s.", err)
+			var limit string
+			if maxAge >= 0 {
+				staleAt := s.fetched.Add(maxAge)
+				s.staleAt.Store(&staleAt)
+				limit = " Its keys are accepted until " + staleAt.Format(time.RFC3339) + "."
+			}
+			log.Printf("Failed to perform background refresh of JWK Set: %s: %s.%s", name, fetchFailure(err), limit)
 		},
 		RefreshInterval:   time.Hour,
 		RefreshRateLimit:  time.Minute * 5,
 		RefreshTimeout:    time.Second * 10,
 		RefreshUnknownKID: true,
-		ResponseExtractor: extractJWKSet,
+		ResponseExtractor: func(ctx context.Context, resp *http.Response) (json.RawMessage, error) {
+			body, err := extractJWKSet(ctx, resp)
+			if err != nil {
+				return nil, err
+			}
+			latest, err := parseJWKSet(body)
+			if err != nil {
+				return nil, fmt.Errorf("parse JWK Set: %w", err)
+			}
+			s.latest.Store(latest)
+			s.fetched = time.Now()
+			s.staleAt.Store(nil)
+			return body, nil
+		},
 	}
+}
+
+// parseJWKSet parses a JWK Set as keyfunc does next, which reports a body it
+// cannot parse only once, as it takes the same one for unchanged the next time,
+// and panics over a null key. The result has no key with another "use" than
+// signatures: keyfunc refuses those only in a set that it has fetched itself.
+func parseJWKSet(body json.RawMessage) (set *keyfunc.JWKS, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("a key is not an object")
+		}
+	}()
+	if _, err = keyfunc.NewJSON(body); err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err = json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	parsed.Keys = slices.DeleteFunc(parsed.Keys, func(key json.RawMessage) bool {
+		var jwk struct {
+			Use keyfunc.JWKUse `json:"use"`
+		}
+		_ = json.Unmarshal(key, &jwk) // NewJSON has accepted it
+		return jwk.Use != keyfunc.UseOmitted && jwk.Use != keyfunc.UseSignature
+	})
+	if body, err = json.Marshal(parsed); err != nil {
+		return nil, err
+	}
+	return keyfunc.NewJSON(body)
+}
+
+// Keyfunc is that of keyfunc.JWKS, except that a stale set has no keys. A token
+// then asks for a refresh and waits for it, as one with an unknown key ID does,
+// but only one token at a time.
+func (s *jwkSet) Keyfunc(token *jwt.Token) (any, error) {
+	if s.stale() && s.retry.TryLock() {
+		_ = s.Refresh(context.Background(), keyfunc.RefreshOptions{})
+		s.retry.Unlock()
+	}
+	if s.stale() {
+		return nil, keyfunc.ErrKIDNotFound
+	}
+	if _, err := s.JWKS.Keyfunc(token); err != nil {
+		return nil, err
+	}
+	return s.latest.Load().Keyfunc(token)
+}
+
+// stale reports whether the keys are too old to be used.
+func (s *jwkSet) stale() bool {
+	staleAt := s.staleAt.Load()
+	return staleAt != nil && !time.Now().Before(*staleAt)
+}
+
+// jwkSetName is what messages call a JWK Set. Its URL may hold credentials.
+func jwkSetName(i int) string {
+	return fmt.Sprintf("JWKSetURLs[%d]", i)
+}
+
+// quotedText matches the parts of an error that net/http puts in quotes: the
+// URL, and whatever a server sent, which may repeat the URL.
+var quotedText = regexp.MustCompile(`"(\\.|[^"\\])*"`)
+
+// fetchFailure describes a failed fetch without those parts, in a single line of
+// limited length, as a refused certificate has names of its owner's choice.
+func fetchFailure(err error) string {
+	return fmt.Sprintf("%.512q", quotedText.ReplaceAllString(err.Error(), "..."))
 }
 
 // maxJWKSetSize bounds a JWK Set after decompression; real ones are a few KB.
 const maxJWKSetSize = 1 << 20
 
-// extractJWKSet is keyfunc.ResponseExtractorStatusOK with a size limit.
+// extractJWKSet is keyfunc.ResponseExtractorStatusOK with a size limit, and
+// hands on only what understoodKeys leaves of the set.
 func extractJWKSet(_ context.Context, resp *http.Response) (json.RawMessage, error) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
@@ -331,7 +453,7 @@ func extractJWKSet(_ context.Context, resp *http.Response) (json.RawMessage, err
 	if len(body) > maxJWKSetSize {
 		return nil, fmt.Errorf("JWK Set is larger than %d bytes", maxJWKSetSize)
 	}
-	return body, nil
+	return understoodKeys(body)
 }
 
 // signingKeyFunc returns the key function for a single configured key. A key
@@ -351,4 +473,44 @@ func signingKeyFunc(key SigningKey) jwt.Keyfunc {
 		}
 		return key.Key, nil
 	}
+}
+
+// maxRSAKeySize is the limit crypto/tls sets, in bits. crypto/rsa leaves one to
+// its caller: it verifies in time that grows with the square of the size, and
+// whoever serves a JWK Set chooses the size.
+const maxRSAKeySize = 8192
+
+// usableKeys wraps a key function, whatever it gets its keys from, so that no
+// token is verified with an unusable one.
+func usableKeys(next jwt.Keyfunc) jwt.Keyfunc {
+	return func(token *jwt.Token) (any, error) {
+		key, err := next(token)
+		if err != nil {
+			return nil, err
+		}
+		if set, ok := key.(jwt.VerificationKeySet); ok && slices.ContainsFunc(set.Keys, unusable) {
+			// The others stay. Cloned because requests may share the set.
+			set.Keys = slices.DeleteFunc(slices.Clone(set.Keys), unusable)
+			return set, nil
+		}
+		if unusable(key) {
+			return nil, fmt.Errorf("%w: it is empty, or an RSA key of more than %d bits", jwt.ErrInvalidKey, maxRSAKeySize)
+		}
+		return key, nil
+	}
+}
+
+// unusable reports whether a key is too large, or empty, which is what a lookup
+// without a match returns: anyone can sign with an empty secret, and verifying
+// with a public key that is not there panics.
+func unusable(key jwt.VerificationKey) bool {
+	switch key := key.(type) {
+	case []byte:
+		return len(key) == 0
+	case *rsa.PublicKey:
+		return key == nil || key.N == nil || key.N.BitLen() > maxRSAKeySize
+	case *ecdsa.PublicKey:
+		return key == nil || key.Curve == nil || key.X == nil || key.Y == nil //nolint:staticcheck // Verify panics without them
+	}
+	return false
 }

@@ -100,23 +100,6 @@ func defaultRecover(c *Conn) {
 	}
 }
 
-// keepHijackedConnsServers holds one sync.Once per fasthttp server, so the
-// steady state per upgrade is a lock-free Load.
-var keepHijackedConnsServers sync.Map // map[*fasthttp.Server]*sync.Once
-
-// ensureKeepHijackedConns makes closing an upgraded connection close its socket
-// at once, also one the library cannot see through fasthttp's wrapper; without it
-// fasthttp would wait for the hijack handler to return. It runs once per server.
-func ensureKeepHijackedConns(server *fasthttp.Server) {
-	once, ok := keepHijackedConnsServers.Load(server)
-	if !ok {
-		once, _ = keepHijackedConnsServers.LoadOrStore(server, new(sync.Once))
-	}
-	once.(*sync.Once).Do(func() {
-		server.KeepHijackedConns = true
-	})
-}
-
 // New returns a new `handler func(*Conn)` that upgrades a client to the
 // websocket protocol, you can pass an optional config.
 func New(handler func(*Conn), config ...Config) fiber.Handler {
@@ -172,10 +155,16 @@ func New(handler func(*Conn), config ...Config) fiber.Handler {
 	}
 
 	return func(c fiber.Ctx) error {
+		fctx := c.RequestCtx()
+		// Read first: Next, c.IP and capture can parse the cookies, and c.Get then
+		// answers with a line rebuilt from all of them, not the one middleware saw.
+		var cookie string
+		if asksToUpgrade(fctx) {
+			cookie = utils.CopyString(c.Get(fiber.HeaderCookie))
+		}
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
 		}
-		fctx := c.RequestCtx()
 		// No upgrade signal at all: answer 426 before copying the request. A partial
 		// handshake goes on to Accept for its 400.
 		if !asksToUpgrade(fctx) {
@@ -184,9 +173,11 @@ func New(handler func(*Conn), config ...Config) fiber.Handler {
 			c.Set(fiber.HeaderConnection, "Upgrade")
 			return fiber.ErrUpgradeRequired
 		}
-		ensureKeepHijackedConns(c.App().Server())
 
-		conn := &Conn{}
+		conn := &Conn{foldParams: !c.App().Config().CaseSensitive}
+		if cookie != "" {
+			setEntry(&conn.headers, fiber.HeaderCookie, cookie)
+		}
 
 		// Route params and the IP come from the Fiber context, which is recycled
 		// before the hijack callback runs. Param names outlive the request; only the
@@ -302,6 +293,8 @@ type Conn struct {
 	headers map[string]string
 	queries map[string]string
 	ip      string
+	// foldParams is set unless the app is CaseSensitive.
+	foldParams bool
 }
 
 // A Conn is allocated per upgrade and never reused: the event helper reads
@@ -400,53 +393,60 @@ func (conn *Conn) Locals(key any, value ...any) any {
 	return value[0]
 }
 
-// Params is used to get the route parameters.
+// Params is used to get the route parameters, with the keys of fiber.Ctx.Params:
+// "*" and "+" are the first wildcard and plus parameter.
 // Defaults to empty string "" if the param doesn't exist.
-// If a default value is given, it will return that value if the param doesn't exist.
+// If a default value is given, it will return that value if the param doesn't exist or is empty.
 func (conn *Conn) Params(key string, defaultValue ...string) string {
-	v, ok := conn.params[key]
-	if !ok && len(defaultValue) > 0 {
-		return defaultValue[0]
+	switch key {
+	case "*":
+		key = "*1"
+	case "+":
+		key = "+1"
 	}
-	return v
+	v, ok := conn.params[key]
+	if !ok && conn.foldParams {
+		// Names that differ only in case all hold the value of the first.
+		for name, value := range conn.params {
+			if utils.EqualFold(name, key) {
+				v = value
+				break
+			}
+		}
+	}
+	return defaultString(v, defaultValue)
 }
 
 // Query returns the query string parameter in the url.
 // Defaults to empty string "" if the query doesn't exist.
-// If a default value is given, it will return that value if the query doesn't exist.
+// If a default value is given, it will return that value if the query doesn't exist or is empty.
 func (conn *Conn) Query(key string, defaultValue ...string) string {
-	v, ok := conn.queries[key]
-	if !ok && len(defaultValue) > 0 {
-		return defaultValue[0]
-	}
-	return v
+	return defaultString(conn.queries[key], defaultValue)
 }
 
 // Cookies is used for getting a cookie value by key
 // Defaults to empty string "" if the cookie doesn't exist.
-// If a default value is given, it will return that value if the cookie doesn't exist.
+// If a default value is given, it will return that value if the cookie doesn't exist or is empty.
 func (conn *Conn) Cookies(key string, defaultValue ...string) string {
-	v, ok := conn.cookies[key]
-	if !ok && len(defaultValue) > 0 {
-		return defaultValue[0]
-	}
-	return v
+	return defaultString(conn.cookies[key], defaultValue)
 }
 
 // Headers is used for getting a header value by key
 // Defaults to empty string "" if the header doesn't exist.
-// If a default value is given, it will return that value if the header doesn't exist.
+// If a default value is given, it will return that value if the header doesn't exist or is empty.
 // Header lookups are case-insensitive.
 func (conn *Conn) Headers(key string, defaultValue ...string) string {
 	// Names are canonical in the map; CanonicalHeaderKey returns key unchanged
 	// when it already is.
-	if v, ok := conn.headers[utils.CanonicalHeaderKey(key)]; ok {
-		return v
-	}
-	if len(defaultValue) > 0 {
+	return defaultString(conn.headers[utils.CanonicalHeaderKey(key)], defaultValue)
+}
+
+// defaultString is the rule of Fiber's getters: an empty value counts as missing.
+func defaultString(value string, defaultValue []string) string {
+	if value == "" && len(defaultValue) > 0 {
 		return defaultValue[0]
 	}
-	return ""
+	return value
 }
 
 // IP returns the client's network address
@@ -573,7 +573,7 @@ func hasToken(lists [][]byte, token []byte) bool {
 
 // JoinMessages concatenates received messages to create a single io.Reader.
 // The string term is appended to each message. The returned reader does not
-// support concurrent calls to the Read method.
+// support concurrent calls to the Read method. It fails once c is closed.
 func JoinMessages(c interface {
 	NextReader() (messageType int, r io.Reader, err error)
 }, term string,
@@ -639,12 +639,20 @@ func upgrade(c fiber.Ctx, base *websocket.AcceptOptions, conn *Conn, cfg *Config
 	}()
 	fctx.Response.Header.CopyTo(kept)
 	err := websocket.Accept(fctx, wsconn.Options(wc, opts), func(ws *websocket.Conn) {
+		// fasthttp calls this whatever response it sent. One that is not the 101,
+		// because middleware replaced it, refused the client.
+		if fctx.Response.StatusCode() != fiber.StatusSwitchingProtocols {
+			return
+		}
 		wsconn.Attach(wc, ws)
 		runHandler(conn, wc, cfg.RecoverHandler, handler)
 		// A handler that returns normally leaves the connection open until it is
 		// closed or no longer referenced, as before; Accept would close it on return.
 		wait := wsconn.Detach(wc)
 		conn, wc = nil, nil
+		// The request is over, so let go of its body and close its Locals.
+		fctx.Request.ReleaseBody(0)
+		fctx.Request.Reset()
 		wait()
 	})
 	if err != nil {

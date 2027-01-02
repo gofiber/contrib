@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"mime"
+	"regexp"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -80,6 +81,13 @@ type RunConfig[Deps, Output any] struct {
 	// Optional. Default: 10 MiB
 	MaxRequestBytes int64
 
+	// MaxIDBytes bounds the conversation ID that the default Prompt reads: a longer one
+	// is answered with 400. pydantic-ai-go remembers the last conversations by their ID,
+	// for as long as a day.
+	//
+	// Optional. Default: 256
+	MaxIDBytes int
+
 	// Timeout bounds the duration of one run, which fails with 504 Gateway Timeout.
 	// A negative value turns it off.
 	//
@@ -121,6 +129,7 @@ func Run[Deps, Output any](agent *ai.Agent[Deps, Output], config ...RunConfig[De
 		panic("pydanticai: maximum request bytes must not be negative")
 	}
 	limits := newRequestLimits(nil, cfg.MaxRequestBytes, false)
+	limits.maxIDBytes = limitOf(cfg.MaxIDBytes, defaultMaxIDBytes, "ID bytes")
 
 	return func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {
@@ -140,6 +149,9 @@ func Run[Deps, Output any](agent *ai.Agent[Deps, Output], config ...RunConfig[De
 			if prompt, err = cfg.Prompt(c); err != nil {
 				return err
 			}
+			// The run keeps it in its messages, which the application can store, while what c
+			// returns can point into the pooled request.
+			prompt = utils.CopyString(prompt)
 		} else {
 			request, err := admit[Deps, runRequest](c, limits, "run", cfg.Deps, cfg.RunOptions)
 			if err != nil {
@@ -152,6 +164,9 @@ func Run[Deps, Output any](agent *ai.Agent[Deps, Output], config ...RunConfig[De
 			if id := request.input.ConversationID; id != nil {
 				if utils.TrimSpace(*id) == "" {
 					return fiber.NewError(fiber.StatusBadRequest, "conversation_id must not be blank")
+				}
+				if err = limits.checkIDs(*id); err != nil {
+					return err
 				}
 				options = append([]ai.RunOption{ai.WithConversationID(*id)}, options...)
 			}
@@ -299,6 +314,10 @@ const (
 	// defaultMaxRequestBytes mirrors the default of the pydantic-ai-go adapters.
 	defaultMaxRequestBytes int64 = 10 << 20
 
+	defaultMaxIDBytes = 256
+
+	defaultMaxArrayElements = 100_000
+
 	releaseBodySize = 64 << 10
 )
 
@@ -306,6 +325,8 @@ var (
 	defaultContentTypes = []string{fiber.MIMEApplicationJSON}
 
 	errBodyTooLarge = fiber.NewError(fiber.StatusRequestEntityTooLarge, "request body too large")
+
+	errTooManyElements = fiber.NewError(fiber.StatusRequestEntityTooLarge, "too many array elements in the request body")
 )
 
 // requestLimits repeats the checks of the net/http handlers of pydantic-ai-go.
@@ -314,6 +335,8 @@ type requestLimits struct {
 	// plain are the bare media types: a header that spells one is accepted unparsed.
 	plain                []string
 	maxBytes             int64
+	maxIDBytes           int
+	maxArrayElements     int // zero is none: the request of Run has no arrays
 	skipContentTypeCheck bool
 	// releaseBody lets admit release a large body once it is decoded: for a stream,
 	// whose response can take minutes. Run keeps it for Respond and the middleware.
@@ -337,6 +360,14 @@ func newRequestLimits(contentTypes []string, maxBytes int64, skipContentTypeChec
 		}
 	}
 	return limits
+}
+
+// limitOf returns the limit that a config sets, fallback if it sets none.
+func limitOf(configured, fallback int, what string) int {
+	if configured < 0 {
+		panic("pydanticai: maximum " + what + " must not be negative")
+	}
+	return cmp.Or(configured, fallback)
 }
 
 func (l requestLimits) allowsContentType(contentType string) bool {
@@ -385,7 +416,48 @@ func (l requestLimits) check(c fiber.Ctx) error {
 	return nil
 }
 
-// read returns the body if it has at most maxBytes. A streamed body that it reads
+// checkIDs returns the 400 for a decoded ID of the client that is too long.
+func (l requestLimits) checkIDs(ids ...string) error {
+	for _, id := range ids {
+		if len(id) > l.maxIDBytes {
+			return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("an ID is longer than %d bytes", l.maxIDBytes))
+		}
+	}
+	return nil
+}
+
+// checkElements returns the 413 for a body with too many array elements. Decoded, one
+// can take hundreds of times the memory of its bytes.
+func (l requestLimits) checkElements(elements int) error {
+	if l.maxArrayElements > 0 && elements > l.maxArrayElements {
+		return errTooManyElements
+	}
+	return nil
+}
+
+// arrayElements returns how many elements the arrays of a JSON text have in total. What
+// follows a [, a { or a comma is an element or the member of an object, and each member
+// has a colon. An empty array or object counts as one element. Invalid text never counts
+// as less than zero, which would make room for another one.
+func arrayElements[T string | []byte](text T) (elements int) {
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '[', '{', ',':
+			elements++
+		case ':':
+			elements--
+		case '"':
+			for i++; i < len(text) && text[i] != '"'; i++ {
+				if text[i] == '\\' {
+					i++
+				}
+			}
+		}
+	}
+	return max(elements, 0)
+}
+
+// read returns the body if it is within the limits. A streamed body that it reads
 // stays the body of the request, as a buffered one does, for Respond and the
 // middleware.
 func (l requestLimits) read(c fiber.Ctx) ([]byte, error) {
@@ -444,18 +516,36 @@ func serverDone(ctx *fasthttp.RequestCtx) (done <-chan struct{}) {
 	return ctx.Done()
 }
 
-// shutdownSignal is serverDone if cancelOnShutdown, else nil.
+// isClosed reports whether channel is closed; a nil channel never is.
+func isClosed(channel <-chan struct{}) bool {
+	select {
+	case <-channel:
+		return true
+	default:
+		return false
+	}
+}
+
+// shutdownSignal returns a channel that is closed once a shutdown begins if
+// cancelOnShutdown, else nil.
 func shutdownSignal(c fiber.Ctx, cancelOnShutdown bool) <-chan struct{} {
 	if !cancelOnShutdown {
 		return nil
 	}
-	return serverDone(c.RequestCtx())
+	done := serverDone(c.RequestCtx())
+	if isClosed(done) {
+		// fasthttp leaves it closed after a shutdown that gave up waiting, also once the app
+		// listens again: only the app knows whether a shutdown runs.
+		return c.App().ShutdownSignal()
+	}
+	return done
 }
 
 type admission[Deps, In any] struct {
-	input   In
-	deps    Deps
-	options []ai.RunOption
+	input    In
+	elements int // of the arrays in the body
+	deps     Deps
+	options  []ai.RunOption
 }
 
 // admit checks the headers, resolves the dependencies and only then reads the
@@ -477,6 +567,10 @@ func admit[Deps, In any](
 	}
 	body, err := limits.read(c)
 	if err != nil {
+		return nil, err
+	}
+	request.elements = arrayElements(body)
+	if err = limits.checkElements(request.elements); err != nil {
 		return nil, err
 	}
 	// encoding/json, not the app's decoder: the protocol types are specified for it.
@@ -663,22 +757,83 @@ func (c supervisor[Deps]) WrapRun(ctx context.Context, run *ai.RunInfo, next ai.
 }
 
 // WrapToolCall turns a panic of the tool into an error that fails the run, which
-// the run keeps for the handler.
+// the run keeps for the handler. It cuts the details of a broken connection out of
+// an error, see hideConnection.
 func (c supervisor[Deps]) WrapToolCall(
 	ctx context.Context, _ *ai.RunInfo, call ai.ToolCallPart, next ai.ToolCallFunc,
 ) (result any, err error) {
 	defer recoverPanic(c.failed(&result, &err))
-	return next(ctx, call)
+	result, err = next(ctx, call)
+	return result, hideConnection(call.ToolName, err)
+}
+
+// connectionError finds the text of a *url.Error or a *net.OpError, or what the MCP SDK
+// says about a URL or a session. Such a text names a URL with its query, hosts and
+// addresses, or the session, and the cause that follows can do so again. Quotes in a URL
+// are escaped, and a text that was cut off can end in one. Without a host, its query
+// comes right behind the scheme.
+var connectionError = regexp.MustCompile(`(?s)\w+ \\*"[^"\s\\]*:(?://|[?#])(?:[^"\\]|\\.)*\\*(?:":|$)` +
+	`|\w*(?:dial|read|write|connect)\w* (?:tcp|udp|unix)[46]?(?:: | \S*[:/@]\S*: )` +
+	`|rejected by transport: .*://|\(session ID: |session IDs "`)
+
+const (
+	urlScheme = `[a-zA-Z][\w+.-]*://`
+	// urlHost is the user of a URL, if it has one, and the host as a group.
+	urlHost = `(?:[^"\\/?#\s]*@)?((?:\[[^"\\/?#@\s]*\]|[^"\\/?#@:\s\[]*)(?::\d+)?)`
+)
+
+// urlDetails finds the URLs in a text. Its groups are what hostsOnly keeps of them, as
+// the user, the path and the query can all be a key. A URL in quotes ends at the next
+// quote that is not escaped, which is behind the whole error if that was quoted again.
+// A quote right behind the host ends it, unless a name goes on there. Where the host or
+// the end cannot be told, nothing of the rest is kept.
+var urlDetails = regexp.MustCompile(`(?s)("` + urlScheme + `)` + urlHost + `(?:[/?#](?:[^"\\]|\\.)*(")|(\\*"(?:[\s:,;.)\]}]|$)))` +
+	`|(` + urlScheme + `)` + urlHost + `(?:[/?#]\S*)?(:?(?:\s|$))` +
+	`|"?` + urlScheme + `.*|"[a-zA-Z][\w+.-]*:[?#].*`)
+
+// hostsOnly returns text with no more of each URL than its scheme and host.
+func hostsOnly(text string) string { return urlDetails.ReplaceAllString(text, "$1$2$3$4$5$6$7") }
+
+// hideConnection returns err for the model and the client, who both read the message of
+// an error that asks for a retry or reports a failed call. pydantic-ai-go puts the error
+// of a connection into such a message, as that to an MCP server: it is logged, with no
+// more than the host of a URL, and cut where the error of the connection begins. Any
+// other error fails the run.
+func hideConnection(tool string, err error) error {
+	failed, isFailed := errors.AsType[*ai.ToolFailedError](err)
+	retry, isRetry := errors.AsType[*ai.RetryError](err)
+	var message string
+	switch {
+	case isFailed:
+		message = failed.Message
+	case isRetry:
+		message = retry.Message
+	}
+	begin := connectionError.FindStringIndex(message)
+	if begin == nil {
+		return err
+	}
+	log.Errorf("pydanticai: tool %q failed: %.4096q", tool, hostsOnly(message))
+	message = hostsOnly(message[:begin[0]]) + "[details in the server log]"
+	if isFailed {
+		return &ai.ToolFailedError{Message: message}
+	}
+	return &ai.RetryError{Message: message}
 }
 
 // WrapToolValidation does the same for the code that decodes and validates the
 // arguments of a tool call, which the agent runs before the call and outside
-// WrapToolCall: the UnmarshalJSON of the arguments, their validators and hooks.
+// WrapToolCall: the UnmarshalJSON of the arguments, their validators and hooks. The
+// agent encodes the arguments again once this has returned, where nothing recovers a
+// panic of their MarshalJSON: they are encoded here before, to fail the run instead.
 func (c supervisor[Deps]) WrapToolValidation(
-	ctx context.Context, _ *ai.RunInfo, _ ai.ToolHookContext, rawArgs json.RawMessage, next ai.ToolValidationFunc,
+	ctx context.Context, _ *ai.RunInfo, hook ai.ToolHookContext, rawArgs json.RawMessage, next ai.ToolValidationFunc,
 ) (validated any, err error) {
 	defer recoverPanic(c.failed(&validated, &err))
-	return next(ctx, rawArgs)
+	if validated, err = next(ctx, rawArgs); err == nil {
+		_, _ = json.Marshal(validated) // the agent reports an error itself
+	}
+	return validated, hideConnection(hook.Call.ToolName, err)
 }
 
 // BeforeModelRequest forgets a panic that the run survived. The agent answers a

@@ -1,16 +1,21 @@
 package jwtware_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/valyala/fasthttp"
@@ -31,30 +36,30 @@ var (
 	hamac = []TestToken{
 		{
 			SigningMethod: jwtware.HS256,
-			Token:         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.XbPfbIHMI6arZ3Y922BhjWgQzWXcXNrz0ogtVhfEd2o",
+			Token:         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.HHMEYlMHNOm6UeDL7abwTND8EIHC0rZWxpehNZJZr7o",
 		},
 		{
 			SigningMethod: jwtware.HS384,
-			Token:         "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.hO2sthNQUSfvI9ylUdMKDxcrm8jB3KL6Rtkd3FOskL-jVqYh2CK1es8FKCQO8_tW",
+			Token:         "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.ZBOyAO8mfaEq14q4YsEcxR3Bv2VWAo33ePBH3IPd6M4YmNfmexiuL-NHrvcuD4bo",
 		},
 		{
 			SigningMethod: jwtware.HS512,
-			Token:         "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.wUVS6tazE2N98_J4SH_djkEe1igXPu0qILAvVXCiO6O20gdf5vZ2sYFWX3c-Hy6L4TD47b3DSAAO9XjSqpJfag",
+			Token:         "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.paX4OO83ww0Ek_JNsbVPj8Uy22sWy7vI2p8bGWTpeGpVh02bFZ5Clent36QMHeHvyQUmil4H7YnnCbd9lOAW1g",
 		},
 	}
 
 	rsa = []TestToken{
 		{
 			SigningMethod: jwtware.RS256,
-			Token:         "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImdvZmliZXItcnNhIn0.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiYWRtaW4iOnRydWUsImlhdCI6MTUxNjIzOTAyMn0.gvWLzl1sYUXdYqAPqFYLEJYtqPce8YxrV6LPiyWX2147llj1YfquFySnC8KOUTykCAxZHe6tFkyyZOp35HOqV3P-jxW2rw05mpNhld79f-O2sAFEzV7qxJXuYi4TL-Qn1gaLWP7i9B6B9c-0xLzYUmtLdrmlM2pxfPkXwG0oSao",
+			Token:         "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImdvZmliZXItcnNhIn0.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiYWRtaW4iOnRydWUsImlhdCI6MTUxNjIzOTAyMn0.jHnYTK8M4MsgjKAcvvrE8C6l-4smCEj8tnXn0eyiMTBuYChtB2xdyhUEHqtEpMFuU3rVpDPUvEpPcQoZwF5g7ObW_EeoLDgYMW2Clwhx5ZWnxow0IAaAmGJNcqaA1ykNgfr6tSEC5d_pGoVxhe38Ui0GupwvtVwae0CW_W8YYfO8KS2et4jm5c-9dJOdpZbdIkkGQinvuUGhlEkeIzUnnJkl5Af0DZFiAaUUchXLbIH4wPdRTHs567vbnblXPyqT09OOtuBghNYhh6xSi30NT3vfjRbEaud0-VVmfAKdMdClvm1TXjz4adr2EWU9oF9O858ZssLCP7qoxK-j6eiubA",
 		},
 		{
 			SigningMethod: jwtware.RS384,
-			Token:         "eyJhbGciOiJSUzM4NCIsInR5cCI6IkpXVCIsImtpZCI6ImdvZmliZXItcnNhIn0.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiYWRtaW4iOnRydWUsImlhdCI6MTUxNjIzOTAyMn0.IIFu5jNRT5fIe91we3ARLTpE8hGu4tK6gsWtrJ1lAWzCxUYsVE02yOi3ya9RJsh-37GN8LdfVw74ZQzr4dwuq8SorycVatA2bc_OfkWpioOoPCqGMBFgsEdue0qtL1taflA-YSNG-Qntpqx_ciCGfI1DhiqikLaL-LSe8H9YOWk",
+			Token:         "eyJhbGciOiJSUzM4NCIsInR5cCI6IkpXVCIsImtpZCI6ImdvZmliZXItcnNhIn0.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiYWRtaW4iOnRydWUsImlhdCI6MTUxNjIzOTAyMn0.K7pyL3NwAznIBzsbYeQ9WcHA-gKbTfgqTx-9uyh4IRvyymkim1eleBl0hRLSqik991Nm3JIKOhe4vUXYG1DgIdAO6iUM8OEctBRFo0jT2bERmykgcJP_A40oYHqab2LPxuG2Xve8BmNmgSIiE4VZSPkLdA_ayL_tbBByuKfQbL_hKpqs-byTGKy3a9G47Lbe_M3iDY2Sd7-w4LoS_XCEt_tpNHzDCnPzxMr2yL3GNVRBiurKn5pxr7P2Bkv0SmGdoMT5skr8Wt_aJ2YlVbIuKnLnwNws1LqzpX-nBB1LhgUgmVx286Wmo5wUDtzUW2L-P0b6bZWSvDkXnfrUUyTX8w",
 		},
 		{
 			SigningMethod: jwtware.RS512,
-			Token:         "eyJhbGciOiJSUzUxMiIsInR5cCI6IkpXVCIsImtpZCI6ImdvZmliZXItcnNhIn0.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiYWRtaW4iOnRydWUsImlhdCI6MTUxNjIzOTAyMn0.DKY-VXa6JJUZpupEUcmXETwaV2jfLydyeBfhSP8pIEW9g52fQ3g5hrHCNstxG2yy9yU68yrFqrBDetDX_yJ6qSHAOInwGWYot8W4D0lJvqsHJe0W0IPi03xiaWjwKO26xENCUzNNLvSPKPox5DPcg31gzCFBrIUgVX-TkpajuSE",
+			Token:         "eyJhbGciOiJSUzUxMiIsInR5cCI6IkpXVCIsImtpZCI6ImdvZmliZXItcnNhIn0.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiYWRtaW4iOnRydWUsImlhdCI6MTUxNjIzOTAyMn0.i_o2lyPGUz2yduTbKxUZcp1V5OUE8bxWpUdbuyowp9T866_3ZSoE1qceBXjhQoGagUsfy8bqLoOTeC5kVcNTrhqiuMHMzFkBDgSccYQRMJX_ri-oLWwOJRNWgRTYsnVkk4py81k_GeIn2UEdzz5OZS6ZwiqNFgnPBzjhhRWD18SSrFWWYMxKahHNhcTA-8BvFnKGDcWvfIuAYHJFmrG74SMd8XeImizJhh3IApp0uFildJGqwQwx-ElWfRWQo7RLT2gqVChrX_mb54lcLHCYhZiWismYamL6bdyXv75EAt3cTasb-QlAJujN7MxYrufeTaXYv0TnhMBri8sR8QMs6Q",
 		},
 	}
 
@@ -75,12 +80,12 @@ var (
 
 	expiredToken = TestToken{
 		SigningMethod: jwtware.HS256,
-		Token:         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiZXhwIjoxMjU3MTk0MDAwLCJhZG1pbiI6dHJ1ZSwiaWF0IjoxNTE2MjM5MDIyfQ.oBrtoSSaiLZvI2KfnahRb7NoJ7DZqLIGqEJ3AU7mxFo",
+		Token:         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiZXhwIjoxMjU3MTk0MDAwLCJhZG1pbiI6dHJ1ZSwiaWF0IjoxNTE2MjM5MDIyfQ.Ge1_jIgKr7GXZ5Wl61Aeh-sshCS5EWj0XZ5eWts-nyw",
 	}
 )
 
 const (
-	defaultSigningKey = "secret"
+	defaultSigningKey = "secret-that-is-64-bytes-long-as-RFC-7518-Section-3.2-asks-HS512!"
 	defaultKeySet     = `
 {
    "keys":[
@@ -88,7 +93,7 @@ const (
 			"e": "AQAB",
 			"kid": "gofiber-rsa",
 			"kty": "RSA",
-			"n": "2IPZysef6KVySrb_RPopuwWy1C7KRfE96zQ9jIRwPghlvs0yfj9VK4rqeYbuHp5k9ghbjm1Bn2LMLR-JzqYWbchxzVrV58ay4nRHYUSjyzdbNcG0J4W-NxHnVqK0UUOl59uikRDqGHh3eRen_jVO_B8lvhqM57HQhA-czHbsmeU"
+			"n": "rpIIgAvbzpB9iHgX4mEstKPC_wb6QcgbBbCMPyH1THsGfyoglYZ-HAH-MV9eXSULE8-fkiyKAx5lKer86ALjNefmJbpL9Y3lw91ooaxG7YcEJHqJXy_iHZky5ib5wWdpjXXMGxsbGQ0SpFt1HWtbC4R6X2NtJwKG1DKwuaeUriG6pooG23V36VFfi3kQsjnKSYX9sPUBaqbA35v6PQyKA12lOtHQln9X-VvkRqTxSH6vrs4RCwc-sRem0cFuoms4rmFA37Tk4p34Xp8lg3zjTKxliEe6UY8FH5xnNveVrQUovx-CwOKRV81wFZdZgXNqMat2rdO9q4lSHZEYVqYOxw"
 		},
 		{
 			"crv": "P-256",
@@ -522,11 +527,11 @@ func TestMultiKeys(t *testing.T) {
 	keys := map[string]jwtware.SigningKey{
 		"1": {
 			JWTAlg: signMethod.Name,
-			Key:    []byte("aaa"),
+			Key:    []byte(defaultSigningKey),
 		},
 		"2": {
 			JWTAlg: signMethod.Name,
-			Key:    []byte("bbb"),
+			Key:    []byte("another-" + defaultSigningKey),
 		},
 	}
 
@@ -572,8 +577,8 @@ func TestMultiKeysWithJWKSetURLs(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"keys":[` +
-			`{"kty":"oct","kid":"remote","k":"cmVtb3RlLXNlY3JldA"},` +
-			`{"kty":"oct","kid":"both","k":"cmVtb3RlLXNlY3JldA"}]}`))
+			`{"kty":"oct","kid":"remote","k":"cmVtb3RlLXNlY3JldC10aGF0LWlzLTY0LWJ5dGVzLWxvbmctYXMtUkZDLTc1MTgtU2VjdGlvbi0zLjItYXNrcy1IUzUxMiE"},` +
+			`{"kty":"oct","kid":"both","k":"cmVtb3RlLXNlY3JldC10aGF0LWlzLTY0LWJ5dGVzLWxvbmctYXMtUkZDLTc1MTgtU2VjdGlvbi0zLjItYXNrcy1IUzUxMiE"}]}`))
 	}))
 	defer server.Close()
 
@@ -591,12 +596,12 @@ func TestMultiKeysWithJWKSetURLs(t *testing.T) {
 		status     int
 		remoteOnly bool
 	}{
-		{name: "pinned algorithm", token: sign(jwt.SigningMethodHS512, "local", "aaa"), status: 200},
-		{name: "other algorithm", token: sign(jwt.SigningMethodHS256, "local", "aaa"), status: 401},
-		{name: "configured key of a published kid", token: sign(jwt.SigningMethodHS512, "both", "aaa"), status: 200},
-		{name: "published key of a configured kid", token: sign(jwt.SigningMethodHS512, "both", "remote-secret"), status: 401},
-		{name: "published key", token: sign(jwt.SigningMethodHS256, "remote", "remote-secret"), status: 200, remoteOnly: true},
-		{name: "unknown kid", token: sign(jwt.SigningMethodHS512, "unknown", "aaa"), status: 401},
+		{name: "pinned algorithm", token: sign(jwt.SigningMethodHS512, "local", defaultSigningKey), status: 200},
+		{name: "other algorithm", token: sign(jwt.SigningMethodHS256, "local", defaultSigningKey), status: 401},
+		{name: "configured key of a published kid", token: sign(jwt.SigningMethodHS512, "both", defaultSigningKey), status: 200},
+		{name: "published key of a configured kid", token: sign(jwt.SigningMethodHS512, "both", "remote-"+defaultSigningKey), status: 401},
+		{name: "published key", token: sign(jwt.SigningMethodHS256, "remote", "remote-"+defaultSigningKey), status: 200, remoteOnly: true},
+		{name: "unknown kid", token: sign(jwt.SigningMethodHS512, "unknown", defaultSigningKey), status: 401},
 	}
 
 	for _, urls := range [][]string{nil, {server.URL}} {
@@ -605,8 +610,8 @@ func TestMultiKeysWithJWKSetURLs(t *testing.T) {
 
 		app.Use(jwtware.New(jwtware.Config{
 			SigningKeys: map[string]jwtware.SigningKey{
-				"local": {JWTAlg: jwtware.HS512, Key: []byte("aaa")},
-				"both":  {JWTAlg: jwtware.HS512, Key: []byte("aaa")},
+				"local": {JWTAlg: jwtware.HS512, Key: []byte(defaultSigningKey)},
+				"both":  {JWTAlg: jwtware.HS512, Key: []byte(defaultSigningKey)},
 			},
 			JWKSetURLs: urls,
 		}))
@@ -629,6 +634,73 @@ func TestMultiKeysWithJWKSetURLs(t *testing.T) {
 			assert.Equal(t, nil, err)
 			assert.Equal(t, test.status, resp.StatusCode, "%s, JWKSetURLs: %v", test.name, urls)
 		}
+	}
+}
+
+// TestJWKSetFailureHidesTheURL covers credentials in a JWK Set URL. The errors of
+// net/http repeat it, and so does a server that redirects to a broken address.
+// It is not parallel, as it redirects the standard logger.
+func TestJWKSetFailureHidesTheURL(t *testing.T) {
+	var logged bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logged)
+
+	var failing atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failing.Load() && r.URL.RawQuery != "" {
+			w.Header().Set(fiber.HeaderLocation, "http://%zz"+r.RequestURI)
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		_, _ = io.WriteString(w, `{"keys":[]}`)
+	}))
+	defer server.Close()
+	withSecret := strings.Replace(server.URL, "://", "://user:secret@", 1) + "/jwks?token=secret"
+
+	app := protectedApp(jwtware.Config{JWKSetURLs: []string{server.URL, withSecret}})
+	failing.Store(true)
+	doGet(t, app, "Bearer "+signWith(t, jwt.MapClaims{}, map[string]any{"kid": "unknown"}))
+
+	messages := []string{logged.String()}
+	for _, url := range []string{withSecret, "user:secret@example.com", "http://user:secret/@example.com"} {
+		func() {
+			defer func() { messages = append(messages, fmt.Sprint(recover())) }()
+			jwtware.New(jwtware.Config{JWKSetURLs: []string{server.URL, url}})
+		}()
+	}
+	for _, message := range messages {
+		assert.Contains(t, message, "JWKSetURLs[1]")
+		assert.NotContains(t, message, "secret")
+	}
+	assert.Contains(t, messages[0], "failed to parse Location header")
+}
+
+// TestJWKSetMaxAge covers a set whose first refresh fails, next to one that is fine.
+func TestJWKSetMaxAge(t *testing.T) {
+	t.Parallel()
+
+	key := base64.RawURLEncoding.EncodeToString([]byte(defaultSigningKey))
+	for maxAge, status := range map[time.Duration]int{0: fiber.StatusOK, 1: fiber.StatusUnauthorized, -1: fiber.StatusOK} {
+		var failing atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if failing.Load() && r.URL.Path == "/first" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.WriteString(w, `{"keys":[{"kty":"oct","kid":"`+r.URL.Path+`","k":"`+key+`"}]}`)
+		}))
+		app := protectedApp(jwtware.Config{
+			JWKSetURLs:   []string{server.URL + "/first", server.URL + "/second"},
+			JWKSetMaxAge: maxAge,
+		})
+		get := func(kid string) int {
+			return doGet(t, app, "Bearer "+signWith(t, jwt.MapClaims{}, map[string]any{"kid": kid})).StatusCode
+		}
+
+		failing.Store(true)
+		assert.Equal(t, fiber.StatusOK, get("/second"), "not in the first set, which is refreshed")
+		assert.Equal(t, status, get("/first"), "JWKSetMaxAge: %d", maxAge)
+		server.Close()
 	}
 }
 

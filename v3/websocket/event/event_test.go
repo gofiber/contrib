@@ -3,22 +3,26 @@ package event
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
 	fws "github.com/gofiber/contrib/v3/websocket"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -69,6 +73,8 @@ func resetState() {
 	pool.Lock()
 	pool.conn = make(map[string]ws)
 	pool.snap = nil
+	pool.members.Clear()
+	pool.closed = nil
 	pool.Unlock()
 	listeners.list.Store(nil)
 	draining.Store(false)
@@ -336,11 +342,13 @@ func TestWebsocketSetUUIDAfterDisconnectStaysOutOfPool(t *testing.T) {
 
 	kws := createWS()
 	require.NoError(t, kws.SetUUID("name"))
+	require.True(t, kws.hold()) // a listener that still runs, so the end is reported later
 	kws.disconnected(nil)
 
 	// The former UUID is free again and now belongs to another connection.
 	successor := createWS()
 	require.NoError(t, successor.SetUUID("name"))
+	kws.release()
 
 	require.ErrorIs(t, kws.SetUUID("late"), ErrorInvalidConnection)
 	_, err := pool.get("late")
@@ -566,6 +574,47 @@ func TestCloseAllWithAMessageInFlight(t *testing.T) {
 	}
 }
 
+// An upgrade joins the pool only once its 101 is out. One that was asked for
+// before CloseAll has to get the close frame all the same.
+func TestCloseAllCoversUpgradesUnderWay(t *testing.T) {
+	for _, beforeHandler := range []bool{true, false} {
+		t.Run(fmt.Sprintf("beforeHandler=%v", beforeHandler), func(t *testing.T) {
+			resetState()
+			ran := make(chan string, 8)
+			for _, event := range []string{EventConnect, EventClose, EventDisconnect, EventError} {
+				On(event, func(p *EventPayload) { ran <- p.Name })
+			}
+			closeAll := func(now bool) {
+				if now {
+					_ = CloseAll(context.Background(), websocket.CloseGoingAway, "bye")
+				}
+			}
+			dial := serve(t, func(c fiber.Ctx) error {
+				early := c.Query("early") != ""
+				closeAll(early && beforeHandler)
+				err := c.Next()
+				closeAll(early && !beforeHandler) // the 101 is still to be sent
+				return err
+			}, New(func(*Websocket) { ran <- "callback" }))
+
+			early := dial("?early=1")
+			require.NoError(t, early.SetReadDeadline(time.Now().Add(2*time.Second)))
+			_, _, err := early.ReadMessage()
+			require.Equal(t, &websocket.CloseError{Code: websocket.CloseGoingAway, Text: "bye"}, err)
+			_, err = early.NetConn().Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF)
+			require.Empty(t, ran)
+
+			late := dial("") // asks afterwards, and is served
+			require.Equal(t, "callback", <-ran)
+			require.Equal(t, EventConnect, <-ran)
+			require.NoError(t, late.Close())
+			require.Equal(t, EventDisconnect, <-ran) // not after the next case has begun to listen
+			require.Equal(t, EventError, <-ran)
+		})
+	}
+}
+
 func TestCloseSendsFormatCloseMessage(t *testing.T) {
 	resetState()
 
@@ -730,6 +779,54 @@ func TestCloseConnNilsConnField(t *testing.T) {
 	kws.mu.RLock()
 	defer kws.mu.RUnlock()
 	require.Nil(t, kws.Conn)
+}
+
+// serve runs the handlers behind an in-memory listener until the test ends and
+// returns a func that opens a connection to them.
+func serve(t *testing.T, handlers ...any) (dial func(query string) *websocket.Conn) {
+	t.Helper()
+	app := fiber.New()
+	app.Get("/", handlers[0], handlers[1:]...)
+	ln := fasthttputil.NewInmemoryListener()
+	t.Cleanup(func() {
+		_ = app.Shutdown()
+		_ = ln.Close()
+	})
+	go func() { _ = app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
+	return func(query string) *websocket.Conn {
+		t.Helper()
+		conn, _, err := dialWithRetry(&websocket.Dialer{
+			NetDial:          func(_, _ string) (net.Conn, error) { return ln.Dial() },
+			HandshakeTimeout: 5 * time.Second,
+		}, "ws://"+ln.Addr().String()+"/"+query)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+		return conn
+	}
+}
+
+func TestPackageVarsAreReadAtUpgrade(t *testing.T) {
+	resetState()
+	defer func(size, retries int, interval, retry time.Duration) {
+		SendQueueSize, MaxSendRetry, PongTimeout, RetrySendTimeout = size, retries, interval, retry
+	}(SendQueueSize, MaxSendRetry, PongTimeout, RetrySendTimeout)
+
+	accepted := make(chan *Websocket, 1)
+	handler := New(func(kws *Websocket) { accepted <- kws })
+	SendQueueSize, MaxSendRetry, PongTimeout, RetrySendTimeout = 4, 2, 10*time.Second, time.Millisecond
+	conn := serve(t, handler)("")
+
+	kws := <-accepted
+	require.Equal(t, 4, cap(kws.queue))
+	require.Equal(t, 2, kws.settings.maxSendRetry)
+	require.Equal(t, 10*time.Second, kws.settings.pingInterval)
+	require.Equal(t, 30*time.Second, kws.settings.readIdleTimeout)
+	require.Equal(t, time.Millisecond, kws.settings.retrySendTimeout)
+
+	// The vars are restored only once the connection no longer reads them.
+	require.NoError(t, conn.Close())
+	require.Eventually(t, func() bool { return len(pool.snapshot()) == 0 }, 5*time.Second, time.Millisecond)
 }
 
 func TestHeartbeatDefaultsMirrorSocketIO(t *testing.T) {
@@ -1100,12 +1197,14 @@ func TestMethodEmitToFiresEventError(t *testing.T) {
 		if errors.Is(p.Error, ErrorInvalidConnection) {
 			atomic.AddInt32(&errs, 1)
 		}
+		p.Kws.Close()
 	})
+	On(EventError, func(*EventPayload) { atomic.AddInt32(&errs, 1) }) // also after that Close
 
 	kws := createWS()
 	err := kws.EmitTo("does-not-exist", []byte("x"))
 	require.ErrorIs(t, err, ErrorInvalidConnection)
-	require.Equal(t, int32(1), atomic.LoadInt32(&errs))
+	require.Equal(t, int32(2), atomic.LoadInt32(&errs))
 }
 
 func TestMethodEmitToListFiresEventError(t *testing.T) {
@@ -1572,6 +1671,152 @@ func TestCloseStopsDispatch(t *testing.T) {
 	}
 }
 
+func requireReturns(t *testing.T, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call did not return")
+	}
+}
+
+// EventClose listeners can lead back to the close that runs them.
+func TestCloseFromCloseListeners(t *testing.T) {
+	closeAll := func(*Websocket) { _ = CloseAll(context.Background(), websocket.CloseGoingAway, "bye") }
+	var other atomic.Pointer[Websocket]
+	for name, tc := range map[string]struct{ outer, inner func(*Websocket) }{
+		"Close in Close":       {(*Websocket).Close, (*Websocket).Close},
+		"Close in CloseAll":    {closeAll, (*Websocket).Close},
+		"CloseAll in Close":    {(*Websocket).Close, closeAll},
+		"CloseAll in CloseAll": {closeAll, closeAll},
+		"failed EmitTo":        {(*Websocket).Close, func(kws *Websocket) { _ = kws.EmitTo("gone", nil) }},
+		"two connections":      {(*Websocket).Close, func(*Websocket) { other.Load().Close() }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			accepted := make(chan *Websocket, 2)
+			dial := serve(t, New(func(kws *Websocket) { accepted <- kws }))
+			conns := []*websocket.Conn{dial(""), dial("")}
+			kws := <-accepted
+			other.Store(<-accepted)
+
+			var closes, disconnects atomic.Int32
+			On(EventClose, func(p *EventPayload) {
+				if p.Kws == other.Load() {
+					kws.Close()
+				} else {
+					tc.inner(p.Kws)
+				}
+				assert.False(t, kws.IsAlive(), "alive after Close")
+			})
+			On(EventClose, func(*EventPayload) { closes.Add(1) })
+			On(EventDisconnect, func(*EventPayload) { disconnects.Add(1) })
+			On(EventError, func(p *EventPayload) { p.Kws.Close() })
+
+			requireReturns(t, func() {
+				tc.outer(kws)
+				other.Load().Close()
+			})
+			require.EqualValues(t, 2, closes.Load())
+			require.EqualValues(t, 2, disconnects.Load())
+			for _, conn := range conns {
+				_, err := io.ReadAll(conn.NetConn())
+				require.NoError(t, err, "the socket stays open")
+			}
+		})
+	}
+}
+
+// A listener refuses what it is given with Close. That holds on a connection
+// that was lost before, except for what EventDisconnect listeners fire to clean up.
+func TestCloseStopsAFireOnADeadConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		firedBy string
+		refuse  func(*Websocket)
+		want    int32
+	}{
+		{"fired by a message listener", EventMessage, (*Websocket).Close, 0},
+		{"fired once the end is reported", "", (*Websocket).Close, 0},
+		{"clean-up", EventDisconnect, (*Websocket).Close, 1},
+		{"clean-up, closed by an EventError listener", EventDisconnect, func(kws *Websocket) { _ = kws.EmitTo("gone", nil) }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetState()
+			var ran atomic.Int32
+			On("command", func(p *EventPayload) { tc.refuse(p.Kws) })
+			On("command", func(*EventPayload) { ran.Add(1) })
+			On(EventError, func(p *EventPayload) { p.Kws.Close() })
+			fire := func(p *EventPayload) {
+				if p.Name == tc.firedBy {
+					p.Kws.Fire("command", nil)
+				}
+			}
+			On(EventMessage, func(p *EventPayload) {
+				p.Kws.sendFailed(errors.New("write failed"))
+				fire(p)
+			})
+			reported := make(chan *Websocket, 1)
+			On(EventDisconnect, func(p *EventPayload) {
+				fire(p)
+				reported <- p.Kws
+			})
+
+			conn := serve(t, New(func(*Websocket) {}))("")
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("command")))
+			kws := <-reported
+			if tc.firedBy == "" {
+				kws.telling.Wait()
+				kws.Fire("command", nil)
+			}
+			require.Equal(t, tc.want, ran.Load())
+		})
+	}
+}
+
+// An application refuses a client with a close code of its own by closing
+// kws.Conn rather than calling Close.
+func TestClosingConnEndsTheConnection(t *testing.T) {
+	for closedBy, want := range map[string][]string{
+		"callback":   nil,
+		EventConnect: {"refuse"},
+		EventMessage: {EventConnect, "refuse"},
+	} {
+		t.Run(closedBy, func(t *testing.T) {
+			resetState()
+			var ran []string // by one goroutine after the other
+			refuse := func(kws *Websocket) {
+				_ = kws.Conn.WriteControl(CloseMessage, fws.FormatCloseMessage(fws.ClosePolicyViolation, "no"), time.Now().Add(time.Second))
+				_ = kws.Conn.Close()
+			}
+			On(closedBy, func(p *EventPayload) {
+				ran = append(ran, "refuse")
+				refuse(p.Kws)
+			})
+			On(EventConnect, func(p *EventPayload) { ran = append(ran, p.Name) })
+			On(EventMessage, func(p *EventPayload) { ran = append(ran, p.Name) })
+			reported := make(chan error, 1)
+			On(EventDisconnect, func(p *EventPayload) { reported <- p.Error })
+
+			conn := serve(t, New(func(kws *Websocket) {
+				if closedBy == "callback" {
+					refuse(kws)
+				}
+			}))("")
+			_ = conn.WriteMessage(websocket.TextMessage, []byte("hello"))
+			_, _, err := conn.ReadMessage()
+			require.True(t, websocket.IsCloseError(err, websocket.ClosePolicyViolation), "expected the 1008 close, got %v", err)
+			require.ErrorIs(t, <-reported, net.ErrClosed)
+			require.Equal(t, want, ran)
+		})
+	}
+}
+
 func TestConnectSkipsConnectionDeadAtDispatch(t *testing.T) {
 	resetState()
 
@@ -1789,6 +2034,17 @@ func TestCallbackEmitBeyondQueueSizeDoesNotBlock(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
+func TestEmitOnADeadConnectionQueuesNothing(t *testing.T) {
+	resetState()
+	kws := createWS()
+	kws.queue = make(chan message, 64)
+	kws.disconnected(nil)
+	for range cap(kws.queue) {
+		kws.Emit([]byte("late"))
+	}
+	require.Empty(t, kws.queue)
+}
+
 func TestFinishAcceptFiresAFailedSendOnce(t *testing.T) {
 	resetState()
 	var disconnects atomic.Int32
@@ -1861,6 +2117,205 @@ func TestSendFailureDuringCallbackDisconnectsAfterIt(t *testing.T) {
 	defer mu.Unlock()
 	require.Equal(t, []string{"callback returned", "disconnect", "local disconnect"}, order)
 	require.Empty(t, pool.snapshot())
+}
+
+// EventDisconnect is the only chance to drop what a listener set up, so it comes
+// after a listener that was running when the connection was lost.
+func TestLostConnectionIsReportedAfterTheRunningListener(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cfg   Config
+		event string               // the listener is for EventMessage if this is empty
+		start func(kws *Websocket) // fires event
+		lose  func(kws *Websocket)
+	}{
+		"failed write": {lose: func(kws *Websocket) { kws.Emit([]byte("reply")) }},
+		"failed ping":  {cfg: Config{PingInterval: 10 * time.Millisecond}},
+		"CloseAll": {lose: func(*Websocket) {
+			go func() { _ = CloseAll(context.Background(), websocket.CloseGoingAway, "bye") }()
+		}},
+		"EventError listener": {event: EventError, start: func(kws *Websocket) { _ = kws.EmitTo("gone", nil) }},
+		"EventClose listener": {event: EventClose, start: (*Websocket).Close},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			order := make(chan string, 3)
+			early := make(chan struct{})
+			running := make(chan struct{}, 2)
+			hungUp := make(chan struct{})
+			On(EventDisconnect, func(*EventPayload) {
+				order <- "disconnect"
+				close(early)
+			})
+			On(cmp.Or(tc.event, EventMessage), func(p *EventPayload) {
+				running <- struct{}{}
+				<-hungUp
+				if tc.lose != nil {
+					tc.lose(p.Kws)
+				}
+				assert.Eventually(t, func() bool { return !p.Kws.IsAlive() }, 5*time.Second, time.Millisecond)
+				select {
+				case <-early:
+				case <-time.After(50 * time.Millisecond):
+				}
+				order <- "listener returns"
+			})
+
+			conn := serve(t, NewWithConfig(func(kws *Websocket) {
+				if tc.start != nil {
+					go tc.start(kws)
+				}
+			}, tc.cfg))("")
+			if tc.start == nil {
+				require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("join")))
+			}
+			<-running
+			require.NoError(t, conn.Close())
+			close(hungUp)
+			require.Equal(t, "listener returns", <-order)
+			require.Equal(t, "disconnect", <-order)
+		})
+	}
+}
+
+// The peer may hang up before the listeners for EventClose run.
+func TestEventCloseComesBeforeEventDisconnect(t *testing.T) {
+	resetState()
+	for range 2000 {
+		kws := createWS()
+		var gone atomic.Bool
+		kws.On(EventDisconnect, func(*EventPayload) { gone.Store(true) })
+		kws.On(EventClose, func(*EventPayload) { assert.False(t, gone.Load()) })
+		var wg sync.WaitGroup
+		wg.Go(kws.Close)
+		wg.Go(func() {
+			for !kws.closing.Load() {
+				runtime.Gosched()
+			}
+			kws.disconnected(nil)
+		})
+		wg.Wait()
+	}
+}
+
+// Also if the peer's answer ends the connection while another listener still runs.
+func TestCloseFiresEventDisconnectBeforeItReturns(t *testing.T) {
+	resetState()
+	kws := createWS()
+	require.True(t, kws.hold()) // the other listener
+	var events []string
+	kws.On(EventClose, func(p *EventPayload) {
+		kws.disconnected(nil)
+		events = append(events, p.Name)
+	})
+	kws.On(EventDisconnect, func(p *EventPayload) { events = append(events, p.Name) })
+	kws.Close()
+	require.Equal(t, []string{EventClose, EventDisconnect}, events)
+	kws.release()
+}
+
+func TestNothingFollowsEventDisconnect(t *testing.T) {
+	resetState()
+	for range 200 {
+		kws := createWS()
+		var gone atomic.Bool
+		kws.On(EventDisconnect, func(*EventPayload) { gone.Store(true) })
+		for _, event := range []string{EventMessage, EventPing, EventPong} {
+			kws.On(event, func(*EventPayload) {
+				runtime.Gosched()
+				assert.False(t, gone.Load(), "%s ran on after EventDisconnect", event)
+			})
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for alive := true; alive; { // once more on the dead connection
+				alive = kws.IsAlive()
+				for _, event := range []string{EventMessage, EventPing, EventPong} {
+					kws.fireEvent(event, nil, nil)
+				}
+			}
+		})
+		wg.Go(func() { kws.disconnected(errors.New("write failed")) })
+		wg.Wait()
+		require.True(t, gone.Load())
+	}
+}
+
+// EventDisconnect waits for a listener that may itself wait for the event, for
+// instance with a context it cancels, or for CloseAll, which waits for it too.
+func TestNoListenerWaitsForItselfForEver(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pending bool
+		listen  func(kws *Websocket)
+	}{
+		"waits for EventDisconnect":        {false, func(kws *Websocket) { kws.disconnected(errors.New("write failed")) }},
+		"calls CloseAll":                   {false, func(*Websocket) { _ = CloseAll(context.Background(), websocket.CloseGoingAway, "") }},
+		"New callback that calls CloseAll": {true, func(*Websocket) { _ = CloseAll(context.Background(), websocket.CloseGoingAway, "") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			synctest.Test(t, func(t *testing.T) {
+				kws := createWS()
+				kws.pending.Store(tc.pending)
+				pool.set(kws)
+				gone := make(chan struct{})
+				kws.On(EventDisconnect, func(*EventPayload) { close(gone) })
+				start := time.Now()
+				require.True(t, kws.hold()) // what the callback and a running listener have in common
+				tc.listen(kws)
+				<-gone
+				require.Equal(t, listenerGrace, time.Since(start)) // on the bubble's clock
+				kws.release()
+			})
+		})
+	}
+}
+
+// An EventDisconnect listener that calls CloseAll would wait for itself if its connection was still in the pool.
+func TestDisconnectIsReportedOutsideThePool(t *testing.T) {
+	resetState()
+	kws := createWS()
+	pool.set(kws)
+	inPool := make(chan bool, 1)
+	kws.On(EventDisconnect, func(*EventPayload) {
+		_, ok := pool.members.Load(kws)
+		inPool <- ok
+	})
+
+	pool.Lock() // stops the first failure once it has marked the connection as dead
+	go kws.disconnected(errors.New("read failed"))
+	<-kws.done
+	go kws.tell()                     // as a second failure does, or the timer for slow listeners
+	time.Sleep(20 * time.Millisecond) // for it to get as far as it can
+	pool.Unlock()
+	require.False(t, <-inPool)
+}
+
+func TestCloseAllLeavesLaterUpgradesAlone(t *testing.T) {
+	p := safePool{conn: make(map[string]ws)}
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					kws := &Websocket{UUID: uuid.New().String(), asked: time.Now()}
+					p.set(kws)
+					p.delete(kws)
+				}
+			}
+		})
+	}
+	for range 5000 {
+		conns := p.closeAll(websocket.CloseGoingAway, "")
+		for _, conn := range conns {
+			require.True(t, conn.(*Websocket).asked.Before(p.closed.at))
+		}
+	}
+	close(done)
+	wg.Wait()
 }
 
 func TestCloseStopsPeerEventsBeforeTheCloseFrameIsOut(t *testing.T) {
@@ -2155,6 +2610,36 @@ func TestCloseAllListenersSurviveConcurrentUpgrades(t *testing.T) {
 	}
 }
 
+// A disconnect listener that broadcasts waits for slow readers. CloseAll must
+// not once its context is over.
+func TestCloseAllKeepsToItsContext(t *testing.T) {
+	resetState()
+	const numConn = 3
+	release := make(chan struct{})
+	reported := make(chan error, numConn)
+	On(EventClose, func(*EventPayload) { <-release })
+	On(EventDisconnect, func(p *EventPayload) {
+		Broadcast([]byte("left"))
+		reported <- p.Error
+	})
+	for range numConn {
+		kws := createWS()
+		kws.queue <- message{} // full, and nothing sends
+		pool.set(kws)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	requireReturns(t, func() {
+		assert.ErrorIs(t, CloseAll(ctx, websocket.CloseGoingAway, "bye"), context.DeadlineExceeded)
+		for range numConn {
+			assert.ErrorIs(t, <-reported, context.DeadlineExceeded)
+		}
+	})
+	require.Empty(t, pool.snapshot())
+	close(release)
+}
+
 func TestGlobalFireGivesEachConnectionItsOwnData(t *testing.T) {
 	// Package-level Fire must give each connection its own copy: a listener
 	// mutating Data for one connection must not affect another's or the caller's.
@@ -2181,6 +2666,87 @@ func TestGlobalFireGivesEachConnectionItsOwnData(t *testing.T) {
 	require.Equal(t, byte('a'), seen["c0"])
 	require.Equal(t, byte('a'), seen["c1"])
 	require.Equal(t, "abc", string(payload))
+}
+
+// A peer that reads slowly can hold up any number of callers.
+func TestWaitingFanOutsKeepNoCopyOfThePool(t *testing.T) {
+	const members, callers = 4096, 64
+	liveHeap := func() int {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		return int(m.HeapAlloc)
+	}
+	for name, fanOut := range map[string]func(kws *Websocket){
+		"Broadcast":        func(*Websocket) { Broadcast([]byte("hi")) },
+		"Broadcast method": func(kws *Websocket) { kws.Broadcast([]byte("hi"), true) },
+		"Fire":             func(*Websocket) { Fire("custom", nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			defer resetState()
+			synctest.Test(t, func(t *testing.T) {
+				On("custom", func(p *EventPayload) { p.Kws.Emit([]byte("hi")) })
+				for range members {
+					kws := createWS()
+					kws.queue <- message{} // full, and nothing sends
+					pool.set(kws)
+					defer kws.disconnected(nil)
+				}
+				before := liveHeap()
+				for range callers {
+					kws := createWS()
+					kws.pending.Store(true)
+					pool.set(kws) // each caller finds another pool
+					go fanOut(kws)
+					synctest.Wait()
+				}
+				// A copy takes 16 bytes per member.
+				require.Less(t, liveHeap()-before, 4*members*callers)
+			})
+		})
+	}
+}
+
+func TestFireReachesWhoIsConnectedThroughout(t *testing.T) {
+	resetState()
+	a, b := createWS(), createWS()
+	pool.set(a)
+	pool.set(b)
+	fired := 0
+	On("custom", func(*EventPayload) {
+		fired++
+		// Whichever is first, the other one leaves while the Fire is under way, and more join.
+		a.Close()
+		b.Close()
+		for range 64 {
+			pool.set(createWS())
+		}
+	})
+	Fire("custom", nil)
+	require.Equal(t, 1, fired)
+	resetState()
+}
+
+// The name can be a view of a buffer that is reused, as with c.Params.
+func TestListenerMayKeepTheNameOfAFiredEvent(t *testing.T) {
+	for name, fire := range map[string]func(kws *Websocket, event string){
+		"Fire":        func(_ *Websocket, event string) { Fire(event, nil) },
+		"Fire method": func(kws *Websocket, event string) { kws.Fire(event, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			kws := createWS()
+			pool.set(kws)
+			var kept *EventPayload
+			On("joined", func(p *EventPayload) { kept = p })
+			buf := []byte("joined")
+			fire(kws, utils.UnsafeString(buf))
+			copy(buf, "reused")
+			require.Equal(t, "joined", kept.Name)
+		})
+	}
+	resetState()
 }
 
 func TestMethodBroadcastSkipsSelfAndReportsDead(t *testing.T) {
@@ -2257,6 +2823,85 @@ func TestEmitQueuesACopyOfTheMessage(t *testing.T) {
 		})
 	}
 	resetState()
+}
+
+// A browser drops its connection over text that is not valid UTF-8.
+func TestTextGoesOutAsValidUTF8(t *testing.T) {
+	for name, emit := range map[string]func(kws *Websocket, msg []byte, mType ...int){
+		"Emit": (*Websocket).Emit,
+		"EmitToList": func(kws *Websocket, msg []byte, mType ...int) {
+			EmitToList([]string{kws.UUID}, msg, mType...)
+		},
+		"EmitToList method": func(kws *Websocket, msg []byte, mType ...int) {
+			kws.EmitToList([]string{kws.UUID}, msg, mType...)
+		},
+		"Broadcast":        func(_ *Websocket, msg []byte, mType ...int) { Broadcast(msg, mType...) },
+		"Broadcast method": func(kws *Websocket, msg []byte, mType ...int) { kws.Broadcast(msg, false, mType...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			kws := createWS()
+			pool.set(kws)
+			emit(kws, []byte("caf\xff"))
+			require.Equal(t, message{mType: TextMessage, data: []byte("caf\uFFFD")}, <-kws.queue)
+			emit(kws, []byte("caf\xff"), BinaryMessage)
+			require.Equal(t, message{mType: BinaryMessage, data: []byte("caf\xff")}, <-kws.queue)
+		})
+	}
+	resetState()
+}
+
+func TestTextThatIsNotUTF8EndsTheConnection(t *testing.T) {
+	resetState()
+	fired := make(chan *EventPayload, 4)
+	On(EventMessage, func(p *EventPayload) { p.Kws.Emit(p.Data) })
+	for _, event := range []string{EventMessage, EventDisconnect, EventError} {
+		On(event, func(p *EventPayload) { fired <- p })
+	}
+	conn := serve(t, New(func(*Websocket) {}))("")
+
+	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, []byte("caf\xff")))
+	_, msg, err := conn.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, "caf\uFFFD", string(msg))
+	require.Equal(t, EventMessage, (<-fired).Name)
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("caf\xff")))
+	_, _, err = conn.ReadMessage()
+	require.Equal(t, &websocket.CloseError{Code: websocket.CloseInvalidFramePayloadData, Text: "invalid UTF-8"}, err)
+	for _, event := range []string{EventDisconnect, EventError} {
+		p := <-fired
+		require.Equal(t, event, p.Name)
+		require.True(t, fws.IsCloseError(p.Error, fws.CloseInvalidFramePayloadData), "%v", p.Error)
+	}
+}
+
+// Writes fail once a close frame of ours is out, and the peer may hang up. Neither is why the connection ends.
+func TestAFailureAfterTheCloseFrameIsNotTheCause(t *testing.T) {
+	causes := make(chan error, 1)
+	for name, fail := range map[string]func(kws *Websocket, peer *websocket.Conn){
+		"write": func(kws *Websocket, _ *websocket.Conn) { kws.Emit([]byte("late")) },
+		"read":  func(_ *Websocket, peer *websocket.Conn) { _ = peer.Close() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetState()
+			accepted := make(chan *Websocket, 1)
+			On(EventConnect, func(p *EventPayload) { accepted <- p.Kws })
+			On(EventDisconnect, func(p *EventPayload) { causes <- p.Error })
+			peer := serve(t, New(func(*Websocket) {}))("")
+			On(EventClose, func(p *EventPayload) {
+				fail(p.Kws, peer)
+				assert.Eventually(t, func() bool { return !p.Kws.IsAlive() }, 5*time.Second, time.Millisecond)
+			})
+			(<-accepted).Close()
+			require.NoError(t, <-causes)
+		})
+	}
+
+	kws := createWS()
+	kws.writeClose(websocket.CloseInternalServerErr, "internal error", ErrorCallbackPanic)
+	kws.sendFailed(websocket.ErrCloseSent)
+	require.ErrorIs(t, <-causes, ErrorCallbackPanic)
 }
 
 func BenchmarkFireEventNoListeners(b *testing.B) {
@@ -2366,7 +3011,7 @@ func TestPoolSnapshotIsCachedUntilMembershipChanges(t *testing.T) {
 	require.NotSame(t, &first[0], &third[0])
 	require.Len(t, first, 2, "an earlier snapshot is never modified")
 
-	pool.delete(c.GetUUID())
+	pool.delete(c)
 	afterDelete := pool.snapshot()
 	require.Len(t, afterDelete, 2)
 	require.NotSame(t, &third[0], &afterDelete[0])
@@ -2606,7 +3251,7 @@ func BenchmarkPoolSnapshotChurn(b *testing.B) {
 		case 0:
 			pool.set(extra)
 		case 10:
-			pool.delete(extra.UUID)
+			pool.delete(extra)
 		}
 		i++
 		if len(pool.snapshot()) < 128 {

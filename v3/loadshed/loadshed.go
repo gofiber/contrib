@@ -1,6 +1,7 @@
 package loadshed
 
 import (
+	"context"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -86,13 +87,17 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		// Compute the load metric using the specified criteria
-		metric, err := cfg.Criteria.Metric(c.RequestCtx())
-		if err != nil {
+		metric, err := cfg.Criteria.Metric(metricContext(c))
+		if err != nil && c.Context().Err() == nil {
 			return c.Next() // If unable to get metric, allow the request
 		}
 
-		// Shed load if the criteria's ShouldShed method returns true
-		if cfg.Criteria.ShouldShed(metric) {
+		// Shed load if the criteria's ShouldShed method returns true, and
+		// requests that ran out of time while waiting for the metric
+		if err != nil || cfg.Criteria.ShouldShed(metric) {
+			// The answer is about the load at this moment, so a cache must not serve it later
+			c.Set(fiber.HeaderCacheControl, "no-store")
+
 			// Call the custom OnShed function
 			if cfg.OnShed != nil {
 				return cfg.OnShed(c)
@@ -103,4 +108,36 @@ func New(config ...Config) fiber.Handler {
 
 		return c.Next()
 	}
+}
+
+// metricContext returns the context for LoadCriteria.Metric: the RequestCtx,
+// unless c.Context() can end, which the RequestCtx knows nothing about, or a
+// shutdown that gave up waiting has left the RequestCtx canceled.
+func metricContext(c fiber.Ctx) context.Context {
+	if c.Context().Done() == nil {
+		// Err panics if no server has set up the RequestCtx, as in a benchmark.
+		if c.RequestCtx().ConnRequestNum() == 0 || c.RequestCtx().Err() == nil {
+			return c.RequestCtx()
+		}
+		select {
+		case <-c.App().ShutdownSignal():
+			return c.RequestCtx() // Canceled by a shutdown that is still running
+		default:
+		}
+	}
+	return requestContext{Context: c.Context(), requestCtx: c.RequestCtx()}
+}
+
+// requestContext is c.Context() with the values of the RequestCtx, such as
+// those of c.Locals, behind its own.
+type requestContext struct {
+	context.Context
+	requestCtx context.Context
+}
+
+func (r requestContext) Value(key any) any {
+	if value := r.Context.Value(key); value != nil {
+		return value
+	}
+	return r.requestCtx.Value(key)
 }

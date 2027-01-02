@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ai "github.com/Kludex/pydantic-ai-go/ai"
@@ -27,6 +28,7 @@ import (
 	"github.com/Kludex/pydantic-ai-go/ai/ui/agui"
 	"github.com/Kludex/pydantic-ai-go/ai/ui/vercel"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -340,6 +342,65 @@ func Test_MCP_CredentialsStayWithTheServer(t *testing.T) {
 			require.Empty(t, authorization, "the other origin got the credentials")
 		}
 	})
+}
+
+// brokenCalls fails the calls of a tool as a server does that went away after it listed them.
+type brokenCalls struct{}
+
+func (brokenCalls) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Header.Get("Mcp-Method") == "tools/call" {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 7), Port: 80}, Err: errors.New("refused")}
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// The error of a call without an answer names the URL of the server. The client must not read it,
+// neither from the handler nor from a model that repeats what it was told.
+func Test_MCP_ACallWithoutAnAnswerKeepsItsDetailsInTheLog(t *testing.T) {
+	// Not parallel: captureLog replaces the global log.
+	logs := captureLog(t)
+
+	agent := ai.NewAgent[struct{}, string](fakes.NewFunctionModel(func(
+		_ context.Context, messages []ai.ModelMessage, _ ai.ModelRequestParams,
+	) (*ai.ModelResponse, error) {
+		if last, _ := messages[len(messages)-1].(ai.ModelRequest); len(last.Parts) > 0 {
+			if retry, ok := last.Parts[0].(ai.RetryPromptPart); ok {
+				return textResponse("The tool said: " + retry.Content), nil
+			}
+		}
+		return &ai.ModelResponse{Parts: []ai.ResponsePart{
+			ai.ToolCallPart{ToolName: "ask", Args: json.RawMessage(`{"question":"Hello"}`), ToolCallID: "call-1"},
+		}}, nil
+	}))
+	// net/http prints the user of a URL, and a query as it is: with quotes, they are escaped.
+	server := mcpServe(t, mcpApp(MCP(ai.NewAgent[struct{}, string](answeringModel("ok")))))
+	agent.AddToolset(aimcp.NewHTTPToolset[struct{}](aimcp.HTTPToolsetConfig{
+		URL:    strings.Replace(server, "://", "://secret:secret@", 1) + `?a="b\c"&api_key=secret`,
+		Client: &http.Client{Transport: brokenCalls{}},
+	}))
+
+	handlers := map[string]struct {
+		body    string
+		handler fiber.Handler
+	}{
+		"AG-UI":  {aguiBody, AGUI(agent)},
+		"Vercel": {vercelBody, Vercel(agent)},
+		"Run":    {runBody, Run(agent)},
+		"MCP":    {callMessage, MCP(agent)},
+	}
+	for name, test := range handlers {
+		request := newRequest(fiber.MethodPost, "/", fiber.MIMEApplicationJSON, test.body)
+		for header, value := range callHeaders {
+			request.Header.Set(header, value)
+		}
+		_, body := send(t, newApp("/", test.handler), request)
+		require.Contains(t, body, "The tool said: MCP tool", name)
+		require.Contains(t, body, "[details in the server log]", name)
+		require.NotContains(t, body, "secret", name)
+		require.NotContains(t, body, "10.0.0.7", name)
+	}
+	require.Equal(t, len(handlers), strings.Count(logs.String(), "10.0.0.7"), "every error is logged")
+	require.NotContains(t, logs.String(), "secret")
 }
 
 func Test_MCP_ASessionThatAllRequestsShare(t *testing.T) {
@@ -926,6 +987,27 @@ func Test_MCPHandler_DepsAreThoseOfTheRequest(t *testing.T) {
 	}
 }
 
+// What Deps read from the request line points into it. The run sees the bytes that Deps saw, also
+// when the line is another spelling of the routed path.
+func Test_MCPHandler_DepsKeepTheRequestLine(t *testing.T) {
+	t.Parallel()
+
+	ended := make(chan string, 1)
+	app := newApp("/mcp", MCP(ai.NewAgent[string, string](answeringModel("ok")), MCPConfig[string]{
+		Deps:     func(c fiber.Ctx) (string, error) { return c.OriginalURL(), nil },
+		OnRunEnd: func(target string, _ *ai.RunInfo, _ error) { ended <- utils.CopyString(target) },
+	}))
+	for _, target := range []string{"/mcp?project=beta", "/x/../mcp?project=beta", "/%6dcp?project=beta"} {
+		request := newRequest(fiber.MethodPost, target, fiber.MIMEApplicationJSON, callMessage)
+		for name, value := range callHeaders {
+			request.Header.Set(name, value)
+		}
+		response, body := send(t, app, request)
+		require.Equal(t, fiber.StatusOK, response.StatusCode, body)
+		require.Equal(t, target, receive(t, ended, "OnRunEnd"))
+	}
+}
+
 func Test_MCPHandler_ToolsActOnBehalfOfTheUser(t *testing.T) {
 	t.Parallel()
 
@@ -1193,6 +1275,26 @@ func Test_MCPHandler_Timeout(t *testing.T) {
 	require.ErrorIs(t, receive(t, canceled, "the cancellation of the model call"), context.DeadlineExceeded)
 }
 
+// The SDK decodes the message after the handler checked the request, and that can take a while.
+func Test_MCPHandler_ARequestThatEndsWhileItsMessageIsDecodedStartsNoRun(t *testing.T) {
+	t.Parallel()
+
+	model, called := unreachableModel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(&gaveUpWhileSetUp{Context: context.Background()})
+		return c.Next()
+	})
+	app.Post("/mcp", MCP(ai.NewAgent[struct{}, string](model), MCPConfig[struct{}]{
+		OnRunEnd: func(struct{}, *ai.RunInfo, error) { t.Error("OnRunEnd was called without a run") },
+	}))
+
+	result := mcpAsk(t, mcpConnect(t, mcpServe(t, app), ""), "Hello")
+	require.True(t, result.IsError)
+	require.Equal(t, "Gateway Timeout", mcpResultText(t, result))
+	require.False(t, called.Load(), "the agent ran for a request that had ended")
+}
+
 // A client that went away is not noticed, so a run is bounded by default.
 func Test_MCPHandler_TimeoutDefaults(t *testing.T) {
 	t.Parallel()
@@ -1295,6 +1397,19 @@ func Test_MCPHandler_PanicsInCallbacksAreLogged(t *testing.T) {
 	require.False(t, result.IsError, "the answer does not depend on the accounting")
 	require.Equal(t, "ok", mcpResultText(t, result))
 	require.Contains(t, logs.String(), "panic in OnRunEnd: bug in OnRunEnd")
+}
+
+// The SDK runs on the goroutine of the request, where its panic would go on to the app.
+func Test_serveMCP_Panic(t *testing.T) {
+	// Not parallel: captureLog replaces the global log.
+	logs := captureLog(t)
+
+	response, body := post(t, mcpApp(func(c fiber.Ctx) error {
+		return serveMCP(c, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("bug in the SDK") }), nil)
+	}), "/mcp", "")
+	require.Equal(t, fiber.StatusInternalServerError, response.StatusCode)
+	require.Equal(t, "Internal Server Error", body)
+	require.Contains(t, logs.String(), "bug in the SDK")
 }
 
 type explosive struct{}
@@ -1461,6 +1576,29 @@ func Test_MCPHandler_SubscriptionsDoNotKeepRequestsOpen(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.GreaterOrEqual(t, strings.Count(strings.Join(methods, " "), "subscriptions/listen"), 2, "the requests reached the route")
+}
+
+// The SDK starts a goroutine for a subscription that ends with the context of the request, also
+// for one that it refuses.
+func Test_MCPHandler_ARefusedSubscriptionLeavesNoGoroutine(t *testing.T) {
+	t.Parallel()
+
+	handler := mcpApp(MCP(ai.NewAgent[struct{}, string](answeringModel("ok")))).Handler()
+	// synctest.Test fails the test when a goroutine of the bubble is still blocked at the end.
+	synctest.Test(t, func(t *testing.T) {
+		ctx := new(fasthttp.RequestCtx)
+		ctx.Request.Header.SetMethod(fiber.MethodPost)
+		ctx.Request.SetRequestURI("/mcp")
+		ctx.Request.Header.SetContentType(fiber.MIMEApplicationJSON)
+		ctx.Request.Header.Set("Accept", "application/json, text/event-stream")
+		ctx.Request.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+		ctx.Request.Header.Set("Mcp-Method", "subscriptions/listen")
+		ctx.Request.SetBodyString(`{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"_meta":{` +
+			`"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}`)
+		handler(ctx)
+		require.Equal(t, fiber.StatusBadRequest, ctx.Response.StatusCode(), "%s", ctx.Response.Body())
+		require.Contains(t, string(ctx.Response.Body()), "notifications")
+	})
 }
 
 func mcpCallAsync(session *mcpsdk.ClientSession, question string) <-chan mcpCallResult {
@@ -1901,6 +2039,12 @@ const (
 	discoverMessage = `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"c","version":"1"},"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}`
 	callMessage     = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"c","version":"1"},"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"name":"ask","arguments":{"question":"Hello"}}}`
 )
+
+// callHeaders are the headers that callMessage needs besides its content type.
+var callHeaders = map[string]string{
+	"Accept": "application/json, text/event-stream", "Mcp-Protocol-Version": "2026-07-28",
+	"Mcp-Method": "tools/call", "Mcp-Name": "ask",
+}
 
 func Benchmark_MCP(b *testing.B) {
 	app := fiber.New()

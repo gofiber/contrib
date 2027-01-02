@@ -106,9 +106,20 @@ app.Get("/ws/:id", event.New(func(kws *event.Websocket) {
 
 Listeners run in registration order, global before per-connection. Once one of
 them has ended the connection (for example with `Close`), the listeners after it
-are skipped; only `EventDisconnect`, `EventClose` and `EventError` always reach
-every listener. Messages, pings and pongs that arrive once `Close` or `CloseAll`
-has started are not delivered, even while the close frame waits on a slow peer.
+are skipped, also if the connection was lost before that `Close`; only
+`EventDisconnect`, `EventClose` and `EventError` always reach every listener.
+Messages, pings and pongs that arrive once `Close` or `CloseAll` has started are
+not delivered, even while the close frame waits on a slow peer.
+
+`EventDisconnect` comes last, so that it can undo what other listeners set up: it
+waits for the `New` callback and for listeners that are still running, for these at
+most 5 seconds. Only `Close` does not wait, as a listener may be what calls it; it
+fires `EventDisconnect` itself. A listener that can outlast the event, as it takes
+longer or another goroutine calls `Close`, should check `IsAlive` after it has set
+something up, and undo that if the connection has ended.
+
+Any listener may call `Close`. If another `Close` or `CloseAll` is under way, the
+connection ends at once, without waiting for the rest of its `EventClose` listeners.
 
 ## Sending messages
 
@@ -128,10 +139,15 @@ Use the method forms when you want delivery failures surfaced as `EventError`
 events; use the package forms for fire-and-forget fan-out. `Emit` enqueues the
 message on the connection's outbound queue, which a dedicated goroutine drains
 in order; if the queue is full it blocks until a slot frees up or the connection
-closes. The message is copied first, so the caller may reuse the slice, such as
+closes. A connection that leaves while `Broadcast` or `Fire` waits for such a queue is
+skipped. The message is copied first, so the caller may reuse the slice, such as
 `c.Body()`, once the call returns; `Broadcast` and `EmitToList` copy it once for all
 recipients. The queue is drained from before the `New` callback runs, so a callback
 may emit more than `SendQueueSize` messages, for instance to replay history.
+
+Text has to be valid UTF-8 (RFC 6455 section 8.1): a client that sends other text is
+disconnected with close code `1007`, and in text you send invalid bytes are replaced with
+U+FFFD, so use `BinaryMessage` for anything else.
 
 Until the `New` callback and the `EventConnect` listeners have returned, a new
 connection is not yet a member: `EmitTo`, `EmitToList`, `Broadcast` and `Fire`
@@ -140,6 +156,9 @@ meant for accepted clients. To send to it during that time use `kws.Emit` or the
 method forms on `kws` itself. A write that fails meanwhile ends the connection at
 once, but its `EventDisconnect` and `EventError` fire only after they have
 returned.
+
+Refuse a client with `kws.Close()` or, to choose the close code, by writing the
+close frame with `kws.Conn.WriteControl` and then closing `kws.Conn`.
 
 ## Configuration
 
@@ -164,7 +183,8 @@ counterpart.
 The legacy package-level vars (`PongTimeout`, `RetrySendTimeout`,
 `MaxSendRetry`, `SendQueueSize`, `ReadTimeout`) are still read once per
 connection at upgrade time for backwards compatibility, but mutating them
-after a connection is established has no effect on running goroutines.
+after a connection is established has no effect on running goroutines. Set
+them before the server accepts connections, as they are read without a lock.
 Prefer `NewWithConfig` for new code.
 
 ## Thread safety
@@ -183,7 +203,7 @@ and `event.CloseAll` together with a Fiber shutdown hook so clients receive a
 clean `1001 Going Away` close frame instead of an abrupt TCP reset:
 
 ```go
-app.Hooks().OnShutdown(func() error {
+app.Hooks().OnPreShutdown(func() error {
     ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
     defer cancel()
     event.Drain()
@@ -191,10 +211,14 @@ app.Hooks().OnShutdown(func() error {
 })
 ```
 
-`CloseAll` returns once every connection has been sent its close frame and marked
-disconnected; the connections' own goroutines then wind down by themselves. If
-`ctx` expires before that point, `CloseAll` force-closes the connections still in
-the pool and returns `ctx.Err()`.
+`CloseAll` returns once every connection has been sent its close frame and its
+`EventDisconnect` listeners are done; the connections' own goroutines then wind down
+by themselves. It gives the `New` callback and listeners that still run 5 seconds to
+return, so it takes that long when a listener calls it. If `ctx` expires before that
+point, `CloseAll` force-closes the connections still in the pool and returns
+`ctx.Err()` without waiting for listeners. An upgrade that was under way when
+`CloseAll` was called gets the same close frame once it completes, and its `New`
+callback does not run.
 
 The close frame is normalised before it goes on the wire. Only a `code` a
 conformant peer accepts on receive is forwarded — `1000-1003`, `1007-1013` and

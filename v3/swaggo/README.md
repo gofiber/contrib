@@ -28,7 +28,7 @@ We only support the latest two versions of Go. Visit [https://go.dev/doc/devel/r
 
 ### Signatures
 ```go
-var HandlerDefault = New()
+var HandlerDefault fiber.Handler
 func New(config ...Config) fiber.Handler
 ```
 
@@ -75,6 +75,8 @@ func main() {
 }
 ```
 
+`index.html` stays blank at a URL whose last segment contains a percent-escape, as its relative URLs could lead to other files there. A `Content-Security-Policy` has to allow its inline scripts.
+
 ### Behind a reverse proxy
 
 If the route itself contains characters a URL path has to escape, such as `[` or `|`, set `UnescapePath: true` in `fiber.Config`: the redirect and the spec URL escape them, and Fiber matches the escaped path only then.
@@ -90,7 +92,7 @@ app := fiber.New(fiber.Config{
 })
 ```
 
-Only a plain rooted path is accepted; any other value is ignored. The affected responses carry `Vary: X-Forwarded-Prefix`, and when the request carries the header, even one that is ignored, `private` is added to `Cache-Control`. Make sure the proxy replaces the header rather than appending to one the client sent.
+Only a plain rooted path is accepted; any other value is ignored. The affected responses carry `Vary: X-Forwarded-Prefix`, and when the request sends a value in that header, even one that is ignored, `private` is added to `Cache-Control`. Make sure the proxy replaces the header rather than appending to one the client sent.
 
 ### Config
 ```go
@@ -156,6 +158,8 @@ var ConfigDefault = Config{
     SyntaxHighlight: &SyntaxHighlightConfig{Activate: true, Theme: "agate"},
 }
 ```
+
+`New()` uses `ConfigDefault` as it is when it is called, `HandlerDefault` as it is when a request arrives. Change it only before the app starts.
 
 > Refer to `config.go` for a complete list of options and documentation strings.
 
