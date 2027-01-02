@@ -25,8 +25,9 @@ var (
 	// padding is put behind a path, as optional params at its end can be missing along with the slash in front.
 	padding = strings.Repeat("/", maxParams)
 	// plainPath matches a path that the router and every handler read as it is, apart from its letter case. A dot
-	// needs another byte of the name behind it, as a param could be a dot segment otherwise.
-	plainPath = regexp.MustCompile(`^(?:/|(?:/(?:\.?[\w~!$&'()*+,;=:@-])+)+)$`)
+	// needs another byte of the name behind it, as a param could be a dot segment otherwise. And a segment has to start
+	// with a letter or digit: ":from" ends in a slash if the route "/:from-:to" serves "/a/-b".
+	plainPath = regexp.MustCompile(`^(?:/|(?:/[a-zA-Z0-9](?:\.?[\w~!$&'()*+,;=:@-])*)+)$`)
 	// slashes turns what a handler may take for a slash into one.
 	slashes = strings.NewReplacer("%2F", "/", "%5C", "/", `\`, "/")
 	// rawDelims undoes url.PathEscape for the bytes a path may hold as they are.

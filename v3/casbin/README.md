@@ -116,7 +116,7 @@ func main() {
 
 So write path objects lower-case, without trailing slashes and without other escapes, such as `/r&d` and `/%c3%bcber`. A path is forbidden without asking the policy if such a separator leads to a `..` segment, if a param is `..` itself or if it has too many spellings. With `UnescapePath`, so is a path with a line feed, and a `?` also has to be allowed as `=` and as `@`, because `keyMatch5` stops reading there.
 
-If params are ids that can hold an escaped slash, such as `group%2Fapp`, and nothing uses them as file names, set `AllowAmbiguousSlashes`. A wildcard that starts or ends inside a segment, such as `/dl-*`, matches both `/dl-x` and `/dl-/x`, so a handler that uses it as a file name has to check the value itself.
+If params are ids that can hold an escaped slash, such as `group%2Fapp`, and nothing uses them as file names, set `AllowAmbiguousSlashes`. A wildcard or param that starts or ends inside a segment can hold a slash there: `/dl-*` matches both `/dl-x` and `/dl-/x`. So a handler that uses it as a file name has to check the value itself.
 
 Unless `DisableHeadAutoRegister` is set, the router answers `HEAD` with the handlers of `GET` routes, so a `HEAD` request needs `GET` allowed as well, even on a route with its own `HEAD` handler. Subjects that only send `HEAD`, such as health checks, need the `GET` rule too, or set `DisableHeadAutoRegister`.
 
