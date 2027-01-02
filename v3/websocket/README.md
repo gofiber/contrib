@@ -171,10 +171,15 @@ push-only handlers are unaffected, and frames are never reordered. With 5-byte f
 
 To own the connection the upgrade runs through the library's `net/http` `Upgrader` on a
 fasthttp-backed hijack. fasthttp still sends the 101, so middleware running after `c.Next()`
-sees the status and headers and can add its own, and `Sec-WebSocket-Key` is validated as
-RFC 6455 requires. `c.NetConn()` returns the middleware's connection; its `UnsafeConn()`
-is the socket underneath. `Close` sends what is pending, waiting at most 100 ms for a peer
-that is not reading, and interrupts a write stalled on that peer.
+sees the status and headers and can add its own. If it replaces the status, the client is
+refused: the handler does not run, and the connection is closed after the response.
+`Sec-WebSocket-Key` is validated as RFC 6455 requires. `c.NetConn()` returns the middleware's
+connection; its `UnsafeConn()` is the socket underneath. `Close` sends what is pending,
+waiting at most 100 ms for a peer that is not reading, and interrupts a write stalled on
+that peer. Reads fail after it, also for messages that had already arrived.
+
+A read error is final, so leave the read loop on any error but a JSON decode error: a loop
+that goes on ends in a panic, as with the library.
 
 ## Note with cache middleware
 
@@ -203,11 +208,15 @@ own `RecoverHandler` — it receives the `*websocket.Conn` and calls `recover()`
 itself, so it can write whatever the application considers safe.
 
 Once the recover handler returns, the connection is closed: a handler that panicked
-cannot be assumed to still own it, and nothing else closes a hijacked connection.
+cannot be assumed to still own it.
 
 A handler that returns normally leaves the socket open, so it may hand the
-connection to another goroutine before returning and keep writing after. The
-`*websocket.Conn` it receives is allocated for that upgrade alone and never reused,
+connection to another goroutine before returning and keep writing after. Whoever
+holds the `*websocket.Conn` last closes it: one that is only dropped stays open until
+the garbage collector finds it. Once a read or write has failed on the connection, other
+than by a deadline, no `Close` is needed: it closes when the handler has returned. After a
+close frame of your own, do call `Close`: later writes only return `ErrCloseSent`. The
+`*websocket.Conn` is allocated for that upgrade alone and never reused,
 so `Locals`, `Params`, `Query`, `Cookies`, `Headers` and `IP` keep answering with
 that connection's own data for as long as anything holds it. Locals keys and values of
 a string or byte-slice kind, named types such as `json.RawMessage` included, are copied
@@ -215,9 +224,13 @@ at the upgrade, once per connection, so share a large one through a pointer. Oth
 are kept as stored, so request strings such a value holds must be copied first (or
 taken from Fiber's getters with `Immutable` set), and objects middleware recycles
 after `c.Next()`, such as the session from `session.FromContext`, must not be passed
-through `Locals`: the connection outlives the request. A name the request repeats
-resolves to the occurrence `c.Query`, `c.Cookies` and `c.Get` return, so the handler
-sees the value middleware in front of the upgrade checked.
+through `Locals`: the connection outlives the request.
+
+`Params`, `Query`, `Cookies` and `Headers` answer as `c.Params`, `c.Query`, `c.Cookies`
+and `c.Get` do, so the handler sees the value middleware in front of the upgrade checked.
+`Headers("Cookie")` is the first `Cookie` line as sent, or all of them in one if something
+in front of the upgrade has read a cookie, while `Cookies` always reads all of them: hand a
+value over through `Locals` rather than check it with one and use the other.
 
 ```go
 app := fiber.New()
