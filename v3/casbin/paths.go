@@ -27,6 +27,8 @@ var (
 	// plainPath matches a path that the router and every handler read as it is, apart from its letter case. A dot
 	// needs another byte of the name behind it, as a param could be a dot segment otherwise.
 	plainPath = regexp.MustCompile(`^(?:/|(?:/(?:\.?[\w~!$&'()*+,;=:@-])+)+)$`)
+	// escaped matches what stands for itself in the path of a route, as the colon in `/v1\:run` does.
+	escaped = regexp.MustCompile(`\\.`)
 	// slashes turns what a handler may take for a slash into one.
 	slashes = strings.NewReplacer("%2F", "/", "%5C", "/", `\`, "/")
 	// rawDelims undoes url.PathEscape for the bytes a path may hold as they are.
@@ -147,14 +149,18 @@ func servesHost(route *fiber.Route, host string) bool {
 }
 
 // routePattern returns the path of the route as the router compares it, cut in front of every param. The parts behind
-// the first one begin with ":" for a param or "+" for a wildcard.
+// the first one begin with ":" for a param, "~" for one that may be optional or "+" for a wildcard.
 func routePattern(route *fiber.Route) ([]string, error) {
-	params := make(fiber.Map, len(route.Params))
+	params, rest := make(fiber.Map, len(route.Params)), escaped.ReplaceAllString(route.Path, "")
 	for _, param := range route.Params {
-		params[param] = "\x00:"
+		kind := "\x00:"
 		if strings.IndexAny(param, "*+") == 0 {
-			params[param] = "\x00+"
+			kind = "\x00+"
+		} else if _, rest, _ = strings.Cut(rest, ":"+param); strings.HasPrefix(rest, "?") ||
+			strings.HasPrefix(rest, "<") && strings.Contains(rest, ">?") || params[param] == "\x00~" {
+			kind = "\x00~"
 		}
+		params[param] = kind
 	}
 	link, err := route.URL(params)
 	return strings.Split(utils.TrimRight(link, '/'), "%00"), err
@@ -266,25 +272,32 @@ func paramLengths(pattern []string, path string) []int {
 	text := cmp.Or(utils.TrimRight(next, '/'), next) // what the router looks for
 	switch {
 	case wildcard && next != "":
-		length := find(text)
-		if count := strings.Count(path, text); count > 1 {
-			// From the right, as often as the rest of the pattern has the text.
-			length = len(path)
-			for range min(count, strings.Count(strings.Join(pattern, ""), text)) {
-				length = strings.LastIndex(path[:length], text)
+		lengths := []int{max(strings.LastIndex(path, next), 0)} // in a prefix, where the text ends a segment
+		for _, path := range []string{path, utils.TrimRight(path, '/')} {
+			length, count := find(text), strings.Count(path, text)
+			if count > 1 {
+				// From the right, as often as the rest of the pattern has the text.
+				length = len(path)
+				for range min(count, strings.Count(strings.Join(pattern, ""), text)) {
+					length = strings.LastIndex(path[:length], text)
+				}
 			}
+			lengths = appendNew(lengths, length)
 		}
-		// In a prefix it ends where the text ends a segment.
-		return appendNew([]int{length}, max(strings.LastIndex(path, next), 0))
+		return lengths
 	case wildcard:
 		return []int{len(path)}
-	case inFront && pattern[1][0] == ':':
-		// One byte, or none if it is optional and the rest does not match otherwise.
-		return appendNew([]int{min(len(path), 1)}, 0)
-	case inFront && next == "":
-		return []int{0}
 	case inFront:
-		return appendNew([]int{find(text)}, 0)
+		length := 0
+		if pattern[1][0] != '+' {
+			length = min(len(path), 1)
+		} else if next != "" {
+			length = find(text)
+		}
+		if pattern[0] == "~" {
+			return appendNew([]int{length}, 0) // left out if the rest does not match otherwise
+		}
+		return []int{length}
 	case next == "" || next[0] == '/':
 		return []int{find("/")}
 	default:
