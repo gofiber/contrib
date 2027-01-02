@@ -50,7 +50,7 @@ go get -u github.com/gofiber/contrib/v3/i18n
 | DefaultLanguage  | `language.Tag`                                    | Used when no accepted language matches, and for messages the matched language does not have.                                       | `language.English`                                                             |
 | Loader           | `Loader`                                          | The implementation of the Loader interface, which defines how to read the file. We provide both os.ReadFile and embed.FS.ReadFile. | `LoaderFunc(os.ReadFile)`                                                      |
 | UnmarshalFunc    | `i18n.UnmarshalFunc`                              | The function used for decoding template files.                                                                                     | `yaml.Unmarshal`                                                               |
-| LangHandler      | `func(ctx fiber.Ctx, defaultLang string) string` | Used to get the kind of language handled by fiber.Ctx and defaultLang.                                                            | Retrieved from the request header `Accept-Language` or query parameter `lang`. |
+| LangHandler      | `func(ctx fiber.Ctx, defaultLang string) string` | Used to get the kind of language handled by fiber.Ctx and defaultLang. Of a list, only the first 32 languages count.              | Retrieved from the request header `Accept-Language` or query parameter `lang`. |
 
 ## Example
 
