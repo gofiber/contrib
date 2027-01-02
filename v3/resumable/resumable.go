@@ -92,7 +92,7 @@ func newMiddleware(config Config, tus handler.Config) fiber.Handler {
 		if isDownload(c) || (cfg.Next != nil && cfg.Next(c)) {
 			return c.Next()
 		}
-		if !c.App().Server().StreamRequestBody {
+		if !c.App().Config().StreamRequestBody {
 			return errNotStreaming
 		}
 		// Fiber also runs middleware for a request that the server has refused, with the status set.
