@@ -3,6 +3,7 @@ package opa
 import (
 	"bytes"
 	"cmp"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http/httptest"
@@ -1091,4 +1092,46 @@ func TestOpaInputOutlivesTheRequest(t *testing.T) {
 			"headers": {"X-User": "alice"}
 		}`, input.String())
 	}
+}
+
+func TestOpaCyclicInputIsAnError(t *testing.T) {
+	cyclicMap := map[string]any{}
+	cyclicMap["self"] = cyclicMap
+	cyclicSlice := []any{nil}
+	cyclicSlice[0] = cyclicSlice
+
+	for name, value := range map[string]any{"map": cyclicMap, "slice": cyclicSlice} {
+		t.Run(name, func(t *testing.T) {
+			app := fiber.New()
+			app.Use(New(Config{
+				RegoQuery:  "data.example.authz.allow",
+				RegoPolicy: strings.NewReader("package example.authz\n\ndefault allow := true\n"),
+				InputCreationMethod: func(fiber.Ctx) (map[string]any, error) {
+					return map[string]any{"value": value}, nil
+				},
+			}))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+			resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/", nil), fiber.TestConfig{Timeout: 0})
+			assert.NoError(t, err)
+			assert.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+		})
+	}
+}
+
+func TestCopyInputSharesNoMemory(t *testing.T) {
+	buf := []byte("key name 12")
+	view := utils.UnsafeString(buf)
+	input, err := copyInput(map[string]any{
+		view[:3]: []any{view[4:8], json.Number(view[9:])},
+		"list":   []string{view[4:8]},
+	})
+	assert.NoError(t, err)
+	for i := range buf {
+		buf[i] = '#'
+	}
+	assert.Equal(t, map[string]any{
+		"key":  []any{"name", json.Number("12")},
+		"list": []any{"name"},
+	}, input)
 }
