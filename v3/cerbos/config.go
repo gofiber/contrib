@@ -8,7 +8,8 @@ import (
 )
 
 // Client is the part of a Cerbos client the middleware needs.
-// *cerbos.GRPCClient implements it.
+// *cerbos.GRPCClient implements it. An implementation that keeps strings from
+// its arguments has to copy them, because they may view request buffers.
 type Client interface {
 	IsAllowed(ctx context.Context, principal *cerbos.Principal, resource *cerbos.Resource, action string) (bool, error)
 }
