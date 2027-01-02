@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	fibercache "github.com/gofiber/fiber/v3/middleware/cache"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -2054,6 +2056,83 @@ func TestErrorHandlerFailureFallsBackTo500(t *testing.T) {
 	}
 }
 
+// TestRestartedRouting covers c.RestartRouting. The pass under way records the request, and the
+// restarted chain's error goes to the caller, or a cache in between would store the error page.
+func TestRestartedRouting(t *testing.T) {
+	const teapot, forbidden = `",status_code="418"} 1`, `path="/error",status_code="403"} 1`
+	for target, tc := range map[string]struct {
+		handled  int // calls of the error handler, which restarts routing to /error
+		recorded []string
+	}{
+		"/teapot":   {1, []string{`path="/teapot` + teapot}},
+		"/redirect": {1, []string{`path="/teapot` + teapot}},
+		"/skipped":  {1, nil},
+		"/next":     {1, nil},
+		"/missing":  {2, []string{forbidden}}, // not recorded before the restart
+		"/panics":   {2, []string{forbidden}}, // nor is this one
+		"/in-front": {2, []string{`path="/in-front` + teapot, forbidden}},
+		// No restart: an app run by hand, which shares the handler and has routes of its own.
+		"/inner": {1, []string{`path="/inner` + teapot, `path="/:page` + teapot}},
+	} {
+		t.Run(target, func(t *testing.T) {
+			handled := 0
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				if handled++; handled < 10 { // without a limit, a failure would overflow the stack
+					c.Path("/error")
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			handler := New(Config{
+				SkipURIs: []string{"/skipped"},
+				Next:     func(c fiber.Ctx) bool { return c.Path() == "/next" },
+			})
+			app.Use(recoverer.New(), func(c fiber.Ctx) error {
+				restarts := c.Path() == "/in-front"
+				if err := c.Next(); err != nil || !restarts {
+					return err
+				}
+				c.Path("/error")
+				return c.RestartRouting()
+			}, handler)
+			fails := func(fiber.Ctx) error { return fiber.ErrTeapot }
+			for _, path := range []string{"/teapot", "/skipped", "/next", "/in-front"} {
+				app.Get(path, fails)
+			}
+			app.Get("/error", func(fiber.Ctx) error { return fiber.ErrForbidden })
+			app.Get("/panics", func(fiber.Ctx) error { panic("boom") })
+			app.Get("/redirect", func(c fiber.Ctx) error {
+				c.Path("/teapot")
+				err := c.RestartRouting()
+				if err == nil {
+					t.Error("expected the restarted chain's error")
+				}
+				return err
+			})
+			inner := fiber.New(app.Config())
+			inner.Use(handler)
+			inner.Get("/:page", fails)
+			app.Get("/inner", func(c fiber.Ctx) error {
+				inner.Handler()(c.RequestCtx())
+				return nil
+			})
+
+			get(t, app, target)
+			if handled != tc.handled {
+				t.Fatalf("expected %d calls of the error handler, got %d", tc.handled, handled)
+			}
+			metrics := getMetrics(t, app, "")
+			recorded := strings.Count(metrics, "\nhttp_requests_total{") == len(tc.recorded)
+			for _, want := range tc.recorded {
+				recorded = recorded && strings.Contains(metrics, `http_requests_total{method="GET",`+want)
+			}
+			if !recorded {
+				t.Fatalf("expected only %q, got %q", tc.recorded, metrics)
+			}
+		})
+	}
+}
+
 // TestUnknownResponseSizeIsNotObserved covers a streamed response of unannounced
 // length. Observing zero would leave a file-serving or SSE app reporting a median
 // response size of nothing, so it is left out while the request still counts.
@@ -2262,6 +2341,23 @@ func TestNewWithoutConfigHonorsConfigDefault(t *testing.T) {
 	}
 	if resp.StatusCode != fiber.StatusForbidden {
 		t.Fatalf("expected ConfigDefault.Next to pass the scrape downstream, got status %d", resp.StatusCode)
+	}
+}
+
+// TestNextFromConfigDefault covers a Config that leaves Next unset: it takes the metrics
+// path from ConfigDefault, and so has to take the Next set for it.
+func TestNextFromConfigDefault(t *testing.T) {
+	original := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = original })
+	ConfigDefault.Next = func(fiber.Ctx) bool { return true }
+
+	app := newAppWithMiddleware(Config{ServiceName: "billing"}, "")
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/metrics", nil), noTimeoutConfig)
+	if err != nil {
+		t.Fatalf("unexpected request error: %v", err)
+	}
+	if resp.StatusCode != fiber.StatusNotFound {
+		t.Fatalf("expected ConfigDefault.Next to skip the middleware, got status %d", resp.StatusCode)
 	}
 }
 
@@ -2900,22 +2996,26 @@ func TestUnmatchedRouteLabelIsTakenAsGiven(t *testing.T) {
 	}
 }
 
-// TestMetricsPathIgnoresTrailingSlash covers both sides of the documented
-// tolerance: a request with a trailing slash, and a configured path carrying one.
-func TestMetricsPathIgnoresTrailingSlash(t *testing.T) {
-	t.Run("request", func(t *testing.T) {
-		app := newAppWithMiddleware(Config{}, "")
-		if body := getMetrics(t, app, "/metrics/"); !strings.Contains(body, "go_goroutines") {
-			t.Fatalf("expected /metrics/ to be served, got %q", body)
-		}
-	})
+// TestMetricsPathHasOneSpelling covers a Next that compares c.Path() with MetricsPath: the
+// page must not be served under a path such a gate does not know.
+func TestMetricsPathHasOneSpelling(t *testing.T) {
+	for _, metricsPath := range []string{"/metrics", "/metrics/"} {
+		app := fiber.New(fiber.Config{UnescapePath: true})
+		app.Use(New(Config{MetricsPath: metricsPath, Next: func(c fiber.Ctx) bool {
+			return c.Path() == metricsPath && c.Query("token") == ""
+		}}))
+		_ = getMetrics(t, app, metricsPath+"?token=monitoring")
 
-	t.Run("config", func(t *testing.T) {
-		app := newAppWithMiddleware(Config{MetricsPath: "/telemetry/"}, "")
-		if body := getMetrics(t, app, "/telemetry"); !strings.Contains(body, "go_goroutines") {
-			t.Fatalf("expected /telemetry to be served, got %q", body)
+		for _, target := range []string{"/metrics", "/metrics/", "/metrics/.", "/metrics/x/..", "/metrics%2F"} {
+			resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, target, nil), noTimeoutConfig)
+			if err != nil {
+				t.Fatalf("unexpected request error: %v", err)
+			}
+			if resp.StatusCode != fiber.StatusNotFound {
+				t.Errorf("MetricsPath %s: expected no page for %s without the token, got %d", metricsPath, target, resp.StatusCode)
+			}
 		}
-	})
+	}
 }
 
 // TestDisableExemplarsSkipsContextRead covers the opt-out for applications with
@@ -3923,6 +4023,57 @@ func TestChunkedFormIsLeftToTheHandler(t *testing.T) {
 	}
 }
 
+// TestFormIsLeftAlone covers forms that sizing must not touch. Parsed here, one still in the
+// body would get past the handler's own limit, and Body() would write one that is parsed back
+// into memory with its files.
+func TestFormIsLeftAlone(t *testing.T) {
+	const partSize = 1 << 20
+	for name, tc := range map[string]struct {
+		mediaType, boundary string
+		stream              bool // middleware in front reads the form off it
+	}{
+		"left in the body":   {"multipart/form-data", "a*b", false},
+		"parsed by fasthttp": {"Multipart/Form-Data", "b", false},
+		"parsed in front":    {"multipart/form-data", "b", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			app := fiber.New(fiber.Config{StreamRequestBody: tc.stream})
+			app.Use(func(c fiber.Ctx) error {
+				if tc.stream {
+					_ = c.FormValue("token")
+				}
+				runtime.ReadMemStats(&before)
+				defer runtime.ReadMemStats(&after)
+				return c.Next()
+			}, New(Config{}))
+			app.Post("/upload", func(c fiber.Ctx) error {
+				_, err := c.Request().MultipartFormWithLimit(1024)
+				if limited := errors.Is(err, fasthttp.ErrBodyTooLarge); limited == tc.stream {
+					t.Errorf("expected only a form read in front to pass the handler's limit, got %v", err)
+				}
+				return nil
+			})
+
+			form := "--" + tc.boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n" +
+				strings.Repeat("u", partSize) + "\r\n--" + tc.boundary + "\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\n" +
+				strings.Repeat("u", partSize) + "\r\n--" + tc.boundary + "--\r\n"
+			req := httptest.NewRequest(fiber.MethodPost, "/upload", strings.NewReader(form))
+			req.Header.Set(fiber.HeaderContentType, tc.mediaType+"; boundary="+tc.boundary)
+			if _, err := app.Test(req, noTimeoutConfig); err != nil {
+				t.Fatalf("unexpected request error: %v", err)
+			}
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= partSize {
+				t.Fatalf("expected the form not to be copied, got %d bytes allocated", allocated)
+			}
+			series := `http_request_size_bytes_sum{method="POST",path="/upload",status_code="200"}`
+			if size := gaugeValue(t, getMetrics(t, app, ""), series); size != float64(len(form)) {
+				t.Fatalf("expected a size of %d bytes, got %v", len(form), size)
+			}
+		})
+	}
+}
+
 // TestUnsampledTraceProducesNoExemplar pins that an exemplar points somewhere.
 // Under head-based sampling every request has a valid trace ID, and one exemplar
 // per bucket is overwritten, so unsampled traces would evict the useful links.
@@ -4101,6 +4252,53 @@ func TestStreamedFormOverLimitIsNotRecorded(t *testing.T) {
 	metrics := getMetrics(t, app, "")
 	if strings.Contains(metrics, `http_request_size_bytes_sum{method="POST"`) {
 		t.Fatalf("expected no size for a form over BodyLimit, got %q", metrics)
+	}
+}
+
+// TestUnsentBodyIsNotRecorded covers clients that announce more than they send, where the
+// request no longer tells once the chain has returned: its context was abandoned, or its
+// stream closed, which leaves what fasthttp had read ahead.
+func TestUnsentBodyIsNotRecorded(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	events := sse.New(sse.Config{Handler: func(fiber.Ctx, *sse.Stream) error { return nil }})
+	late := timeout.New(func(fiber.Ctx) error {
+		<-release
+		return nil
+	}, timeout.Config{Timeout: 10 * time.Millisecond})
+	closeStream := func(c fiber.Ctx) error {
+		if c.Method() == fiber.MethodPost && !c.Request().IsBodyStream() {
+			t.Error("expected the stream to be left to the handler")
+		}
+		_ = c.Request().CloseBodyStream()
+		return c.Next()
+	}
+	pass := func(c fiber.Ctx) error { return c.Next() }
+	stream, form := fiber.Config{StreamRequestBody: true}, "multipart/form-data; boundary=b"
+
+	for name, tc := range map[string]struct {
+		config         fiber.Config
+		contentType    string
+		front, handler fiber.Handler
+	}{
+		"event stream":                 {stream, "", pass, events},
+		"timed out":                    {stream, "", pass, late},
+		"rejected over BodyLimit":      {fiber.Config{BodyLimit: 1024}, "", pass, events},
+		"stream closed by the handler": {stream, form, pass, closeStream},
+		"stream closed in front":       {stream, form, closeStream, pass},
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := fiber.New(tc.config)
+			app.Use(tc.front, New(Config{TrackUnmatchedRequests: true}), tc.handler)
+			dialRaw(t, app)("POST / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n" +
+				"Content-Type: " + tc.contentType + "\r\nContent-Length: 1000000\r\n\r\n" + strings.Repeat("x", 8192))
+
+			metrics := getMetrics(t, app, "")
+			if !strings.Contains(metrics, `http_requests_total{method="POST"`) ||
+				strings.Contains(metrics, `http_request_size_bytes_sum{method="POST"`) {
+				t.Fatalf("expected the request to be counted without a size, got %q", metrics)
+			}
+		})
 	}
 }
 
@@ -4731,6 +4929,82 @@ func TestFiberTimeoutLeavesTheRequestToItsHandler(t *testing.T) {
 	}
 	if !strings.Contains(metrics, `http_request_size_bytes_sum{method="GET",path="/slow",status_code="503"} 5`) {
 		t.Fatalf("expected the timed-out request's announced length as its size, got %q", metrics)
+	}
+}
+
+// TestTimedOutRequestIsLeftToItsHandler covers a handler that is still using its request:
+// even a header lookup writes to it. In an app run by hand, timeout.New abandons only the
+// Ctx of that app.
+func TestTimedOutRequestIsLeftToItsHandler(t *testing.T) {
+	for name, tc := range map[string]struct {
+		target  string                // "/fails" gets to the handler by a restart of the error handler
+		returns func(err error) error // which may return another error than that chain
+		byHand  bool
+	}{
+		"same app":                     {target: "/slow"},
+		"restarted chain":              {target: "/fails"},
+		"restarted chain, error kept":  {target: "/fails", returns: func(error) error { return nil }},
+		"restarted chain, other error": {target: "/fails", returns: func(error) error { return fiber.ErrNotFound }},
+		"app run by hand":              {target: "/slow", byHand: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newMiddleware(Config{DynamicLabels: map[string]func(fiber.Ctx) string{
+				"tenant": func(fiber.Ctx) string { return "called" },
+			}})
+			var status int
+			var mark any
+			answered, done := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(answered) })
+			t.Cleanup(release) // also if the request fails
+			handler := timeout.New(func(c fiber.Ctx) error {
+				defer close(done)
+				c.Status(fiber.StatusOK)
+				<-answered
+				status, mark = c.Response().StatusCode(), c.Locals(handlingErrorKey{m})
+				return nil
+			}, timeout.Config{Timeout: 10 * time.Millisecond})
+			if tc.byHand {
+				inner := fiber.New()
+				inner.Get("/slow", handler)
+				handler = func(c fiber.Ctx) error {
+					inner.Handler()(c.RequestCtx())
+					return nil
+				}
+			}
+
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+				c.Path("/slow")
+				err := c.RestartRouting()
+				if tc.returns != nil {
+					return tc.returns(err)
+				}
+				return err
+			}})
+			var returned *fiber.Error
+			var abandoned bool
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				errors.As(err, &returned)
+				abandoned = c.IsAbandoned()
+				return err
+			}, m.handle)
+			app.Get("/slow", handler)
+			app.Get("/fails", func(fiber.Ctx) error { return fiber.ErrTeapot })
+
+			get(t, app, tc.target)
+			release()
+			<-done
+			if returned == nil || returned.Code != fiber.StatusServiceUnavailable || !abandoned {
+				t.Fatalf("expected middleware in front to see the timeout, got error %v, abandoned %v", returned, abandoned)
+			}
+			if status != fiber.StatusOK || mark == nil {
+				t.Fatalf("expected the request not to be written to, got status %d and mark %v", status, mark)
+			}
+			want := `http_requests_total{method="GET",path="` + tc.target + `",status_code="503",tenant=""} 1`
+			if metrics := getMetrics(t, app, ""); !strings.Contains(metrics, want) {
+				t.Fatalf("expected %s, got %q", want, metrics)
+			}
+		})
 	}
 }
 
@@ -5403,6 +5677,59 @@ func TestDurationWithoutFasthttpTimestampReadsTheClock(t *testing.T) {
 	}
 	if seconds := histogram.GetSampleSum(); seconds < 0 || seconds > 1 {
 		t.Fatalf("expected a duration measured from the middleware's own clock read, got %vs", seconds)
+	}
+}
+
+// TestRejectedRequestIsLeftToFiber covers requests fasthttp refuses to read. Fiber runs the
+// Use chain for them, keeps the headers set there for its own answer, and then runs the
+// error handler, once, for the rejection.
+func TestRejectedRequestIsLeftToFiber(t *testing.T) {
+	tooLarge := fiber.ErrRequestEntityTooLarge
+	for name, tc := range map[string]struct {
+		target           string
+		transferEncoding []string
+		answer           int // of the Use chain, 0 for an error
+		rejection        *fiber.Error
+	}{
+		"chain fails":   {"/", nil, 0, tooLarge},
+		"chain answers": {"/", []string{"chunked"}, fiber.StatusServiceUnavailable, tooLarge},
+		"scrape":        {"/metrics", nil, fiber.StatusOK, tooLarge},
+		"not recorded":  {"/", []string{"gzip", "chunked"}, fiber.StatusNotFound, fiber.ErrNotImplemented},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var handled []error
+			var cacheControl string
+			app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+				cacheControl += c.GetRespHeader(fiber.HeaderCacheControl)
+				if handled = append(handled, err); len(handled) < 10 {
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(New(Config{TrackUnmatchedRequests: true}), func(c fiber.Ctx) error {
+				if tc.answer == 0 {
+					return fiber.ErrForbidden
+				}
+				return c.SendStatus(tc.answer)
+			})
+
+			req := httptest.NewRequest(fiber.MethodPost, tc.target, strings.NewReader("too large"))
+			req.TransferEncoding = tc.transferEncoding
+			_, _ = app.Test(req, noTimeoutConfig) // reports the read error instead of a response
+			if !slices.Equal(handled, []error{tc.rejection}) || cacheControl != "" {
+				t.Fatalf("expected Fiber to answer %v, got %v handled, Cache-Control %q", tc.rejection, handled, cacheControl)
+			}
+
+			metrics, want := getMetrics(t, app, ""), 0
+			if tc.rejection == tooLarge {
+				want = 1
+			}
+			if strings.Count(metrics, "\nhttp_requests_total{") != want ||
+				strings.Count(metrics, `http_requests_total{method="POST",path="/__unmatched__",status_code="413"} 1`) != want ||
+				strings.Contains(metrics, "_size_bytes_count{") {
+				t.Fatalf("expected %d rejections recorded, without sizes, got %q", want, metrics)
+			}
+		})
 	}
 }
 

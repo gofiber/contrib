@@ -3,7 +3,7 @@
 package prometheus
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"hash/maphash"
@@ -28,6 +28,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/common/model"
+	"github.com/valyala/fasthttp"
 
 	"go.opentelemetry.io/otel/trace"
 )
@@ -323,7 +324,7 @@ func newMiddleware(config ...Config) *middleware {
 	}
 	m := &middleware{
 		next:              cfg.Next,
-		metricsPath:       normalizePath(cfg.MetricsPath),
+		metricsPath:       cfg.MetricsPath,
 		unmatchedLabel:    normalizePath(cfg.UnmatchedRouteLabel),
 		skipURIs:          make(map[string]struct{}, len(cfg.SkipURIs)),
 		skipStatusCodes:   make(map[int]struct{}, len(cfg.SkipStatusCodes)),
@@ -817,10 +818,14 @@ func differentSource(a, b reflect.Value) bool {
 // the requested path.
 func (m *middleware) handle(ctx fiber.Ctx) error {
 	if m.next != nil && m.skipRequested(ctx) {
+		// Marked as well, so that a restart of routing does not bring the request back.
+		ctx.RequestCtx().SetUserValue(handlingErrorKey{m}, handlingErrorFor{ctx.App()})
 		return ctx.Next()
 	}
 
-	if normalizePath(ctx.Path()) == m.metricsPath {
+	// No route guarding the page ran for a refused request, and the headers set for the page
+	// would be sent with Fiber's answer to the refusal.
+	if ctx.Path() == m.metricsPath && refusalStatus(ctx) == 0 {
 		return m.serveMetrics(ctx)
 	}
 
@@ -861,9 +866,36 @@ func (m *middleware) serveMetrics(ctx fiber.Ctx) error {
 	return m.metricsHandler(ctx)
 }
 
+// handlingErrorKey is the key of the user value that marks a request while m records it and is
+// the one to handle its error.
+type handlingErrorKey struct{ m *middleware }
+
+// handlingErrorFor is the value of that mark, the app m does this for: an app that a handler runs
+// on ctx.RequestCtx() may share m, and matches a route of its own. It wraps the app because
+// fasthttp closes a user value that has a Close method.
+type handlingErrorFor struct{ app *fiber.App }
+
 // instrument wraps the downstream handler, recording duration, request/response
 // sizes, in-flight counts, and status code metrics for the matched route.
 func (m *middleware) instrument(ctx fiber.Ctx) error {
+	// Routing was restarted. The pass under way records the request, and the error of this
+	// chain goes to whoever restarted it.
+	request, mark := ctx.RequestCtx(), handlingErrorFor{ctx.App()}
+	outer := request.UserValue(handlingErrorKey{m})
+	if outer == mark {
+		return ctx.Next()
+	}
+	request.SetUserValue(handlingErrorKey{m}, mark)
+	refusal, excluded := refusalStatus(ctx), false
+	defer func() { // the chain may panic
+		// The mark stays on a request SkipURIs excludes, or a restart would bring it back, on a
+		// refused one, as Fiber runs the error handler next and that may restart routing, and on
+		// one that timed out, whose handler may still be using the user values.
+		if !excluded && refusal == 0 && timedOutResponse(ctx) == nil {
+			request.SetUserValue(handlingErrorKey{m}, outer)
+		}
+	}()
+
 	method := ctx.Method()
 
 	if m.requestInFlight != nil {
@@ -890,19 +922,16 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 		}
 	}
 
-	// Before the chain: a handler that drops the parsed form (RemoveMultipartFormFiles)
-	// leaves it looking like one fasthttp rejected unread.
-	preParsedForm, formArrived := false, true
-	if m.requestSize != nil {
-		req := ctx.Request()
-		preParsedForm = bytes.HasPrefix(req.Header.ContentType(), multipartFormPrefix)
-		// Only what fasthttp pre-parses: a stream would be drained, a chunked form parsed here.
-		if preParsedForm && !req.IsBodyStream() && req.Header.ContentLength() > 0 {
-			formArrived = formReceived(ctx)
-		}
+	// Before the chain: a handler may close the stream or drop the parsed form, and one
+	// that timed out goes on using the request after the chain has returned. A refused
+	// request was not read to its end.
+	var received float64
+	var receivedKnown bool
+	if m.requestSize != nil && refusal == 0 {
+		received, receivedKnown = receivedBodySize(ctx)
 	}
 
-	chainErr := ctx.Next()
+	err := ctx.Next()
 
 	// Read here, not at the observation below: everything between is this middleware's
 	// own bookkeeping, and charging it to the request would put instrumentation
@@ -913,10 +942,14 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	}
 
 	routePath, matched, ok := m.pathLabel(ctx)
-	if !ok {
+	if !ok || refusal >= fiber.StatusInternalServerError {
 		// Nothing will be recorded, so there is no status code to buy by taking over the
 		// error handler - and the two paths above that also stand aside return it too.
-		return chainErr
+		// A refusal with a 5xx (the peer reset the connection, an unsupported transfer
+		// coding) tells nothing about the service. A request without a route is not
+		// excluded: a restart may find it one.
+		excluded = matched
+		return err
 	}
 	if !matched {
 		chainTime -= upstream
@@ -925,12 +958,20 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	// Fiber runs the application error handler only after the chain unwinds, so the
 	// response is still empty here. Running it now - as Fiber's logger does - makes
 	// the status and size below the ones the client sees; its cost is the client's.
-	if chainErr != nil {
+	// For a refusal Fiber runs it, and the headers a run here set would go out with that answer.
+	if err != nil && refusal == 0 && timedOutResponse(ctx) == nil {
 		var errorHandlerStart time.Duration
 		if m.requestDuration != nil {
 			errorHandlerStart = time.Since(start)
 		}
-		if err := ctx.App().ErrorHandler(ctx, chainErr); err != nil {
+		err = ctx.App().ErrorHandler(ctx, err)
+		if timedOut := timedOutResponse(ctx); timedOut != nil {
+			// The chain it restarted has timed out, so the response is in use there. Middleware before us gets
+			// that error, not another one the error handler may return.
+			if fiberErr, ok := errors.AsType[*fiber.Error](err); !ok || fiberErr == nil || fiberErr.Code != timedOut.StatusCode() {
+				err = nil
+			}
+		} else if err != nil {
 			_ = ctx.SendStatus(fiber.StatusInternalServerError) //nolint:errcheck // mirrors Fiber's own fallback
 		}
 		if m.requestDuration != nil {
@@ -945,14 +986,19 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	// after the chain unwinds - so ctx.Response() still holds the default 200 the
 	// timed-out handler left.
 	resp := ctx.Response()
-	// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
 	var result error
-	if timedOut := ctx.RequestCtx().LastTimeoutErrorResponse(); timedOut != nil {
+	timedOut := timedOutResponse(ctx)
+	if timedOut != nil {
 		resp = timedOut
-		result = chainErr
+		// As in Fiber's logger: the timeout error keeps middleware before us off the handler's response.
+		// An app run on ctx.RequestCtx() answers its own errors, and the error handler may keep that of a restart.
+		result = cmp.Or[error](err, fiber.NewError(resp.StatusCode()))
 	}
 
 	status := resp.StatusCode()
+	if refusal != 0 && timedOut == nil {
+		status = refusal
+	}
 	if _, ignore := m.skipStatusCodes[status]; ignore {
 		return result
 	}
@@ -962,7 +1008,7 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 		return result
 	}
 
-	s := m.resolveSeries(ctx, routePath, method, status, class)
+	s := m.resolveSeries(ctx, routePath, method, status, class, timedOut != nil)
 	if s == nil {
 		return result
 	}
@@ -975,10 +1021,9 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 	// installs a background context when none was set, costing an extra user value to
 	// clear on release. Skip it when every histogram family is disabled.
 	if m.observes {
-		// The handler timeout.New gave up on may still be changing its context and reading its body.
-		abandoned := ctx.IsAbandoned()
+		// The handler timeout.New gave up on may still be changing its context.
 		var exemplar prometheus.Labels
-		if !abandoned {
+		if !ctx.IsAbandoned() {
 			exemplar = m.exemplarFor(ctx)
 		}
 
@@ -986,28 +1031,12 @@ func (m *middleware) instrument(ctx fiber.Ctx) error {
 			observe(s.duration, elapsed, exemplar)
 		}
 
-		if m.requestSize != nil && !abandoned {
-			req := ctx.Request()
-
-			// Read per request rather than cached: one handler may be mounted on two
-			// apps with different limits. Only the multipart path reaches it, so an
-			// ordinary request never pays for App.Config()'s by-value copy.
-			bodyLimit := 0
-			if preParsedForm {
-				bodyLimit = ctx.App().Config().BodyLimit
-			}
-
-			size, known := requestBodySize(req.Header.ContentLength(), bodyLimit, preParsedForm, req)
-			if known && formArrived {
-				observe(sizeObserver(&s.requestSize, m.requestSize, s.labels), size, exemplar)
-			}
-		} else if m.requestSize != nil && formArrived {
-			if n := ctx.Request().Header.ContentLength(); n >= 0 {
-				observe(sizeObserver(&s.requestSize, m.requestSize, s.labels), float64(n), exemplar)
-			}
+		if receivedKnown {
+			observe(sizeObserver(&s.requestSize, m.requestSize, s.labels), received, exemplar)
 		}
 
-		if m.responseSize != nil {
+		// Fiber drops what the chain of a refused request wrote, and answers later.
+		if m.responseSize != nil && refusal == 0 {
 			// A handler may set SkipBody itself, and fasthttp then drops the buffer
 			// however much was written. bodyless covers what fasthttp decides
 			// for itself, which it does after this runs.
@@ -1046,9 +1075,41 @@ func (m *middleware) inFlightGauge(app *fiber.App, method string) prometheus.Gau
 	return m.inFlightGauges.insert(key, gauge)
 }
 
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refusalStatus returns 0, or the status Fiber gave a request the server refused while reading it.
+// Fiber runs the Use chain for such a request all the same, with the routes skipped, discards the
+// error and the body the chain produced, and sends its own answer with the headers the chain left.
+// Call it before the chain runs: the chain may overwrite the status. Middleware in front may have
+// done so already, which cannot be told, as Fiber keeps the status nowhere else.
+func refusalStatus(ctx fiber.Ctx) (status int) {
+	ctx.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		if key != nil && reflect.TypeOf(key).PkgPath() == replayPackage {
+			status = ctx.Response().StatusCode()
+		}
+	})
+	return status
+}
+
+// timedOutResponse returns what fasthttp sends for a request a timeout gave up on, or nil.
+// The request and the response on ctx then stay with the handler, which may still be using them.
+func timedOutResponse(ctx fiber.Ctx) *fasthttp.Response {
+	// An atomic load: a timeout.New in front may be storing the response right now.
+	response := ctx.RequestCtx().LastTimeoutErrorResponse()
+	if response != nil {
+		// A timeout.New in an app run on ctx.RequestCtx() abandons that app's Ctx only. Fiber would
+		// release this one, and with it clear the context the handler still uses.
+		ctx.Abandon()
+	}
+
+	return response
+}
+
 // resolveSeries returns the series for this request's label set, or nil when a
-// label function panicked.
-func (m *middleware) resolveSeries(ctx fiber.Ctx, routePath, method string, status int, class string) *series {
+// label function panicked. The dynamic values of a timed-out request stay empty.
+func (m *middleware) resolveSeries(ctx fiber.Ctx, routePath, method string, status int, class string, timedOut bool) *series {
 	// The dynamic values may alias the request buffer; they are only detached
 	// when the set is new.
 	var stack [8]string
@@ -1058,7 +1119,8 @@ func (m *middleware) resolveSeries(ctx fiber.Ctx, routePath, method string, stat
 	} else {
 		dynamic = make([]string, n)
 	}
-	if !m.resolveDynamicValues(ctx, dynamic) {
+	// A timed-out handler may still be using the request, and even c.Get writes to it.
+	if !timedOut && !m.resolveDynamicValues(ctx, dynamic) {
 		return nil
 	}
 
@@ -1268,18 +1330,65 @@ type payload interface {
 	Body() []byte
 }
 
+// receivedBodySize is requestBodySize for the request on ctx.
+func receivedBodySize(ctx fiber.Ctx) (float64, bool) {
+	req := ctx.Request()
+
+	bodyLimit, parsedForm := 0, false
+	if !req.IsBodyStream() && formOnly(req) {
+		// Read per request rather than cached: one handler may be mounted on two
+		// apps with different limits. Only a parsed form reaches it, so an
+		// ordinary request never pays for App.Config()'s by-value copy.
+		bodyLimit, parsedForm = ctx.App().Config().BodyLimit, true
+	}
+
+	return requestBodySize(req.Header.ContentLength(), bodyLimit, parsedForm, req)
+}
+
+// formOnly reports whether a parsed form is all that is left of the body, which must not be a
+// stream. Body() would write it back into memory, files included.
+func formOnly(req *fasthttp.Request) bool {
+	// A limit of one byte parses nothing and leaves a form that is still in the body to the
+	// handler and its own limit. ErrBodyTooLarge is for that one, and for one that fasthttp
+	// parsed along with the request.
+	_, err := req.MultipartFormWithLimit(1)
+
+	return (err == nil || errors.Is(err, fasthttp.ErrBodyTooLarge)) && !bodyHeld(req)
+}
+
+// bodyHeld reports whether the request holds bytes of its body, which must not be a stream, and not only a form that
+// was parsed from them. BodyWriteTo passes on the bytes it finds, and for a form some that it has just put together.
+func bodyHeld(req *fasthttp.Request) (held bool) {
+	defer func() { _ = recover() }()
+	_ = req.BodyWriteTo(firstWrite(func(p []byte) {
+		held = req.HoldsBytes(p)
+		panic("seen enough") // fasthttp would quote the value of the form's first field in an error
+	}))
+
+	return held
+}
+
+// firstWrite is a writer whose first Write does not return.
+type firstWrite func(p []byte)
+
+func (f firstWrite) Write(p []byte) (int, error) {
+	f(p)
+
+	return len(p), nil
+}
+
 // requestBodySize reports the payload received and whether it could be determined.
-// The buffer is measured wherever possible; a pre-parsed multipart form falls back
+// The buffer is measured wherever possible; a parsed multipart form falls back
 // to the announced length, and a body stream is left unknown. See the README.
-func requestBodySize(contentLength, bodyLimit int, preParsedForm bool, p payload) (float64, bool) {
+func requestBodySize(contentLength, bodyLimit int, parsedForm bool, p payload) (float64, bool) {
 	if p.IsBodyStream() {
 		return 0, false
 	}
 
-	// The announced length is all a pre-parsed form has: Body() would re-marshal
+	// The announced length is all a parsed form has: Body() would re-marshal
 	// every spilled part just to take its length. Without one - a chunked upload -
 	// the size stays unknown rather than paying that, and so does one past the limit.
-	if preParsedForm {
+	if parsedForm {
 		if contentLength <= 0 || (bodyLimit > 0 && contentLength > bodyLimit) {
 			return 0, false
 		}
@@ -1296,24 +1405,6 @@ func requestBodySize(contentLength, bodyLimit int, preParsedForm bool, p payload
 
 	return float64(buffered), true
 }
-
-// formReceived reports whether the multipart body the request announces arrived.
-func formReceived(ctx fiber.Ctx) bool {
-	req := ctx.Request()
-	// fasthttp's own pre-parse conditions: MultipartForm then returns the cached form
-	// or fails at once on the empty body, so nothing is parsed or re-marshaled here.
-	if !ctx.App().Server().DisablePreParseMultipartForm &&
-		len(req.Header.MultipartFormBoundary()) > 0 && len(req.Header.ContentEncoding()) == 0 {
-		if _, err := req.MultipartForm(); err == nil {
-			return true
-		}
-	}
-
-	return len(req.Body()) > 0
-}
-
-// multipartFormPrefix is the media type fasthttp parses before the chain runs.
-var multipartFormPrefix = []byte(fiber.MIMEMultipartForm)
 
 // responseBodySize reports the payload about to be sent and whether it could be
 // determined. The buffer is ground truth, since fasthttp recomputes Content-Length
@@ -1369,6 +1460,7 @@ func (m *middleware) skipped(routePath string) bool {
 // Owning both filters is what keeps the two namespaces apart: SkipURIs holds route
 // patterns and never reaches the unmatched label, which is a value.
 func (m *middleware) pathLabel(ctx fiber.Ctx) (label string, matched, record bool) {
+	// A handler that timed out may still be routing: at worst, this is the route it moved on to.
 	if ctx.Matched() {
 		// A registered route always carries a handler. DefaultCtx substitutes a synthetic
 		// Route holding the raw path, and a custom Ctx may return nil - taking either at

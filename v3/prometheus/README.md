@@ -36,7 +36,7 @@ prometheus.New(config ...prometheus.Config) fiber.Handler
 | ServiceName | `string` | Added as the `service` const label on every metric. Omitted when empty. Trimmed; must be valid UTF-8. | `""` |
 | Namespace | `string` | Prefixes every metric name. Trimmed; must form a valid metric name. | `"http"` |
 | Subsystem | `string` | Prefixes every metric name after `Namespace`. Trimmed and validated the same way. | `""` |
-| MetricsPath | `string` | Path served with the Prometheus exposition format. Unless `Next` returns true, requests to it are answered by the middleware and are not instrumented. Compared case-sensitively against the full request path, ignoring trailing slashes. | `"/metrics"` |
+| MetricsPath | `string` | Path served with the Prometheus exposition format. Unless `Next` returns true, requests to it are answered by the middleware and are not instrumented. Has to equal the full request path, letter case and trailing slash included. | `"/metrics"` |
 | Labels | `prometheus.Labels` | Extra const labels attached to every metric. A key that is empty, starts with `__`, or collides with a reserved label (`status_code`, `status_class`, `method`, `path`, `le`) panics. | `nil` |
 | Registerer | `prometheus.Registerer` | Registry used to register the metrics. Reusing one across two `New` calls panics on duplicate registration. | private registry |
 | Gatherer | `prometheus.Gatherer` | Source the metrics endpoint gathers from. | private registry |
@@ -62,7 +62,7 @@ prometheus.New(config ...prometheus.Config) fiber.Handler
 | SkipURIs | `[]string` | Route patterns excluded from instrumentation, e.g. `/user/:id`. A trailing `*` matches by prefix; a leading `/` is added when missing. A skipped route's error propagates normally. | `nil` |
 | SkipStatusCodes | `[]int` | Response status codes excluded from metrics. Codes are three digits; anything else panics. | `nil` |
 | SkipStatusClasses | `[]string` | Status classes excluded from metrics, `"1xx"` through `"5xx"` or `"unknown"`. Anything else panics. | `nil` |
-| DynamicLabels | `map[string]func(fiber.Ctx) string` | Extra labels computed per request. Names follow the same rules as `Labels`. A panicking function drops the sample. | `nil` |
+| DynamicLabels | `map[string]func(fiber.Ctx) string` | Extra labels computed per request. Names follow the same rules as `Labels`. A panicking function drops the sample. A request that timed out has empty values. | `nil` |
 | Next | `func(fiber.Ctx) bool` | Skips the middleware when it returns true, including for `MetricsPath`. A panicking function is read as true. | `nil` |
 
 ## Default Config
@@ -77,6 +77,9 @@ var ConfigDefault = Config{
     ResponseSizeBuckets:    []float64{256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 5242880},
 }
 ```
+
+A `Config` that leaves `Namespace`, `MetricsPath`, `UnmatchedRouteLabel` or
+`Next` unset takes them from `ConfigDefault`.
 
 ## Example
 
@@ -116,10 +119,9 @@ func main() {
 }
 ```
 
-Register the middleware before the routes you want instrumented, and mount it
-only once — mounting the same handler twice double-counts every request that
-reaches both instances. Scrapes are the exception: the first invocation answers
-them without calling `ctx.Next()`, so they never reach the second.
+Register the middleware before the routes you want instrumented. A request that
+passes the same handler twice, for instance in an app and in one mounted on it,
+is recorded once.
 
 ## Metrics
 
@@ -158,22 +160,21 @@ when its size is known — either `Content-Length` is set, or the body is buffer
 and can be measured. A stream of unannounced length, such as `c.SendStream`
 without a size or an SSE response, is left out of those histograms rather than
 recorded as zero bytes, which would drag the reported percentiles towards
-nothing. On the request side what actually arrived is measured, so a client
-cannot bill the histogram for a body it never sent. The exception is a pre-parsed
-multipart form: fasthttp keeps the parsed parts — the large ones spilled to temp
-files — so reading the body back would re-marshal every uploaded file into memory
-just to size it, and the announced `Content-Length` is used instead — unless it
-exceeds `BodyLimit`, or fasthttp rejected the request unread for another reason,
-which means the body was never received in full and no honest size exists to
-record.
+nothing. On the request side what actually arrived is measured, before the
+handler chain runs, so a client cannot bill the histogram for a body it never
+sent. The exception is a parsed multipart form: fasthttp keeps the parsed parts —
+the large ones spilled to temp files — so reading the body back would re-marshal
+every uploaded file into memory just to size it, and the announced
+`Content-Length` is used instead. Such a form is left out if it was sent chunked
+or announces more than `BodyLimit`.
 
 Under `fiber.Config{StreamRequestBody: true}` request payloads are left out of
-`http_request_size_bytes` entirely. fasthttp prefetches a bounded prefix and
-hands the rest to the handler, and a handler that returns without reading it —
-an auth rejection, a 404, any route that ignores its body — leaves the remainder
-undrained. The announced `Content-Length` is then a client's claim rather than a
-measurement, and draining the stream to check would defeat the point of
-streaming.
+`http_request_size_bytes`, unless middleware mounted before this one has already
+read the body. fasthttp prefetches a bounded prefix and hands the rest to the
+handler, and a handler that returns without reading it — an auth rejection, a
+404, any route that ignores its body — leaves the remainder undrained. The
+announced `Content-Length` is then a client's claim rather than a measurement,
+and draining the stream to check would defeat the point of streaming.
 
 A response that carries no body on the wire records zero however much the
 handler wrote — a `HEAD`, any status RFC 9110 forbids a body on (`1xx`, `204`,
@@ -189,17 +190,18 @@ not worth it to you.
 
 Requests that miss every registered route are not recorded unless
 `TrackUnmatchedRequests` is enabled, in which case they are labeled with
-`UnmatchedRouteLabel`. One caveat comes with that flag: a request fasthttp
-rejects before routing — a body over `BodyLimit`, oversized headers, a read
-timeout — is counted as a `200`. Fiber answers those through its server error
-handler, which replays the `Use` chain with non-`Use` routes skipped and writes
-the real status only afterwards, and Fiber v3.5.0 offers no way to tell that
-replay apart from an ordinary request answered by `Use` handlers.
+`UnmatchedRouteLabel`. Those include the requests fasthttp rejects before
+routing — a body over `BodyLimit`, oversized headers, a read timeout — whichever
+path they name: Fiber runs the `Use` chain for them, with non-`Use` routes
+skipped, and answers afterwards. Such a request is recorded with the status of
+the rejection and without payload sizes, and it is never answered with the
+metrics page. A rejection with a `5xx`, for a connection that was reset or an
+unknown transfer coding, is not recorded.
 
-fasthttp does not stamp such a request either. On a keep-alive connection it
-still carries the previous request's timestamp, and timing it from there would
-add however long the connection sat idle — a duration the client chooses. So
-with the flag on, unmatched requests are timed from when this middleware runs,
+fasthttp does not stamp such a request. On a keep-alive connection it still
+carries the previous request's timestamp, and timing it from there would add
+however long the connection sat idle — a duration the client chooses. So with
+the flag on, unmatched requests are timed from when this middleware runs,
 and middleware mounted before it is not part of their duration. Matched requests
 keep fasthttp's timestamp, which is always fresh for them; the flag still costs
 them a clock read, because whether a request matched is only known once the
@@ -210,13 +212,14 @@ A request answered entirely by `app.Use` handlers counts as unmatched too:
 route, so nothing is recorded for it by default.
 
 One case is attributed to the wrong pattern. If the matched handler delegates
-onwards with `c.Next()` and a trailing `app.Use` middleware runs last, Fiber has
-already replaced the route on the context with that middleware's mount path by
-the time this middleware regains control, so the request is recorded under that
-mount path — usually `/`. The endpoint pattern is unrecoverable at that point,
-and Fiber exposes no way to tell a `use` route from any other, so the case
-cannot be detected either. Avoid falling through from a route handler into a
-trailing `app.Use` if you need exact route labels.
+onwards with `c.Next()` and a trailing `app.Use` middleware runs last, or if it
+restarts routing to a path without a route, Fiber has already replaced the route
+on the context with a middleware's mount path by the time this middleware
+regains control, so the request is recorded under that mount path — usually `/`.
+The endpoint pattern is unrecoverable at that point, and Fiber exposes no way to
+tell a `use` route from any other, so the case cannot be detected either. Avoid
+falling through from a route handler into a trailing `app.Use` if you need exact
+route labels.
 
 ### Dropping metrics you do not need
 
@@ -235,7 +238,9 @@ app.Use(fiberprometheus.New(fiberprometheus.Config{
 ### Extra labels per request
 
 `DynamicLabels` adds labels whose values are computed once per recorded
-request, after the handler chain has returned.
+request, after the handler chain has returned. A request that timed out is the
+exception: its handler may still be using `c`, so the functions are not called
+and its values stay empty.
 
 Every distinct value creates a new series, so a value taken straight from the
 request is a denial-of-service vector: a client that varies a header freely
@@ -437,6 +442,13 @@ That applies only to requests it records. When the middleware stands aside —
 `Next` returns true, every metric family is disabled, or the route matched a
 `SkipURIs` pattern — there is no status code to be gained, so the error is
 returned unchanged and surfaces where it would without the middleware mounted.
+For a request fasthttp rejected before routing, Fiber runs the error handler
+itself, with the rejection; the error of the handler chain is dropped.
+
+A request is recorded once, also when the error handler or a handler after this
+middleware calls `c.RestartRouting()`. One that `Next` or `SkipURIs` excluded
+stays excluded. If middleware mounted before this one restarts routing after its
+`c.Next()` has returned, each of the two passes is recorded.
 
 A request answered by Fiber's `timeout` middleware is recorded with the status the
 client receives (`503` by default since Fiber v3.6.0, or whatever `OnTimeout`
@@ -444,9 +456,8 @@ returns). That middleware answers through fasthttp's
 `RequestCtx.TimeoutErrorWithCode`, which parks the response and installs it only
 after the whole chain has unwound, so the live response still reads `200` at the
 point metrics are taken; the middleware reads the parked one instead. Its handler
-may still be changing the context and reading the body, so such a request is
-recorded without an exemplar and with its announced `Content-Length`, if any, as
-its request size.
+may still be using the request, which is therefore recorded without an exemplar
+and with empty `DynamicLabels` values.
 As Fiber's logger does, the middleware returns the timeout error for such a
 request, so middleware mounted before it, such as `cache`, leaves that response
 alone; an error-handling middleware mounted before it should check
@@ -508,9 +519,8 @@ app.Use(fiberprometheus.New(fiberprometheus.Config{
 
 ### Where the endpoint is served
 
-`MetricsPath` is compared case-sensitively against the full request path, with
-trailing slashes ignored on both sides, which has two consequences worth knowing
-before you mount the middleware anywhere but the root.
+`MetricsPath` has to equal the full request path, which has two consequences
+worth knowing before you mount the middleware anywhere but the root.
 
 Mounting on a group leaves the default endpoint unreachable — `/api/metrics`
 never equals `/metrics`, and `/metrics` never reaches the group, so both 404.
@@ -521,9 +531,9 @@ api := app.Group("/api")
 api.Use(fiberprometheus.New(fiberprometheus.Config{MetricsPath: "/api/metrics"}))
 ```
 
-And because Fiber routes case-insensitively by default while this comparison
-does not, `GET /METRICS` is instrumented as an ordinary request rather than
-answered with the exposition page.
+And because Fiber's router by default ignores letter case and a trailing slash
+while this comparison does not, `GET /METRICS` and `GET /metrics/` are
+instrumented as ordinary requests rather than answered with the exposition page.
 
 ### Exposure of the metrics endpoint
 
@@ -531,7 +541,8 @@ The endpoint is unauthenticated. Because the middleware answers `MetricsPath`
 itself before routing, a route registered at the same path with auth in front of
 it is never reached — so restrict access at the network layer, bind the metrics
 listener to an internal interface, or use `Config.Next` to reject scrapes that
-do not come from your monitoring system.
+do not come from your monitoring system. `Next` can compare `c.Path()` with
+`MetricsPath`: the page is served only when the two are equal.
 
 A scrape discloses more than request counts: the default collectors report the
 exact Go version, process memory, open file descriptors and start time, and the
