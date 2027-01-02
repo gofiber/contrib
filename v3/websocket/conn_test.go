@@ -1,12 +1,18 @@
 package websocket
 
 import (
+	"bufio"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"runtime"
+	"runtime/debug"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -380,28 +386,55 @@ func TestEndedByNamesTheCloseFrame(t *testing.T) {
 
 // Reads fail once Close was called, also for messages that had already arrived.
 func TestReadsFailAfterClose(t *testing.T) {
-	for name, closing := range map[string]func(*Conn){
-		"before the read": func(c *Conn) {
-			time.Sleep(50 * time.Millisecond)
-			_ = c.Close()
-		},
-		"in a handler": func(c *Conn) { c.SetPongHandler(func(string) error { return c.Close() }) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			got := make(chan error, 1)
-			app := setupTestApp(Config{}, func(c *Conn) {
-				closing(c)
-				_, p, err := c.ReadMessage()
-				assert.Empty(t, p)
-				got <- err
-			})
-			defer app.Shutdown()
+	text := clientFrame(TextMessage, []byte("text"))
+	ping, pong := clientFrame(PingMessage, nil), clientFrame(PongMessage, nil)
+	first, last := []byte{0x01, 0x80, 0, 0, 0, 0}, clientFrame(0, []byte("last")) // one message in two frames
 
-			conn := dialTestApp(t)
-			require.NoError(t, conn.WriteMessage(websocket.PongMessage, nil))
-			_ = conn.WriteMessage(websocket.TextMessage, []byte("text"))
-			require.ErrorIs(t, receive(t, got), net.ErrClosed)
-		})
+	onPong := func(c *Conn) { c.SetPongHandler(func(string) error { return c.Close() }) }
+	reads := map[string]func(c *Conn) ([]byte, error){
+		"ReadMessage": func(c *Conn) ([]byte, error) {
+			_, p, err := c.ReadMessage()
+			return p, err
+		},
+		"NextReader": func(c *Conn) ([]byte, error) {
+			_, r, err := c.NextReader()
+			if err != nil {
+				return nil, err
+			}
+			return io.ReadAll(r)
+		},
+		"JoinMessages": func(c *Conn) ([]byte, error) { return io.ReadAll(JoinMessages(c.Conn, "")) },
+	}
+	for _, tc := range []struct {
+		name   string
+		frames []byte
+		close  func(c *Conn)
+	}{
+		{"behind the handshake", text, func(c *Conn) { _ = c.Close() }},
+		{"read ahead", slices.Concat(text, text), func(c *Conn) {
+			_, _, _ = c.ReadMessage()
+			_ = c.Close()
+		}},
+		{"message behind a handler's Close", slices.Concat(pong, text), onPong},
+		{"ping behind a handler's Close", slices.Concat(pong, ping), onPong},
+		{"between two fragments", slices.Concat(first, pong, last), onPong},
+	} {
+		for name, read := range reads {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				readErr := make(chan error, 1)
+				app := fiber.New()
+				app.Get("/ws", New(func(c *Conn) {
+					pinged := errors.New("the ping handler ran")
+					c.SetPingHandler(func(string) error { return pinged })
+					tc.close(c)
+					p, err := read(c)
+					assert.Empty(t, p)
+					readErr <- err
+				}))
+				dialRaw(t, app, tc.frames...)
+				require.ErrorIs(t, receive(t, readErr), net.ErrClosed)
+			})
+		}
 	}
 }
 
@@ -896,4 +929,175 @@ func TestCloseStuckBehindWriteClosesTheConnection(t *testing.T) {
 	dialTestApp(t) // reads nothing
 	require.Error(t, receive(t, got))
 	require.ErrorIs(t, receive(t, closed), os.ErrDeadlineExceeded)
+}
+
+// clientFrame returns a masked frame of up to 125 bytes.
+func clientFrame(op int, payload []byte) []byte {
+	key := [4]byte{1, 2, 3, 4}
+	f := append([]byte{0x80 | byte(op), 0x80 | byte(len(payload))}, key[:]...)
+	for i, b := range payload {
+		f = append(f, b^key[i&3])
+	}
+	return f
+}
+
+// upgradeRaw sends the handshake with behind in the same write and reads the response.
+func upgradeRaw(t *testing.T, conn net.Conn, behind ...byte) *bufio.Reader {
+	t.Helper()
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	req := []byte("GET /ws HTTP/1.1\r\nHost: localhost\r\n")
+	for _, h := range handshakeRequestHeaders() {
+		req = fmt.Appendf(req, "%s: %s\r\n", h[0], h[1])
+	}
+	_, err := conn.Write(slices.Concat(req, []byte("\r\n"), behind))
+	require.NoError(t, err)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+	return br
+}
+
+func dialRaw(t *testing.T, app *fiber.App, behind ...byte) *bufio.Reader {
+	t.Helper()
+	conn, err := net.Dial("tcp", listenTestApp(t, app))
+	require.NoError(t, err)
+	return upgradeRaw(t, conn, behind...)
+}
+
+func TestRepeatedReadAfterReadLimitPanics(t *testing.T) {
+	message := clientFrame(TextMessage, []byte(`"too long"`))
+	for name, tc := range map[string]struct {
+		limit  int64
+		frames []byte
+	}{
+		"over the limit": {4, message},
+		// A text frame that is to be continued, then a frame with an impossible length.
+		"impossible length": {0, []byte{0x01, 0x81, 0, 0, 0, 0, '{', 0x80, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			recovered := make(chan any, 1)
+			app := fiber.New()
+			app.Get("/ws", New(func(c *Conn) {
+				c.SetReadLimit(tc.limit)
+				var v any
+				for range 2000 {
+					_ = c.ReadJSON(&v) // a loop that takes any error for malformed JSON
+				}
+			}, Config{RecoverHandler: func(*Conn) { recovered <- recover() }}))
+			dialRaw(t, app, tc.frames...)
+			require.Equal(t, "websocket: repeated read on a failed connection", receive(t, recovered))
+		})
+	}
+}
+
+func TestCloseInCloseHandlerKeepsTheCloseError(t *testing.T) {
+	readErr := make(chan error, 1)
+	app := fiber.New()
+	app.Get("/ws", New(func(c *Conn) {
+		c.SetCloseHandler(func(int, string) error { return c.Close() })
+		_, _, err := c.ReadMessage()
+		readErr <- err
+	}))
+	dialRaw(t, app, clientFrame(CloseMessage, FormatCloseMessage(CloseGoingAway, ""))...)
+	err := receive(t, readErr)
+	require.True(t, IsCloseError(err, CloseGoingAway), "%v", err)
+}
+
+func TestConnIsClosedAfterAFailedRead(t *testing.T) {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1)) // the collector would close it as well
+
+	echo := func(c *Conn) {
+		for {
+			mt, p, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			_ = c.WriteMessage(mt, p)
+		}
+	}
+	closing := clientFrame(CloseMessage, FormatCloseMessage(CloseNormalClosure, ""))
+	message := slices.Concat(clientFrame(TextMessage, []byte("hi")), closing)
+	unfinished := slices.Concat([]byte{0x01, 0x80, 0, 0, 0, 0}, closing)
+	for name, tc := range map[string]struct {
+		handler func(*Conn)
+		frames  []byte
+		want    string
+	}{
+		"handler reads":      {echo, message, "\x81\x02hi\x88\x02\x03\xe8"},
+		"goroutine reads on": {func(c *Conn) { go echo(c) }, message, "\x81\x02hi\x88\x02\x03\xe8"},
+		"within ReadMessage": {echo, unfinished, "\x88\x02\x03\xe8"},
+		"within a message of NextReader": {func(c *Conn) {
+			_, r, _ := c.NextReader()
+			_, _ = io.ReadAll(r)
+		}, unfinished, "\x88\x02\x03\xe8"},
+		"over the read limit": {func(c *Conn) {
+			c.SetReadLimit(1)
+			echo(c)
+		}, clientFrame(TextMessage, []byte("hi")), "\x88\x02\x03\xf1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := fiber.New()
+			app.Get("/ws", New(tc.handler))
+			rest, err := io.ReadAll(dialRaw(t, app, tc.frames...))
+			require.NoError(t, err, "the connection stays open")
+			assert.Equal(t, tc.want, string(rest))
+		})
+	}
+}
+
+// On TLS a read can write, so nothing may read for the peer before the handler runs.
+func TestHandlerStartsWithoutAReadFirst(t *testing.T) {
+	started := make(chan struct{})
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		c.RequestCtx().Conn().(*writingConn).on.Store(true)
+		return c.Next()
+	}, New(func(*Conn) { close(started) }))
+	dialPipe(t, app) // reads nothing after the 101
+	receive(t, started)
+}
+
+func TestCloseOnTLSDoesNotWaitForThePeer(t *testing.T) {
+	cert := httptest.NewTLSServer(nil)
+	defer cert.Close()
+	took := make(chan time.Duration, 1)
+	app := fiber.New()
+	app.Get("/ws", New(func(c *Conn) {
+		start := time.Now()
+		_ = c.Close()
+		took <- time.Since(start)
+	}))
+	ln := make(pipeListener)
+	go func() {
+		_ = app.Listener(tls.NewListener(ln, &tls.Config{Certificates: cert.TLS.Certificates}), fiber.ListenConfig{DisableStartupMessage: true})
+	}()
+	client, server := net.Pipe() // unbuffered, so a write waits for the peer
+	ln <- server
+	upgradeRaw(t, tls.Client(client, &tls.Config{InsecureSkipVerify: true})) // reads nothing after the 101
+	require.Less(t, receive(t, took), 2*time.Second)
+}
+
+func TestPipelinedEcho(t *testing.T) {
+	app := setupTestApp(Config{HandshakeTimeout: time.Second}, echoHandler)
+	defer app.Shutdown()
+
+	conn := dialTestApp(t)
+
+	// Sixteen frames in one write, as a pipelining peer sends them.
+	const frames = 16
+	var burst []byte
+	for i := range frames {
+		burst = append(burst, clientFrame(websocket.TextMessage, fmt.Appendf(nil, "frame-%02d", i))...)
+	}
+	_, err := conn.NetConn().Write(burst)
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	for i := range frames {
+		mt, p, err := conn.ReadMessage()
+		require.NoError(t, err)
+		assert.Equal(t, websocket.TextMessage, mt)
+		assert.Equal(t, fmt.Sprintf("frame-%02d", i), string(p))
+	}
 }

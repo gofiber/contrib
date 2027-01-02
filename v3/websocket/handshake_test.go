@@ -250,12 +250,19 @@ func TestHandedOffConnOutlivesTheHandler(t *testing.T) {
 			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
 
 			c := receive(t, handedOff)
-			receive(t, ended)
+			receive(t, ended) // the handler has returned and its request is over
 			require.NoError(t, c.WriteMessage(TextMessage, []byte("late")))
 			_, msg, err := conn.ReadMessage()
 			require.NoError(t, err)
 			assert.Equal(t, "late", string(msg))
+
+			readErr := make(chan error, 1)
+			go func() {
+				_, _, err := c.ReadMessage()
+				readErr <- err
+			}()
 			require.NoError(t, c.Close())
+			require.ErrorIs(t, receive(t, readErr), net.ErrClosed)
 			_, err = conn.NetConn().Read(make([]byte, 1))
 			require.ErrorIs(t, err, io.EOF)
 		})
