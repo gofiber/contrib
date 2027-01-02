@@ -56,6 +56,7 @@ The middleware copies the credential before parsing it, so the string `TokenProc
 | TokenProcessorFunc | `func(token string) (string, error)` | TokenProcessorFunc processes the token extracted using the Extractor.                 | `nil`                        |
 | KeyFunc            | `jwt.Keyfunc`                        | User-defined function that supplies the public key for token validation.              | `nil` (uses internal default)|
 | JWKSetURLs         | `[]string`                           | List of JSON Web Key (JWK) Set URLs used to obtain signing keys for parsing JWTs. A set larger than 1 MiB is refused. | `nil`                        |
+| JWKSetMaxAge       | `time.Duration`                      | How long a JWK Set stays in use after its last successful refresh while refreshing it fails. After that, its keys are refused until a refresh succeeds. A negative value removes the limit. | `24 * time.Hour`             |
 | ParserOptions      | `[]jwt.ParserOption`                 | List of [`jwt.ParserOption`](https://pkg.go.dev/github.com/golang-jwt/jwt/v5#ParserOption), provides additional options for JWT parsing.                | `nil`                        |
 | KnownCriticalHeaders | `[]string`                         | JWS `crit` header parameters this application understands and processes itself.       | `nil`                        |
 
@@ -114,6 +115,9 @@ For an overview and additional examples, see the Fiber Extractors guide:
   whatever it likes out of the header, and a `SigningKey.Key` set to
   `jwt.UnsafeAllowNoneSignatureType` accepts `alg: none` by design; neither is
   something the middleware overrides.
+- **Unusable keys are refused**, whichever way they are configured: an empty key,
+  such as a `KeyFunc` returns when its lookup finds nothing, and an RSA key of
+  more than 8192 bits.
 - **Critical header parameters** (`crit`) are checked as
   [RFC 7515 Section 4.1.11](https://www.rfc-editor.org/rfc/rfc7515#section-4.1.11)
   requires: a token that marks a header parameter critical is rejected unless the
@@ -202,10 +206,12 @@ For an overview and additional examples, see the Fiber Extractors guide:
 
   What decides this is whether the URL carries a credential, not which extractor
   supplied the one that authenticated: a chain that preferred a cookie still
-  answered a request whose URL a cache would key on. A request whose URL holds
-  nothing is untouched, including one to a chain that could have read the query
-  but found it absent or empty - `?token=` names the parameter without carrying
-  a credential, and the extractors read it as no credential too.
+  answered a request whose URL a cache would key on. The same goes for a request
+  that `Next` skips, or that your `ErrorHandler` passes on with `c.Next()`. A
+  request whose URL holds nothing is untouched, including one to a chain that
+  could have read the query but found it absent or empty - `?token=` names the
+  parameter without carrying a credential, and the extractors read it as no
+  credential too.
 
   The directive is set before the handler runs and checked again after it. A
   request Fiber's `timeout` middleware answered gets only the first: its

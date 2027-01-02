@@ -48,7 +48,7 @@ func New(config ...Config) fiber.Handler {
 	// Hoisting the fields out of the config keeps the request path from chasing
 	// the same pointers on every call.
 	extract := cfg.Extractor.Extract
-	keyFunc := cfg.KeyFunc
+	keyFunc := allocateEmbedded(cfg.KeyFunc, newClaims())
 	next := cfg.Next
 	processToken := cfg.TokenProcessorFunc
 	successHandler := cfg.SuccessHandler
@@ -60,6 +60,14 @@ func New(config ...Config) fiber.Handler {
 	// at all, is only known per request, so the parameters it could have come
 	// from are collected here and compared then.
 	urlKeys := urlParams(cfg.Extractor)
+
+	if len(config) > 0 && config[0].ErrorHandler != nil {
+		// Unlike the default one, a handler of the caller's may go on with the
+		// chain, where another credential can earn the response.
+		errorHandler = func(c fiber.Ctx, err error) error {
+			return keepPrivate(c, urlKeys, func(c fiber.Ctx) error { return cfg.ErrorHandler(c, err) })
+		}
+	}
 
 	reject := func(c fiber.Ctx, err error) error {
 		// Read before the handler runs: whatever is on the response now came
@@ -80,7 +88,9 @@ func New(config ...Config) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		// Filter request to skip middleware
 		if next != nil && next(c) {
-			return c.Next()
+			// Something else may have authenticated the request, and a token
+			// in its URL is there all the same.
+			return keepPrivate(c, urlKeys, fiber.Ctx.Next)
 		}
 
 		auth, err := extract(c)
@@ -109,10 +119,7 @@ func New(config ...Config) fiber.Handler {
 		// Store user information from token into context.
 		fiber.StoreInContext(c, tokenKey, token)
 
-		if urlCarriesCredential(c, urlKeys) {
-			return keepPrivate(c, successHandler)
-		}
-		return successHandler(c)
+		return keepPrivate(c, urlKeys, successHandler)
 	}
 }
 
@@ -211,8 +218,8 @@ func walkExtractor(e *extractors.Extractor, visit func(*extractors.Extractor) bo
 	return walk(e)
 }
 
-// keepPrivate keeps the response to a request whose URL carries a token out of
-// shared caches, as RFC 6750 Section 2.3 asks of a resource server.
+// keepPrivate runs next and keeps the response to a request whose URL carries a
+// token out of shared caches, as RFC 6750 Section 2.3 asks of a resource server.
 //
 // The directive goes on twice. Once before the handler runs, because a cache
 // registered after this middleware reads the response and decides whether to
@@ -228,12 +235,15 @@ func walkExtractor(e *extractors.Extractor, visit func(*extractors.Extractor) bo
 // middleware would not help: it would then answer before any of this runs, so a
 // hit would skip authentication altogether. The README says to keep the cache
 // inside and key it on whatever identifies the user.
-func keepPrivate(c fiber.Ctx, next fiber.Handler) error {
-	setPrivate(c)
+func keepPrivate(c fiber.Ctx, urlKeys []urlParam, next fiber.Handler) error {
+	inURL := urlCarriesCredential(c, urlKeys)
+	if inURL {
+		setPrivate(c)
+	}
 
 	err := next(c)
 
-	if timedOut(c) {
+	if timedOut(c) || !inURL {
 		return err
 	}
 
@@ -248,56 +258,68 @@ func keepPrivate(c fiber.Ctx, next fiber.Handler) error {
 	return err
 }
 
-// timedOut reports whether timeout.New answered with a response of its own; c's is still the handler's.
+// timedOut reports whether a timeout answered the request with a response of its
+// own; c's is still the handler's. In an app run by hand with Handler() a timeout
+// abandons only the Ctx of that app, so c is abandoned here: Fiber would take the
+// context away from the handler when it releases c.
 func timedOut(c fiber.Ctx) bool {
-	// IsAbandoned goes first: its atomic load orders the read after the timeout middleware's write.
-	return c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil
+	if c.RequestCtx().LastTimeoutErrorResponse() == nil {
+		return false
+	}
+	c.Abandon()
+	return true
 }
 
 // setPrivate merges the directive into whatever policy the response carries.
+// Set leaves a single line, so it has to hold what all of them said.
 func setPrivate(c fiber.Ctx) {
-	existing := string(c.Response().Header.Peek(fiber.HeaderCacheControl))
+	existing := c.Response().Header.PeekAll(fiber.HeaderCacheControl)
 	c.Set(fiber.HeaderCacheControl, privateCacheControl(existing))
 }
 
-// privateCacheControl returns value with any directive that would let a shared
-// cache store the response replaced by one that would not. A policy the handler
-// set is otherwise kept: only "public" is dropped, and "private" is added only
-// when nothing already keeps the response out of shared caches.
-func privateCacheControl(value string) string {
-	if value == "" {
-		return "private"
-	}
-
-	directives, wellFormed := splitCacheControl(value)
-	if !wellFormed {
+// privateCacheControl returns the lines of a Cache-Control header as one value,
+// with any directive that would let a shared cache store the response replaced
+// by one that would not. A policy the handler set is otherwise kept: only
+// "public" is dropped, and "private" is added only when nothing already keeps
+// the response out of shared caches.
+func privateCacheControl(lines [][]byte) string {
+	var directives []string
+	for _, line := range lines {
 		// An unterminated quoted string swallows everything after it, so
 		// appending "private" to one would produce a policy that does not
 		// contain the directive at all. There is nothing to merge into: a
-		// policy no cache can parse is replaced rather than extended.
-		return "private"
+		// line no cache can parse is replaced rather than extended.
+		if parsed, wellFormed := splitCacheControl(string(line)); wellFormed {
+			directives = append(directives, parsed...)
+		}
 	}
 	kept := directives[:0]
-	private := false
+	var private, noStore, mustUnderstand bool
 	for _, directive := range directives {
-		name := directive
-		if i := strings.IndexByte(name, '='); i >= 0 {
-			name = name[:i]
-		}
+		// RFC 9111 Section 5.2.3: a recipient ignores a directive carrying
+		// an argument the directive is not defined to take, and Section
+		// 5.2.2.7's field-scoped "private" leaves the body storable by a
+		// shared cache either way. Only the bare forms settle it.
+		name, _, hasArgument := strings.Cut(directive, "=")
 		switch strings.ToLower(strings.TrimSpace(name)) {
 		case "public":
 			// Contradicts what this response needs; drop it.
 			continue
-		case "no-store", "private":
-			// RFC 9111 Section 5.2.3: a recipient ignores a directive carrying
-			// an argument the directive is not defined to take, and Section
-			// 5.2.2.7's field-scoped "private" leaves the body storable by a
-			// shared cache either way. Only the bare forms settle it.
-			private = private || !strings.Contains(directive, "=")
+		case "private":
+			if private && !hasArgument {
+				// There already, from before the handler ran.
+				continue
+			}
+			private = private || !hasArgument
+		case "no-store":
+			noStore = noStore || !hasArgument
+		case "must-understand":
+			// Section 5.2.2.3: a cache that implements it ignores "no-store".
+			mustUnderstand = true
 		}
 		kept = append(kept, directive)
 	}
-	if !private {
+	if !private && (!noStore || mustUnderstand) {
 		kept = append(kept, "private")
 	}
 
@@ -366,6 +388,40 @@ func claimsFactory(configured jwt.Claims) func() jwt.Claims {
 		// The assertion held for this type when the middleware was built.
 		claims, _ := reflect.TypeAssert[jwt.Claims](reflect.New(claimsType))
 		return claims
+	}
+}
+
+// allocateEmbedded wraps a key function for a claims type that takes the methods
+// of jwt.Claims from a pointer it embeds, such as *jwt.RegisteredClaims.
+// encoding/json leaves it nil for a token without any claim it holds, and
+// calling the methods, which starts here, would then panic.
+func allocateEmbedded(next jwt.Keyfunc, claims jwt.Claims) jwt.Keyfunc {
+	claimsType := reflect.Indirect(reflect.ValueOf(claims)).Type()
+	if claimsType.Kind() != reflect.Struct {
+		return next
+	}
+
+	// Outer pointers come before the ones inside them.
+	var embedded [][]int
+	for _, field := range reflect.VisibleFields(claimsType) {
+		if field.Anonymous && field.IsExported() && field.Type.Kind() == reflect.Pointer &&
+			field.Type.Implements(reflect.TypeFor[jwt.Claims]()) {
+			embedded = append(embedded, field.Index)
+		}
+	}
+	if len(embedded) == 0 {
+		return next
+	}
+
+	return func(token *jwt.Token) (any, error) {
+		value := reflect.Indirect(reflect.ValueOf(token.Claims))
+		for _, index := range embedded {
+			// The error is for a pointer around it that only its own package can set.
+			if pointer, err := value.FieldByIndexErr(index); err == nil && pointer.IsNil() {
+				pointer.Set(reflect.New(pointer.Type().Elem()))
+			}
+		}
+		return next(token)
 	}
 }
 

@@ -1,16 +1,21 @@
 package jwtware_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/valyala/fasthttp"
@@ -629,6 +634,73 @@ func TestMultiKeysWithJWKSetURLs(t *testing.T) {
 			assert.Equal(t, nil, err)
 			assert.Equal(t, test.status, resp.StatusCode, "%s, JWKSetURLs: %v", test.name, urls)
 		}
+	}
+}
+
+// TestJWKSetFailureHidesTheURL covers credentials in a JWK Set URL. The errors of
+// net/http repeat it, and so does a server that redirects to a broken address.
+// It is not parallel, as it redirects the standard logger.
+func TestJWKSetFailureHidesTheURL(t *testing.T) {
+	var logged bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logged)
+
+	var failing atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failing.Load() && r.URL.RawQuery != "" {
+			w.Header().Set(fiber.HeaderLocation, "http://%zz"+r.RequestURI)
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		_, _ = io.WriteString(w, `{"keys":[]}`)
+	}))
+	defer server.Close()
+	withSecret := strings.Replace(server.URL, "://", "://user:secret@", 1) + "/jwks?token=secret"
+
+	app := protectedApp(jwtware.Config{JWKSetURLs: []string{server.URL, withSecret}})
+	failing.Store(true)
+	doGet(t, app, "Bearer "+signWith(t, jwt.MapClaims{}, map[string]any{"kid": "unknown"}))
+
+	messages := []string{logged.String()}
+	for _, url := range []string{withSecret, "user:secret@example.com", "http://user:secret/@example.com"} {
+		func() {
+			defer func() { messages = append(messages, fmt.Sprint(recover())) }()
+			jwtware.New(jwtware.Config{JWKSetURLs: []string{server.URL, url}})
+		}()
+	}
+	for _, message := range messages {
+		assert.Contains(t, message, "JWKSetURLs[1]")
+		assert.NotContains(t, message, "secret")
+	}
+	assert.Contains(t, messages[0], "failed to parse Location header")
+}
+
+// TestJWKSetMaxAge covers a set whose first refresh fails, next to one that is fine.
+func TestJWKSetMaxAge(t *testing.T) {
+	t.Parallel()
+
+	key := base64.RawURLEncoding.EncodeToString([]byte(defaultSigningKey))
+	for maxAge, status := range map[time.Duration]int{0: fiber.StatusOK, 1: fiber.StatusUnauthorized, -1: fiber.StatusOK} {
+		var failing atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if failing.Load() && r.URL.Path == "/first" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.WriteString(w, `{"keys":[{"kty":"oct","kid":"`+r.URL.Path+`","k":"`+key+`"}]}`)
+		}))
+		app := protectedApp(jwtware.Config{
+			JWKSetURLs:   []string{server.URL + "/first", server.URL + "/second"},
+			JWKSetMaxAge: maxAge,
+		})
+		get := func(kid string) int {
+			return doGet(t, app, "Bearer "+signWith(t, jwt.MapClaims{}, map[string]any{"kid": kid})).StatusCode
+		}
+
+		failing.Store(true)
+		assert.Equal(t, fiber.StatusOK, get("/second"), "not in the first set, which is refreshed")
+		assert.Equal(t, status, get("/first"), "JWKSetMaxAge: %d", maxAge)
+		server.Close()
 	}
 }
 
