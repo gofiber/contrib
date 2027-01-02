@@ -5,12 +5,12 @@ go 1.26.0
 require (
 	github.com/getsentry/sentry-go v0.50.1
 	github.com/gofiber/fiber/v3 v3.8.0
-	github.com/gofiber/utils/v2 v2.7.0
+	github.com/gofiber/utils/v2 v2.8.0
 	github.com/valyala/fasthttp v1.84.0
 )
 
 require (
-	github.com/gofiber/schema v1.11.5 // indirect
+	github.com/gofiber/schema v1.11.6 // indirect
 	github.com/molecule-man/go-brrr v1.3.2-0.20261101111244-7f3bd1ff320b // indirect
 	github.com/philhofer/fwd v1.2.1 // indirect
 	github.com/tinylib/msgp v1.6.5 // indirect

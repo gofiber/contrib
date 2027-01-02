@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,13 +30,22 @@ import (
 	"github.com/gofiber/fiber/v3"
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
 
 const defaultBlockMessage = "Request blocked by Web Application Firewall"
 
-// maxContentCodings bounds the decoders run per request, each of which may inflate to BodyLimit.
-const maxContentCodings = 5
+// maxDecodedFormArgs is net/url's default limit. A reader of the form allocates many times an argument's two bytes.
+const maxDecodedFormArgs = 10000
+
+// plainSeparators writes an escaped slash or backslash as a letter, which patterns for a path segment accept: the
+// router leaves it in its segment, where Coraza would decode it into a separator.
+var plainSeparators = strings.NewReplacer("%2F", "x", "%2f", "x", "%5C", "x", "%5c", "x")
+
+// quotedCookie matches a cookie value in quotes, which Coraza keeps and handlers do not get. Blanks at its start are
+// left out, as Coraza would list the value with and without them.
+var quotedCookie = regexp.MustCompile(`=[ \t]*"[ \t]*([^"\\;]*)"[ \t]*(;|$)`)
 
 var (
 	errRequestBodyDecode = errors.New("failed to decode request body")
@@ -82,6 +94,7 @@ var ConfigDefault = Config{
 }
 
 // MiddlewareConfig customizes how Engine middleware behaves for a specific mount.
+// A field left nil is taken from the Engine's Config.
 type MiddlewareConfig struct {
 	// Next bypasses WAF inspection when it returns true.
 	Next func(fiber.Ctx) bool
@@ -154,6 +167,7 @@ type runtimeState struct {
 }
 
 type middlewareSnapshot struct {
+	callbacks       MiddlewareConfig
 	runtime         *runtimeState
 	waf             coraza.WAF
 	wafWithOptions  experimental.WAFWithOptions
@@ -177,11 +191,7 @@ func New(config ...Config) fiber.Handler {
 		panic(err)
 	}
 
-	return engine.Middleware(MiddlewareConfig{
-		Next:         cfg.Next,
-		BlockHandler: cfg.BlockHandler,
-		ErrorHandler: cfg.ErrorHandler,
-	})
+	return engine.Middleware()
 }
 
 // NewEngine creates and initializes an Engine with the provided configuration.
@@ -256,18 +266,22 @@ func (e *Engine) Metrics() MetricsCollector {
 
 // Middleware creates a Fiber middleware handler backed by the Engine's WAF instance.
 func (e *Engine) Middleware(config ...MiddlewareConfig) fiber.Handler {
-	mwCfg := MiddlewareConfig{}
+	mount := MiddlewareConfig{}
 	if len(config) > 0 {
-		mwCfg = config[0]
+		mount = config[0]
 	}
 
 	return func(c fiber.Ctx) error {
-		if mwCfg.Next != nil && mwCfg.Next(c) {
+		e.mu.RLock()
+		next := e.withConfigCallbacks(mount).Next
+		e.mu.RUnlock()
+		if next != nil && next(c) {
 			return c.Next()
 		}
 
 		startTime := time.Now()
-		state := e.middlewareSnapshot()
+		state := e.middlewareSnapshot(mount)
+		mwCfg := state.callbacks
 		blocked := false
 
 		// The in-flight registration must only cover actual WAF usage, which
@@ -341,6 +355,21 @@ func (e *Engine) Middleware(config ...MiddlewareConfig) fiber.Handler {
 	}
 }
 
+// withConfigCallbacks fills the callbacks a mount leaves nil from the active Config, which Init can replace.
+// The caller holds the lock.
+func (e *Engine) withConfigCallbacks(mwCfg MiddlewareConfig) MiddlewareConfig {
+	if mwCfg.Next == nil {
+		mwCfg.Next = e.activeCfg.Next
+	}
+	if mwCfg.BlockHandler == nil {
+		mwCfg.BlockHandler = e.activeCfg.BlockHandler
+	}
+	if mwCfg.ErrorHandler == nil {
+		mwCfg.ErrorHandler = e.activeCfg.ErrorHandler
+	}
+	return mwCfg
+}
+
 func (e *Engine) inspectRequest(
 	c fiber.Ctx,
 	currentWAF coraza.WAF,
@@ -385,19 +414,34 @@ func (e *Engine) inspectRequest(
 		}
 	}
 
-	if currentSupportsOptions && currentWAFWithOptions != nil {
-		tx = currentWAFWithOptions.NewTransactionWithOptions(experimental.Options{
-			Context: stdReq.Context(),
-		})
-	} else {
-		tx = currentWAF.NewTransaction()
+	newTransaction := func() types.Transaction {
+		if currentSupportsOptions && currentWAFWithOptions != nil {
+			return currentWAFWithOptions.NewTransactionWithOptions(experimental.Options{
+				Context: stdReq.Context(),
+			})
+		}
+		return currentWAF.NewTransaction()
 	}
 
+	tx = newTransaction()
 	if tx.IsRuleEngineOff() {
 		return nil, nil
 	}
 
 	it, err := processRequest(tx, stdReq, c)
+	if it == nil && err == nil {
+		for _, served := range requestsAsServed(tx, stdReq, c) {
+			e.finishTransaction(c, tx, &mwErr)
+			tx = nil
+			if mwErr != nil {
+				return nil, mwErr
+			}
+			tx = newTransaction()
+			if it, err = processRequest(tx, served, c); it != nil || err != nil {
+				break
+			}
+		}
+	}
 	switch {
 	case err == nil:
 		return it, nil
@@ -521,13 +565,14 @@ func drainAndCloseState(state *runtimeState, logLevel fiberlog.Level) {
 	closeWAF(state.waf, logLevel)
 }
 
-func (e *Engine) middlewareSnapshot() middlewareSnapshot {
+func (e *Engine) middlewareSnapshot(mount MiddlewareConfig) middlewareSnapshot {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
 	state := e.state
 	if state == nil {
 		return middlewareSnapshot{
+			callbacks:       e.withConfigCallbacks(mount),
 			initErr:         e.initErr,
 			waf:             e.waf,
 			wafWithOptions:  e.wafWithOptions,
@@ -539,6 +584,7 @@ func (e *Engine) middlewareSnapshot() middlewareSnapshot {
 	state.inflight.Add(1)
 
 	return middlewareSnapshot{
+		callbacks:       e.withConfigCallbacks(mount),
 		runtime:         state,
 		waf:             e.waf,
 		wafWithOptions:  e.wafWithOptions,
@@ -640,10 +686,128 @@ func defaultErrorHandler(_ fiber.Ctx, mwErr MiddlewareError) error {
 	return fiber.NewError(mwErr.StatusCode, mwErr.Message)
 }
 
-func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*types.Interruption, error) {
-	client, cport := splitRemoteAddr(req.RemoteAddr)
+// requestsAsServed returns req, which tx has inspected, the way Fiber reads it for its handlers, unless it was
+// sent that way. What was sent has to pass as well: mounted net/http handlers and upstreams go by it. It is one
+// request, under StrictRouting one more with the trailing slash, and for HEAD each comes as GET, too: at most four.
+func requestsAsServed(tx types.Transaction, req *http.Request, c fiber.Ctx) []*http.Request {
+	st, ok := tx.(plugintypes.TransactionState)
+	if !ok {
+		return nil
+	}
+	cfg, vars := c.App().Config(), st.Variables()
 
-	tx.ProcessConnection(client, cport, "", 0)
+	methods := []string{req.Method}
+	if req.Method == http.MethodHead && !cfg.DisableHeadAutoRegister { // GET handlers answer it
+		methods = append(methods, http.MethodGet)
+	}
+
+	// Escaped, the path is ASCII, so this folds no more than the router does.
+	path := req.URL.EscapedPath()
+	if !cfg.CaseSensitive {
+		path = strings.ToLower(path)
+	}
+	if strings.Contains(path, "%") {
+		path, _ = url.PathUnescape(plainSeparators.Replace(path))
+	}
+	paths := []string{"/" + strings.TrimRight(strings.TrimPrefix(path, "/"), "/")}
+	if cfg.StrictRouting && path != paths[0] {
+		// A trailing slash counts for most routes then, but not for Use handlers and optional parameters.
+		paths = append(paths, path)
+	}
+
+	// Domain routes trim every trailing dot, and go by X-Forwarded-Host behind a trusted proxy.
+	host := req.Host
+	if name := strings.TrimRight(c.Hostname(), "."); !strings.EqualFold(name, vars.ServerName().Get()) {
+		host = utils.CopyString(name)
+	}
+
+	// c.MultipartForm() folds parameter names in the header. c.Bind().Body picks its decoder by the suffix of a
+	// type, where Coraza and its recommended rules go by the start.
+	sentType := req.Header.Get(fiber.HeaderContentType)
+	contentType := string(c.Request().Header.ContentType())
+	if strings.Contains(contentType, "+") && req.ContentLength > 0 {
+		switch decoder := c.Bind().DecoderMediaType(); decoder {
+		case fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML, fiber.MIMETextXML:
+			if !strings.HasSuffix(decoder, "/"+strings.ToLower(vars.RequestBodyProcessor().Get())) {
+				contentType = decoder
+			}
+		}
+	}
+
+	sentCookie := req.Header.Get(fiber.HeaderCookie)
+	cookie := quotedCookie.ReplaceAllString(sentCookie, "=$1$2")
+	form := formAsRead(c, vars)
+
+	same := host == req.Host && contentType == sentType && cookie == sentCookie && form == nil
+	var requests []*http.Request
+	for _, method := range methods {
+		for _, path := range paths {
+			if same && method == req.Method && path == req.URL.Path {
+				continue
+			}
+			served := req.Clone(req.Context())
+			served.Method, served.Host, served.MultipartForm = method, host, form
+			if path != req.URL.Path {
+				served.URL.Path, served.URL.RawPath = path, ""
+			}
+			if contentType != sentType {
+				served.Header.Set(fiber.HeaderContentType, contentType)
+			}
+			if cookie != sentCookie {
+				served.Header.Set(fiber.HeaderCookie, cookie)
+			}
+			served.Body = io.NopCloser(bytes.NewReader(c.Request().Body()))
+			requests = append(requests, served)
+		}
+	}
+	return requests
+}
+
+// formAsRead returns the form of the request with each file under the name handlers get, or nil if that is how
+// Coraza has read the files, or if it has read no form.
+func formAsRead(c fiber.Ctx, vars plugintypes.TransactionVariables) *multipart.Form {
+	if len(vars.MultipartName().FindAll()) == 0 {
+		return nil
+	}
+	form, err := c.MultipartForm()
+	if err != nil { // another multipart type
+		return nil
+	}
+
+	files, same := 0, true
+	for name, parts := range form.File {
+		files += len(parts)
+		read := vars.Files().Get(name)
+		for _, part := range parts {
+			same = same && slices.Contains(read, part.Filename)
+		}
+	}
+	if same && len(vars.FilesNames().FindAll()) >= files {
+		return nil
+	}
+
+	named := &multipart.Form{Value: form.Value, File: make(map[string][]*multipart.FileHeader, len(form.File))}
+	for name, parts := range form.File {
+		for _, part := range parts {
+			file := *part
+			file.Header = maps.Clone(part.Header)
+			file.Header.Set(fiber.HeaderContentDisposition, multipart.FileContentDisposition(name, file.Filename))
+			named.File[name] = append(named.File[name], &file)
+		}
+	}
+	return named
+}
+
+func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*types.Interruption, error) {
+	st, exposed := tx.(plugintypes.TransactionState)
+
+	client, cport := splitRemoteAddr(req.RemoteAddr)
+	// An address without a port, such as that of a unix socket, leaves both unset, as in Coraza's connector.
+	server, port, _ := net.SplitHostPort(c.LocalAddr().String())
+	server, _, _ = strings.Cut(server, "%") // @ipMatch reads no zone, and c.IP() has none either
+	sport, _ := strconv.Atoi(port)
+
+	tx.ProcessConnection(client, cport, server, sport)
 	tx.ProcessURI(req.URL.String(), req.Method, req.Proto)
 
 	for k, values := range req.Header {
@@ -673,20 +837,18 @@ func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*type
 
 		// No cut at BodyLimit: a re-serialized form can be longer than what was received.
 		body := io.Reader(req.Body)
-		var st plugintypes.TransactionState
 		wantBody := 0
 		contentType := req.Header.Get(fiber.HeaderContentType)
 		if c.IsMultipart() || corazaReadsMultipart(contentType) {
-			form, err := multipartFormBody(c, contentType, body)
+			if !exposed {
+				return nil, fmt.Errorf("%w: transaction does not expose its variables", errMultipartForm)
+			}
+			form, err := multipartFormBody(c, contentType, body, req.MultipartForm)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", errMultipartForm, err)
 			}
 			body = form
 			wantBody = form.Len()
-			var ok bool
-			if st, ok = tx.(plugintypes.TransactionState); !ok {
-				return nil, fmt.Errorf("%w: transaction does not expose its body processor", errMultipartForm)
-			}
 			// A forced RAW or URLENCODED processor inspects bytes: give it the form handlers parse,
 			// first so raw bytes cannot spend the argument limit, then the body raw readers get.
 			if !strings.EqualFold(st.Variables().RequestBodyProcessor().Get(), "MULTIPART") {
@@ -713,7 +875,34 @@ func processRequest(tx types.Transaction, req *http.Request, c fiber.Ctx) (*type
 		}
 	}
 
-	return tx.ProcessRequestBody()
+	it, err := tx.ProcessRequestBody()
+	if it != nil || err != nil || !exposed {
+		return it, err
+	}
+	return nil, checkPartsRead(tx, st, req.Header.Get(fiber.HeaderContentType))
+}
+
+// checkPartsRead returns an error if Coraza stopped early in a multipart body: the rules were not shown its rest.
+func checkPartsRead(tx types.Transaction, st plugintypes.TransactionState, contentType string) error {
+	vars := st.Variables()
+	// ProcessPartial can cut a body inside a part, and a rule can pick this processor for any type.
+	if vars.RequestBodyProcessorError().Get() != "1" || vars.InboundDataError().Get() == "1" ||
+		!strings.EqualFold(vars.RequestBodyProcessor().Get(), "MULTIPART") ||
+		!strings.HasPrefix(strings.TrimSpace(strings.ToLower(contentType)), "multipart/") {
+		return nil
+	}
+
+	// Interrupt leaves DetectionOnly unblocked.
+	st.Interrupt(&types.Interruption{Action: "deny", Status: http.StatusBadRequest})
+	if !tx.IsInterrupted() {
+		return nil
+	}
+	err := errors.New(vars.RequestBodyProcessorErrorMsg().Get())
+	if corazaReadsMultipart(contentType) {
+		// multipartFormBody checked the parts, so this is a file Coraza could not store.
+		return err
+	}
+	return fmt.Errorf("%w: %w", errMultipartForm, err)
 }
 
 // decodeRequestBody undoes the Content-Encoding in place so Coraza and all readers see the same
@@ -738,52 +927,48 @@ func decodeRequestBody(fiberReq *fasthttp.Request, req *http.Request, bodyLimit 
 	if len(codings) == 0 || len(fiberReq.Body()) == 0 {
 		return nil
 	}
-	if len(codings) > maxContentCodings {
-		return fmt.Errorf("%d content codings exceed the limit of %d", len(codings), maxContentCodings)
+	// A decoder's work grows with what it reads, and only the first one reads no more than was received.
+	if len(codings) > 1 {
+		return fmt.Errorf("%d content codings, only one is supported", len(codings))
 	}
 
-	// Codings are listed in the order they were applied.
-	for _, coding := range slices.Backward(codings) {
-		var (
-			body []byte
-			err  error
-		)
-		switch coding {
-		case fiber.StrGzip, "x-gzip":
-			body, err = fiberReq.BodyGunzipWithLimit(bodyLimit)
-		case fiber.StrBr, fiber.StrBrotli:
-			body, err = fiberReq.BodyUnbrotliWithLimit(bodyLimit)
-		case fiber.StrDeflate:
-			body, err = fiberReq.BodyInflateWithLimit(bodyLimit)
-		case fiber.StrZstd:
-			body, err = fiberReq.BodyUnzstdWithLimit(bodyLimit)
-		default:
-			err = fmt.Errorf("unsupported content coding %q", coding)
-		}
-		if err != nil {
-			return err
-		}
-		// Pool the replaced buffer only at the request's reset: BodyRaw results taken ahead of
-		// this middleware may still alias it.
-		keep := fiberReq.KeepBodyBuffer
-		fiberReq.KeepBodyBuffer = true
-		fiberReq.SetBodyRaw(body)
-		fiberReq.KeepBodyBuffer = keep
+	var (
+		body []byte
+		err  error
+	)
+	switch codings[0] {
+	case fiber.StrGzip, "x-gzip":
+		body, err = fiberReq.BodyGunzipWithLimit(bodyLimit)
+	case fiber.StrBr, fiber.StrBrotli:
+		body, err = fiberReq.BodyUnbrotliWithLimit(bodyLimit)
+	case fiber.StrDeflate:
+		body, err = fiberReq.BodyInflateWithLimit(bodyLimit)
+	case fiber.StrZstd:
+		body, err = fiberReq.BodyUnzstdWithLimit(bodyLimit)
+	default:
+		err = fmt.Errorf("unsupported content coding %q", codings[0])
 	}
+	if err != nil {
+		return err
+	}
+	mediaType, _, _ := strings.Cut(req.Header.Get(fiber.HeaderContentType), ";")
+	if strings.EqualFold(strings.TrimSpace(mediaType), fiber.MIMEApplicationForm) &&
+		bytes.Count(bytes.TrimRight(body, "&"), []byte("&")) >= maxDecodedFormArgs {
+		return fmt.Errorf("form has more than %d arguments: %w", maxDecodedFormArgs, fasthttp.ErrBodyTooLarge)
+	}
+
+	// Pool the replaced buffer only at the request's reset: BodyRaw results taken ahead of
+	// this middleware may still alias it.
+	keep := fiberReq.KeepBodyBuffer
+	fiberReq.KeepBodyBuffer = true
+	fiberReq.SetBodyRaw(body)
+	fiberReq.KeepBodyBuffer = keep
 
 	for _, name := range names {
 		fiberReq.Header.Del(name)
 	}
-	body := fiberReq.Body()
 	fiberReq.Header.SetContentLength(len(body))
 	req.Body = io.NopCloser(bytes.NewReader(body))
-
-	// A reader ahead of this middleware may have parsed PostArgs from the encoded body.
-	postArgs := fiberReq.PostArgs()
-	postArgs.Reset()
-	if bytes.HasPrefix(fiberReq.Header.ContentType(), []byte(fiber.MIMEApplicationForm)) {
-		postArgs.ParseBytes(body)
-	}
 
 	return nil
 }
@@ -807,13 +992,17 @@ func hasControl(s string) bool {
 }
 
 // multipartFormBody writes the form the handlers read under the boundary Coraza
-// reads, so Coraza inspects exactly the parts the handlers see.
-func multipartFormBody(c fiber.Ctx, contentType string, body io.Reader) (*bytes.Buffer, error) {
+// reads, so Coraza inspects exactly the parts the handlers see. named, if set, is
+// that form from formAsRead.
+func multipartFormBody(c fiber.Ctx, contentType string, body io.Reader, named *multipart.Form) (*bytes.Buffer, error) {
 	// First, so ReadForm's part and header limits bound the walk below, and so the check,
 	// Coraza and the handlers use the same boundary.
 	form, err := c.MultipartForm()
 	if err != nil {
 		return nil, err
+	}
+	if named != nil {
+		form = named
 	}
 
 	_, params, err := mime.ParseMediaType(contentType)
@@ -843,12 +1032,17 @@ func multipartFormBody(c fiber.Ctx, contentType string, body io.Reader) (*bytes.
 		if hasControl(name) {
 			return nil, errors.New("form has a field name with control characters")
 		}
-		// Handlers read a filename without trailing separators; Coraza's FILES keeps them.
 		for _, fh := range files {
+			for key := range fh.Header {
+				if strings.Contains(key, " ") { // Coraza would stop reading there
+					return nil, errors.New("form has a part header name with a space")
+				}
+			}
 			_, params, err := mime.ParseMediaType(fh.Header.Get(fiber.HeaderContentDisposition))
 			if err != nil {
 				return nil, err
 			}
+			// Handlers read a filename without trailing separators; Coraza's FILES keeps them.
 			if !strings.HasSuffix(params["filename"], fh.Filename) {
 				return nil, errors.New("form has a filename handlers read shortened")
 			}
@@ -922,11 +1116,6 @@ func convertFiberToStdRequest(c fiber.Ctx) (*http.Request, error) {
 	req, err := adaptor.ConvertRequest(c, false)
 	if err != nil {
 		return nil, err
-	}
-
-	// Header values alias the Fiber request, whose Content-Length decodeRequestBody rewrites.
-	if cl := req.Header[fiber.HeaderContentLength]; len(cl) > 0 && len(req.Header[fiber.HeaderContentEncoding]) > 0 {
-		cl[0] = strings.Clone(cl[0])
 	}
 
 	req.RemoteAddr = net.JoinHostPort(c.IP(), c.Port())

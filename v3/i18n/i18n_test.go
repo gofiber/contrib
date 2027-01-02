@@ -426,6 +426,17 @@ func TestLocalizeAcceptLanguageHeader(t *testing.T) {
 		"fr-FR,fr;q=0.9":                      "hello",
 		"*":                                   "hello",
 		"not a language":                      "hello",
+		strings.Repeat("nl,", 31) + "zh":      "你好",
+		strings.Repeat("nl,", 32) + "zh":      "hello", // only the first 32 languages count
+		strings.Repeat(" ,", 100) + "zh-CN":   "你好",    // blank entries are none
+		strings.Repeat("\u00a0,", 32) + "zh":  "你好",
+		"zh-CN en;q=0.9":                      "你好", // a blank for a comma
+		strings.Repeat("nl ", 32) + "zh":      "hello",
+		"en; q=0.1, zh":                       "你好", // but not in a quality
+		"zh-CN en; q=0.9":                     "你好",
+		"en ; q = 0.1 zh":                     "你好",
+		"zh-CN,en;,fr":                        "你好", // an empty one
+		"zh-CN;,qu":                           "你好", // with Quechua behind it
 	} {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
 		require.NoError(t, err)
@@ -452,6 +463,73 @@ func TestLocalizeAcceptLanguageRepeatedLines(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	assert.Equal(t, "你好", string(body))
+}
+
+// inRequest runs f in the handler of a request.
+func inRequest(t *testing.T, f func(c fiber.Ctx)) {
+	t.Helper()
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		f(c)
+		return nil
+	})
+	resp, err := makeRequest(language.Und, "", app)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+}
+
+// Not parallel: it counts allocations.
+func TestLocalizeMatchesListOncePerRequest(t *testing.T) {
+	inRequest(t, func(c fiber.Ctx) {
+		perMessage := func(list string) float64 {
+			c.Request().Header.Set(fiber.HeaderAcceptLanguage, list)
+			return testing.AllocsPerRun(10, func() { sharedTranslator.MustLocalize(c, "welcome") })
+		}
+		assert.InDelta(t, perMessage("zh-CN"), perMessage("ak,bn,cy"+strings.Repeat(",nl-u-rg-bezzzz", 300)), 2)
+	})
+}
+
+func TestLocalizeFollowsLangHandler(t *testing.T) {
+	t.Parallel()
+
+	handler := func(c fiber.Ctx, _ string) string { return c.Get(fiber.HeaderAcceptLanguage) }
+	translator := New(&Config{LangHandler: handler})
+	english := New(&Config{LangHandler: handler, AcceptLanguages: []language.Tag{language.English}})
+	inRequest(t, func(c fiber.Ctx) {
+		for lang, want := range map[string]string{"zh-CN": "你好", "en-US": "hello"} {
+			c.Request().Header.Set(fiber.HeaderAcceptLanguage, lang)
+			assert.Equal(t, want, translator.MustLocalize(c, "welcome"), lang)
+			assert.Equal(t, "hello", english.MustLocalize(c, "welcome"), lang)
+		}
+	})
+}
+
+func TestLocalizeFromSeveralGoroutines(t *testing.T) {
+	t.Parallel()
+
+	translator := New(&Config{LangHandler: func(fiber.Ctx, string) string { return "zh-CN" }})
+	inRequest(t, func(c fiber.Ctx) {
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() { assert.Equal(t, "你好", translator.MustLocalize(c, "welcome")) })
+		}
+		wg.Wait()
+	})
+}
+
+func TestLocalizeWithoutRequest(t *testing.T) {
+	t.Parallel()
+
+	translator := New(&Config{
+		DefaultLanguage: language.Chinese,
+		LangHandler:     func(fiber.Ctx, string) string { return "fr-FR" },
+	})
+	var released fiber.Ctx
+	inRequest(t, func(c fiber.Ctx) { released = c })
+	// Without a match it is the default language, not another one in the script of the list.
+	for _, ctx := range []fiber.Ctx{nil, released} {
+		assert.Equal(t, "你好", translator.MustLocalize(ctx, "welcome"))
+	}
 }
 
 func TestLocalizeFallsBackToDefaultLanguage(t *testing.T) {

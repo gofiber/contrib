@@ -121,9 +121,13 @@ The LoadShed middleware in Fiber offers various configuration options to tailor 
 | Criteria | `LoadCriteria`             | Interface for defining load shedding criteria.          | `&CPULoadCriteria{...}` |
 | OnShed   | `func(c fiber.Ctx) error` | Function to be executed if a request should be declined. Its result is the answer: returning `nil` without writing to the response sends an empty 200. Return `c.Next()` to let the request through. | `nil`                   |
 
+A refused request carries `Cache-Control: no-store` unless the handler sets another value.
+
 ## LoadCriteria
 
 LoadCriteria is an interface in the LoadShed middleware that defines the criteria for determining when to shed load in the system. Different implementations of this interface can use various metrics and algorithms to decide when and how to shed incoming requests to maintain system performance.
+
+`Metric` gets a context that ends with `c.Context()` and has the values of `c.Locals`; do not rely on its type. Set a deadline in front of this middleware, or in `Metric` itself, to limit the calls it makes. If `Metric` returns an error, the request is let through, unless `c.Context()` has ended: then it is rejected.
 
 ### CPULoadCriteria
 
@@ -142,7 +146,7 @@ LoadCriteria is an interface in the LoadShed middleware that defines the criteri
 
 `CPULoadCriteria` determines the load on the system based on CPU usage and decides whether to shed incoming requests. It operates on the following principles:
 
-- **CPU Usage Measurement**: It measures the CPU usage over a specified interval. The default getter does not count the time a CPU idles while waiting for I/O (Linux `iowait`).
+- **CPU Usage Measurement**: It averages the CPU usage over the last `Interval`. To follow the load, it calls `Getter` for a tenth of the `Interval` at a time, but for at least 100 ms. The default getter measures for at least a second on macOS, and does not count the time a CPU idles while waiting for I/O (Linux `iowait`).
 - **Thresholds**: Utilizes `LowerThreshold` and `UpperThreshold` values to decide when to start shedding requests.
 - **Proportional Rejection Probability**:
   - **Below `LowerThreshold`**: No requests are rejected, as the system is considered under acceptable load.

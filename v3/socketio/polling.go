@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -71,11 +74,12 @@ type pollQueue struct {
 	mu     sync.Mutex
 	frames [][]byte
 	closed bool
-	// terminal counts the trailing frames that end the session (SIO
-	// DISCONNECT and EIO CLOSE, queued by Close). They stay at the tail:
-	// enqueue drops ordinary frames once they are queued, and drain
-	// carries them whatever the byte cap.
-	terminal int
+	// terminal is set once the packet is queued that tells the client why
+	// the session ends, SIO DISCONNECT or CONNECT_ERROR. It stays the last:
+	// enqueue drops ordinary frames from then on.
+	terminal bool
+	// head is the session's eventHead, for the frames that lack it.
+	head []byte
 	// notify is closed by the next signalLocked call after a successful
 	// enqueue or close, waking every blocked drain. It is recreated by
 	// drain after consuming frames so the next enqueue starts a fresh
@@ -104,8 +108,8 @@ type enqueueResult int
 
 const (
 	// enqueueOK indicates the frame was buffered (or silently dropped
-	// because the queue was already closed or the packets that end the
-	// session were already queued, to match post-disconnect best-effort
+	// because the queue was already closed or the packet that ends the
+	// session was already queued, to match post-disconnect best-effort
 	// semantics).
 	enqueueOK enqueueResult = iota
 	// enqueueDroppedQueueFull indicates the queue is full and
@@ -124,7 +128,7 @@ const (
 func (q *pollQueue) enqueue(frame []byte) enqueueResult {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed || q.terminal > 0 {
+	if q.closed || q.terminal {
 		return enqueueOK
 	}
 	if PollQueueMaxFrames > 0 && len(q.frames) >= PollQueueMaxFrames {
@@ -138,35 +142,32 @@ func (q *pollQueue) enqueue(frame []byte) enqueueResult {
 	return enqueueOK
 }
 
-// enqueueTerminal appends the packets that end a session, SIO DISCONNECT
-// and EIO CLOSE, past PollQueueMaxFrames: they are two small fixed frames,
-// and a peer that drained a queue an EventClose listener filled must still
-// learn the session is over rather than meet an unknown sid on its next
-// poll. Both land together, so one drain delivers both, and drain keeps
-// them inside its byte cap. A no-op once the queue is closed or they are
-// already queued.
-func (q *pollQueue) enqueueTerminal(frames ...[]byte) {
+// enqueueTerminal appends the packet that tells the client why the session
+// ends, past PollQueueMaxFrames: it is a small frame, and a peer that drained
+// a queue an EventClose listener filled must still learn the session is over
+// rather than meet an unknown sid on its next poll. A no-op once the queue is
+// closed or such a packet is already queued.
+func (q *pollQueue) enqueueTerminal(frame []byte) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed || q.terminal > 0 {
+	if q.closed || q.terminal {
 		return
 	}
-	q.frames = append(q.frames, frames...)
-	q.terminal = len(frames)
+	q.frames = append(q.frames, frame)
+	q.terminal = true
 	q.signalLocked()
 }
 
 // close releases any blocked drain and marks the queue terminal: future
 // enqueue calls become no-ops, and a drain that finds an empty buffer
-// returns the closed flag. Idempotent.
-func (q *pollQueue) close() {
+// returns the closed flag. Idempotent. It reports whether a terminal packet
+// tells the client why.
+func (q *pollQueue) close() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed {
-		return
-	}
 	q.closed = true
 	q.signalLocked()
+	return q.terminal
 }
 
 // drain blocks until at least one frame is available, ctx is done, or
@@ -175,49 +176,29 @@ func (q *pollQueue) close() {
 // frame larger than maxBytes is emitted alone rather than blocking
 // forever. The closed flag indicates the session has terminated.
 //
-// Once the packets that end the session are queued, the drain that finds
-// them carries them whatever else is buffered: the sid is released right
-// after Close, so a second drain never comes. They are reserved out of
-// the byte cap first and the ordinary prefix that still fits goes ahead
-// of them; the rest is dropped.
-//
 // On ctx expiry returns (nil, false). On close with empty buffer returns
 // (nil, true).
 func (q *pollQueue) drain(ctx context.Context, maxBytes int) ([][]byte, bool) {
 	for {
 		q.mu.Lock()
 		if len(q.frames) > 0 {
-			ordinary, budget := q.frames, maxBytes
-			var terminal [][]byte
-			if q.terminal > 0 {
-				ordinary = q.frames[:len(q.frames)-q.terminal]
-				terminal = q.frames[len(q.frames)-q.terminal:]
-				for _, f := range terminal {
-					budget -= len(f) + 1
-				}
-			}
 			taken := make([][]byte, 0, len(q.frames))
 			var size int
 			i := 0
-			for ; i < len(ordinary); i++ {
-				f := ordinary[i]
+			for ; i < len(q.frames); i++ {
+				f := q.frames[i]
 				add := len(f)
+				if isShared(f) {
+					add += len(q.head)
+				}
 				if i > 0 {
 					add++
 				}
-				if maxBytes > 0 && size+add > budget && (len(taken) > 0 || terminal != nil) {
+				if maxBytes > 0 && size+add > maxBytes && len(taken) > 0 {
 					break
 				}
 				taken = append(taken, f)
 				size += add
-			}
-			if terminal != nil {
-				if dropped := len(ordinary) - i; dropped > 0 {
-					logf("warn", "poll_close_drop", "dropped", dropped, "cap", maxBytes)
-				}
-				taken = append(taken, terminal...)
-				i = len(q.frames)
-				q.terminal = 0
 			}
 			// Truncate in place to retain the backing array across
 			// drain cycles. nil out the slots we are dropping so the
@@ -299,9 +280,9 @@ func writePollingError(c fiber.Ctx, code int) error {
 // Engine.IO error codes:
 //
 //	0 Transport unknown      - reserved (transport-validated upstream)
-//	1 Session ID unknown     - sid query has no matching session
+//	1 Session ID unknown     - sid query has no matching session on this endpoint
 //	2 Bad handshake method   - new session opened with non-GET
-//	3 Bad request            - JSONP, transport mismatch, malformed
+//	3 Bad request            - JSONP, WebSocket upgrade, transport mismatch, malformed
 //	4 Forbidden              - Origin refused by websocket.Config
 //	5 Unsupported protocol   - EIO != 4 (validated upstream)
 func handlePolling(c fiber.Ctx, guard *pollingGuard, callback func(kws *Websocket)) (handled bool, err error) {
@@ -315,6 +296,10 @@ func handlePolling(c fiber.Ctx, guard *pollingGuard, callback func(kws *Websocke
 	}
 	if !guard.originAllowed(c) {
 		return true, writePollingError(c, 4)
+	}
+	// A Next or a middleware that lets only upgrades through took this for one.
+	if c.IsWebSocket() {
+		return true, writePollingError(c, 3)
 	}
 	if c.Query("j") != "" {
 		// JSONP polling fallback is not implemented. Reject cleanly so
@@ -339,7 +324,7 @@ func handlePolling(c fiber.Ctx, guard *pollingGuard, callback func(kws *Websocke
 		if method != fiber.MethodGet {
 			return true, writePollingError(c, 2)
 		}
-		return true, openPollingSession(c, callback)
+		return true, openPollingSession(c, guard, callback)
 	}
 
 	// sid is the Engine.IO id, not the pool UUID: resolve it only through eioSessions.
@@ -351,11 +336,16 @@ func handlePolling(c fiber.Ctx, guard *pollingGuard, callback func(kws *Websocke
 		// sid resolves to a non-polling session: transport mismatch.
 		return true, writePollingError(c, 3)
 	}
+	// Another endpoint, or another handler on this one, may check less than where the session was opened.
+	if kws.pollEndpoint != newPollingEndpoint(c) || (kws.pollGuard != guard && !kws.pollGuard.allows(c)) {
+		return true, writePollingError(c, 1)
+	}
 
 	switch method {
 	case fiber.MethodGet:
 		return true, drainPolling(c, kws)
 	case fiber.MethodPost:
+		kws.originUnknown.Store(false)
 		return true, ingestPolling(c, kws)
 	default:
 		return true, writePollingError(c, 2)
@@ -383,8 +373,29 @@ func newPollingGuard(config []websocket.Config) *pollingGuard {
 	return g
 }
 
+// allows reports whether the handler of this guard would serve the request.
+func (g *pollingGuard) allows(c fiber.Ctx) bool {
+	return (g.next == nil || !g.next(c)) && g.originAllowed(c)
+}
+
+// pollingEndpoint is where a polling session was opened. eioSessions is one for
+// the process, but the same sid sent to another app, host or path passes other
+// middleware.
+type pollingEndpoint struct {
+	app  *fiber.App
+	host string
+	path string
+}
+
+func newPollingEndpoint(c fiber.Ctx) pollingEndpoint {
+	// As sent, since middleware can rewrite c.Path.
+	path, _, _ := strings.Cut(c.OriginalURL(), "?")
+	return pollingEndpoint{c.App(), utils.CopyString(c.Hostname()), utils.CopyString(path)}
+}
+
 // originAllowed matches Origin as the upgrader does, except that a GET may omit
-// it: browsers send none on a same-origin GET, and CONNECT only arrives by POST.
+// it: browsers send none on a same-origin GET. Nor do they when another site has
+// them load a page or an image, see Websocket.originUnknown.
 func (g *pollingGuard) originAllowed(c fiber.Ctx) bool {
 	if len(g.origins) == 0 {
 		return true
@@ -405,9 +416,11 @@ func (g *pollingGuard) originAllowed(c fiber.Ctx) bool {
 // OPEN packet as the response body. The user callback is deferred until the
 // first SIO CONNECT POST so polling preserves the same callback ordering as
 // the WebSocket path: EIO OPEN -> SIO CONNECT -> SIO CONNECT ACK -> callback.
-func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
+func openPollingSession(c fiber.Ctx, guard *pollingGuard, callback func(kws *Websocket)) error {
 	kws := newWebsocket()
 	kws.pollQ = newPollQueue()
+	kws.pollEndpoint, kws.pollGuard = newPollingEndpoint(c), guard
+	kws.originUnknown.Store(len(guard.origins) > 0 && c.Get(fiber.HeaderOrigin) == "")
 
 	// Snapshot per-request state into immutable lookup maps. fasthttp
 	// recycles its RequestCtx after the handler returns, so capturing
@@ -473,16 +486,33 @@ func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
 		localsSnap[k] = v
 	})
 
+	// These answer as Fiber's getters do: an empty value counts as missing,
+	// "*" and "+" are the first wildcard and plus parameter, and parameter
+	// names are compared as the app is configured.
 	newLookupFunc := func(m map[string]string) func(string, ...string) string {
 		return func(key string, def ...string) string {
-			if v, ok := m[key]; ok {
+			if v := m[key]; v != "" || len(def) == 0 {
 				return v
 			}
-			if len(def) > 0 {
-				return def[0]
-			}
-			return ""
+			return def[0]
 		}
+	}
+	foldParams := !c.App().Config().CaseSensitive
+	param := newLookupFunc(paramsSnap)
+	kws.Params = func(key string, def ...string) string {
+		if key == "*" || key == "+" {
+			key += "1"
+		}
+		if _, ok := paramsSnap[key]; !ok && foldParams {
+			// Names that differ only in case all hold the value of the first.
+			for name := range paramsSnap {
+				if utils.EqualFold(name, key) {
+					key = name
+					break
+				}
+			}
+		}
+		return param(key, def...)
 	}
 	kws.Locals = func(key any) any {
 		// fasthttp stores []byte keys as strings; a slice cannot key a map.
@@ -491,7 +521,6 @@ func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
 		}
 		return localsSnap[key]
 	}
-	kws.Params = newLookupFunc(paramsSnap)
 	kws.Query = newLookupFunc(queriesSnap)
 	kws.Cookies = newLookupFunc(cookiesSnap)
 	kws.pollCallback = callback
@@ -528,6 +557,7 @@ func openPollingSession(c fiber.Ctx, callback func(kws *Websocket)) error {
 			}
 		}))
 	}
+	kws.refuseDuringShutdown()
 
 	c.Set(fiber.HeaderContentType, "text/plain; charset=UTF-8")
 	c.Set(fiber.HeaderCacheControl, "no-store")
@@ -577,12 +607,21 @@ func drainPolling(c fiber.Ctx, kws *Websocket) error {
 	// either drains new frames or blocks on its own context.
 	kws.pollGate.Store(false)
 
-	body := encodePollingFrames(frames)
-
 	c.Set(fiber.HeaderContentType, "text/plain; charset=UTF-8")
 	c.Set(fiber.HeaderCacheControl, "no-store")
 
+	if slices.ContainsFunc(frames, isShared) {
+		return sendPollingFrames(c, frames, kws.pollQ.head)
+	}
+	body := encodePollingFrames(frames)
 	if len(body) == 0 {
+		if closed && kws.pollQ.terminal {
+			// Why has been delivered, so here is the end. Never in one
+			// payload: socket.io-client acts on an EIO CLOSE before the
+			// packets in front of it, as on a lost transport.
+			kws.releaseEIOSession()
+			return c.Send([]byte{eioClose})
+		}
 		if closed {
 			// Session terminated and nothing left to deliver. Match the
 			// engine.io reference: report unknown sid so the client
@@ -600,6 +639,26 @@ func drainPolling(c fiber.Ctx, kws *Websocket) error {
 		return c.Send(nil)
 	}
 	return c.Send(body)
+}
+
+// sendPollingFrames answers a poll with frames of which some are shared. They
+// are not joined: every session polling at the time would hold a copy.
+func sendPollingFrames(c fiber.Ctx, frames [][]byte, head []byte) error {
+	var body net.Buffers
+	for i, f := range frames {
+		if i > 0 {
+			body = append(body, []byte{eioPacketSeparator})
+		}
+		if isShared(f) {
+			body = append(body, head)
+		}
+		body = append(body, f)
+	}
+	size := 0
+	for _, part := range body {
+		size += len(part)
+	}
+	return c.SendStream(&body, size)
 }
 
 // encodePollingBinary returns the Engine.IO v4 polling text encoding of
@@ -644,25 +703,31 @@ func encodePollingFrames(frames [][]byte) []byte {
 // of RS-separated EIO packets, dispatches each through the same packet
 // pipeline used by the WebSocket read loop, and responds with the
 // engine.io literal "ok" body.
+//
+// Concurrent POSTs on the same sid are rejected like concurrent GETs, see
+// drainPolling.
 func ingestPolling(c fiber.Ctx, kws *Websocket) error {
-	// Serialise POSTs per session before the body is materialised, not
-	// after. Body() is not a free read of what fasthttp already holds: a
-	// Content-Encoding body is decompressed into a fresh buffer sized by
+	// Before the body is read, not after: decoding one takes a buffer of up to
 	// the app's BodyLimit rather than PollingMaxBufferSize, and
-	// fiber.Config.Immutable copies even an identity body. Taking the gate
-	// first means overlapping POSTs for one session queue before paying
-	// for that buffer, so a hostile client cannot multiply it by firing
-	// requests in parallel while an earlier one sits in a callback.
-	kws.postGate.Lock()
-	defer kws.postGate.Unlock()
+	// fiber.Config.Immutable copies even a plain one.
+	if !kws.postGate.CompareAndSwap(false, true) {
+		return writePollingError(c, 3)
+	}
+	defer kws.postGate.Store(false)
 
-	// The POST ahead of us may have torn the session down (e.g. refused auth), or Close may have begun.
+	// The POST before this one may have torn the session down (e.g. refused auth), or Close may have begun.
 	if !kws.acceptsInbound() {
 		return writePollingError(c, 1)
 	}
 
-	src := c.Body()
-	if PollingMaxBufferSize > 0 && len(src) > PollingMaxBufferSize {
+	if !cheapToDecode(c) {
+		c.Set(fiber.HeaderAcceptEncoding, "gzip, deflate")
+		return writePollingError(c, 3)
+	}
+
+	// Not c.Body, which returns the text of an error in the body's place.
+	src, err := c.Bind().BodyBytes()
+	if errors.Is(err, fiber.ErrRequestEntityTooLarge) || (PollingMaxBufferSize > 0 && len(src) > PollingMaxBufferSize) {
 		// Tear the session down: matching the WebSocket SetReadLimit
 		// behaviour, an oversized inbound payload is a protocol-level
 		// error, not just a single-request rejection. Without this an
@@ -670,6 +735,11 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 		// sessions alive in the pool until heartbeat reaps them.
 		kws.fireEvent(EventError, nil, ErrPollingBodyTooLarge)
 		kws.disconnected(ErrPollingBodyTooLarge)
+		return writePollingError(c, 3)
+	}
+	if err != nil {
+		// The packets it carried are lost, as after a failed read of a WebSocket.
+		kws.disconnected(fmt.Errorf("socketio: read polling POST: %w", err))
 		return writePollingError(c, 3)
 	}
 
@@ -728,7 +798,7 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 				kws.fireEvent(EventError, packet, decErr)
 				continue
 			}
-			kws.fireEvent(EventMessage, decoded[:n], nil)
+			kws.fireInbound(EventMessage, decoded[:n])
 			continue
 		}
 		// packet is a sub-slice of the body buffer we already copied
@@ -741,4 +811,21 @@ func ingestPolling(c fiber.Ctx, kws *Websocket) error {
 	c.Set(fiber.HeaderContentType, "text/html")
 	c.Set(fiber.HeaderCacheControl, "no-store")
 	return c.Status(http.StatusOK).SendString("ok")
+}
+
+// cheapToDecode reports whether c.Body() has at most one gzip or deflate coding to undo.
+// BodyLimit bounds the size of the result, not the work: br can be slow for its size, and codings add up.
+func cheapToDecode(c fiber.Ctx) bool {
+	codings := 0
+	list := strings.ToLower(strings.Join(c.GetAll(fiber.HeaderContentEncoding), ","))
+	for coding := range strings.SplitSeq(list, ",") {
+		switch utils.TrimSpace(coding) {
+		case "", fiber.StrIdentity:
+		case fiber.StrGzip, "x-gzip", fiber.StrDeflate:
+			codings++
+		default:
+			return false
+		}
+	}
+	return codings <= 1
 }

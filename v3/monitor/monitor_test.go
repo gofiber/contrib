@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -237,6 +238,136 @@ func TestCustomErrorHandlerStatusIsRecorded(t *testing.T) {
 	assert.Equal(t, "custom response", string(body))
 	assert.Equal(t, uint64(1), m.status4.Load())
 	assert.Zero(t, m.status5.Load())
+}
+
+// A chain restarted after monitor returns its error to whoever restarted it, and each instance counts the request once.
+// Monitor is done with the request when middleware in front of it restarts routing, also if the chain panicked.
+func TestRestartedRouting(t *testing.T) {
+	for path, counted := range map[string]int{"/after": 1, "/in-front": 2, "/panics": 1} {
+		t.Run(path, func(t *testing.T) {
+			first, second := mustInstrumentingMiddleware(t), mustInstrumentingMiddleware(t)
+			handled := 0
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				if handled++; handled < 10 { // without a limit, a failure would overflow the stack
+					c.Path("/error")
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(func(c fiber.Ctx) error {
+				if path == "/after" || c.Path() != path {
+					return c.Next()
+				}
+				func() {
+					defer func() { assert.Equal(t, path == "/panics", recover() != nil) }()
+					assert.NoError(t, c.Next())
+				}()
+				c.Path("/missing")
+				return c.RestartRouting()
+			}, first.handler(), second.handler())
+			app.Get("/panics", func(fiber.Ctx) error { panic("handler") })
+			app.Get("/after", func(c fiber.Ctx) error {
+				c.Path("/missing")
+				err := c.RestartRouting()
+				assert.ErrorIs(t, err, fiber.ErrNotFound)
+				return err
+			})
+
+			resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, path, nil))
+			require.NoError(t, err)
+			assert.NoError(t, resp.Body.Close())
+			assert.Equal(t, fiber.StatusNotFound, resp.StatusCode)
+			assert.Equal(t, counted, handled)
+			for _, m := range []*middleware{first, second} {
+				assert.Equal(t, uint64(counted), m.status4.Load())
+			}
+		})
+	}
+}
+
+// A timed-out handler goes on using its request, also when the error handler restarted routing to it. Middleware in front
+// gets the error of the timeout, also if the error handler kept it or returned another one.
+func TestRestartedChainTimesOut(t *testing.T) {
+	for _, returns := range []func(error) error{
+		func(err error) error { return err },
+		func(error) error { return nil },
+		func(error) error { return fiber.ErrNotFound },
+	} {
+		m := mustInstrumentingMiddleware(t)
+		app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+			c.Path("/slow")
+			return returns(c.RestartRouting())
+		}})
+		app.Use(func(c fiber.Ctx) error {
+			err := c.Next()
+			assert.Equal(t, fiber.ErrServiceUnavailable, err)
+			return err
+		}, m.handler())
+		var status int
+		var mark any
+		answered, done := make(chan struct{}), make(chan struct{})
+		app.Get("/slow", timeout.New(func(c fiber.Ctx) error {
+			defer close(done)
+			<-answered
+			status, mark = c.Response().StatusCode(), c.Locals(handlingErrorKey{m})
+			return nil
+		}, timeout.Config{Timeout: 10 * time.Millisecond}))
+
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/missing", nil))
+		close(answered)
+		require.NoError(t, err)
+		assert.NoError(t, resp.Body.Close())
+		assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+		assert.Equal(t, uint64(1), m.status5.Load())
+		<-done
+		assert.Equal(t, fiber.StatusOK, status, "the response was written to")
+		assert.NotNil(t, mark, "the locals were written to")
+	}
+}
+
+// Fiber runs the Use chain for a request it refused to read, and then the error handler, once, for the refusal.
+func TestRefusedRequestIsLeftToFiber(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	fails := func(fiber.Ctx) error { return fiber.ErrForbidden }
+	answers := func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNoContent) }
+	timesOut := timeout.New(func(fiber.Ctx) error { <-release; return nil }, timeout.Config{Timeout: 10 * time.Millisecond})
+	tooLarge := []error{fiber.ErrRequestEntityTooLarge}
+	for name, tc := range map[string]struct {
+		path              string
+		transferEncoding  []string
+		next              fiber.Handler
+		handled           []error
+		requests, status4 uint64
+	}{
+		"chain fails":        {path: "/", next: fails, handled: tooLarge, requests: 1, status4: 1},
+		"chain answers":      {path: "/", next: answers, handled: tooLarge, requests: 1, status4: 1},
+		"chain times out":    {path: "/", next: timesOut, requests: 1}, // the client gets the 503
+		"refused with a 5xx": {path: "/", transferEncoding: []string{"gzip", "chunked"}, next: answers, handled: []error{fiber.ErrNotImplemented}},
+		"monitor endpoint":   {path: "/metrics", next: fails, handled: tooLarge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, err := newMiddleware(Config{Next: func(c fiber.Ctx) bool { return c.Path() != "/metrics" }})
+			require.NoError(t, err)
+			var handled []error
+			app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+				assert.Empty(t, c.GetRespHeader(headerCacheControl), "the dashboard was served")
+				if handled = append(handled, err); len(handled) < 10 {
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(m.handler(), tc.next)
+
+			req := httptest.NewRequest(fiber.MethodGet, tc.path, strings.NewReader("too large"))
+			req.TransferEncoding = tc.transferEncoding
+			_, err = app.Test(req)
+			require.Error(t, err, "Test reports the read error of a refused request")
+			assert.Equal(t, tc.handled, handled)
+			assert.Equal(t, tc.requests, m.requests.Load())
+			assert.Equal(t, tc.status4, m.status4.Load())
+		})
+	}
 }
 
 func TestFiberTimeoutIsRecordedAsTimeout(t *testing.T) {

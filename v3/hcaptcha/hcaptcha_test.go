@@ -1,18 +1,22 @@
 package hcaptcha
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 const (
@@ -237,6 +241,21 @@ func TestHCaptchaErrorResponses(t *testing.T) {
 		assert.NotContains(t, body, address)
 	})
 
+	t.Run("transport error is logged on one short line", func(t *testing.T) {
+		var logged bytes.Buffer
+		log.SetOutput(&logged)
+		defer log.SetOutput(os.Stderr)
+
+		send(t, newApp(Config{
+			SecretKey: TestSecretKey,
+			// U+0085 is a line break that the host of a URL can hold.
+			SiteVerifyURL:   "http://\u0085" + strings.Repeat("a", 4096),
+			ResponseKeyFunc: tokenFunc,
+		}), "")
+		assert.Contains(t, logged.String(), `\u0085aaa`)
+		assert.Less(t, logged.Len(), 1024)
+	})
+
 	t.Run("decode error detail is not sent to the client", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte("<html>"))
@@ -275,6 +294,41 @@ func TestHCaptchaErrorResponses(t *testing.T) {
 		assert.Equal(t, fiber.StatusBadRequest, status)
 		require.ErrorIs(t, handled, errNoToken)
 		require.ErrorIs(t, handled, fiber.ErrBadRequest)
+	})
+
+	t.Run("refusals reach the error handler", func(t *testing.T) {
+		server := newSiteVerifyServer(t, false)
+		defer server.Close()
+
+		errInternal := errors.New("database unreachable")
+		for _, tt := range []struct {
+			name         string
+			validateFunc func(bool, fiber.Ctx) error
+			wantStatus   int
+			wantBody     string
+		}{
+			{"no ValidateFunc", nil, 403, `{"error":"unable to check that you are not a robot","internal":false}`},
+			{"error", func(bool, fiber.Ctx) error { return errInternal }, 403, `{"error":"Forbidden","internal":true}`},
+			{"fiber error", func(bool, fiber.Ctx) error { return fiber.NewError(503, "try later") }, 503, `{"error":"try later","internal":false}`},
+			{"error and status", func(_ bool, c fiber.Ctx) error { c.Status(422); return errInternal }, 422, `{"error":"Unprocessable Entity","internal":true}`},
+			{"fiber error and status", func(_ bool, c fiber.Ctx) error { c.Status(422); return fiber.NewError(503, "try later") }, 422, `{"error":"try later","internal":false}`},
+			{"3xx without a destination", func(_ bool, c fiber.Ctx) error { c.Status(300); return errInternal }, 300, `{"error":"Multiple Choices","internal":true}`},
+			{"own body", func(_ bool, c fiber.Ctx) error { return errors.Join(c.SendString("own body"), errInternal) }, 403, "own body"},
+			{"redirect", func(_ bool, c fiber.Ctx) error { return errors.Join(c.Redirect().To("/form"), errInternal) }, 303, ""},
+		} {
+			status, body := send(t, newApp(Config{
+				SecretKey:       TestSecretKey,
+				SiteVerifyURL:   server.URL,
+				ResponseKeyFunc: tokenFunc,
+				ValidateFunc:    tt.validateFunc,
+			}, fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				fiberErr := fiber.ErrInternalServerError
+				errors.As(err, &fiberErr)
+				return c.Status(fiberErr.Code).JSON(fiber.Map{"error": fiberErr.Message, "internal": errors.Is(err, errInternal)})
+			}}), "")
+			assert.Equal(t, tt.wantStatus, status, tt.name)
+			assert.Equal(t, tt.wantBody, body, tt.name)
+		}
 	})
 }
 
@@ -413,4 +467,37 @@ func TestDefaultResponseKeyFunc(t *testing.T) {
 		assert.Equal(t, fiber.StatusBadRequest, res.StatusCode)
 		assert.Equal(t, "hcaptcha token is empty", string(body))
 	})
+}
+
+func TestDefaultResponseKeyFuncContentEncoding(t *testing.T) {
+	server := newSiteVerifyServer(t, true)
+	defer server.Close()
+
+	app := fiber.New()
+	app.Post("/", New(Config{SecretKey: TestSecretKey, SiteVerifyURL: server.URL}), func(c fiber.Ctx) error {
+		return c.SendString("ok")
+	})
+
+	plain := []byte(`{"hcaptcha_token":"abc"}`)
+	gzipped := fasthttp.AppendGzipBytes(nil, plain)
+	for _, tt := range []struct {
+		codings    []string // one header line each
+		body       []byte
+		wantStatus int
+		wantAccept string
+	}{
+		{[]string{"identity, ,X-Gzip"}, gzipped, 200, ""},
+		{[]string{"deflate"}, fasthttp.AppendDeflateBytes(nil, plain), 200, ""},
+		{[]string{"br"}, fasthttp.AppendBrotliBytes(nil, plain), 400, "gzip, deflate"},
+		{[]string{"gzip", "gzip"}, fasthttp.AppendGzipBytes(nil, gzipped), 400, "gzip, deflate"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tt.body))
+		req.Header["Content-Encoding"] = tt.codings
+		res, err := app.Test(req, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
+		require.NoError(t, err)
+		require.NoError(t, res.Body.Close())
+
+		assert.Equal(t, tt.wantStatus, res.StatusCode, tt.codings)
+		assert.Equal(t, tt.wantAccept, res.Header.Get("Accept-Encoding"), tt.codings)
+	}
 }

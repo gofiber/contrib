@@ -1,16 +1,24 @@
 package jwtware_test
 
 import (
+	"context"
+	stdecdsa "crypto/ecdsa"
+	"crypto/elliptic"
+	stdrsa "crypto/rsa"
+	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
@@ -189,6 +197,67 @@ func TestCriticalHeaderWrapsCustomKeyfunc(t *testing.T) {
 	header := map[string]any{"crit": []string{"exp_ext"}, "exp_ext": "value"}
 	resp := doGet(t, app, "Bearer "+signWith(t, jwt.MapClaims{"name": "John Doe"}, header))
 	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+}
+
+// TestUnusableKeyIsRefused covers keys that no token may be verified with: the
+// empty ones that a lookup returns without an error when it finds nothing, and
+// an RSA key so large that each token naming it keeps a CPU busy.
+func TestUnusableKeyIsRefused(t *testing.T) {
+	t.Parallel()
+
+	const refused, verified = "could not be verified", "signature is invalid"
+
+	encode := base64.RawURLEncoding.EncodeToString
+	unsigned := func(alg string) string {
+		return encode([]byte(`{"alg":"`+alg+`","kid":"k"}`)) + "." + encode([]byte(`{}`))
+	}
+	junk := "." + encode([]byte(strings.Repeat("x", 64)))
+	signedWithNothing, err := jwt.SigningMethodHS256.Sign(unsigned("HS256"), []byte{})
+	require.NoError(t, err)
+	rsaKey := func(bits int) *stdrsa.PublicKey {
+		return &stdrsa.PublicKey{N: new(big.Int).SetBit(big.NewInt(1), bits-1, 1), E: 65537}
+	}
+	jwkSet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"keys":[{"kty":"RSA","kid":"k","e":"AQAB","n":"`+encode(rsaKey(8193).N.Bytes())+`"}]}`)
+	}))
+	defer jwkSet.Close()
+
+	description := func(cfg jwtware.Config, token string) string {
+		app := fiber.New()
+		app.Use(recoverer.New(), jwtware.New(cfg))
+		app.Get("/ok", func(c fiber.Ctx) error { return c.SendString("OK") })
+		return doGet(t, app, "Bearer "+token).Header.Get(fiber.HeaderWWWAuthenticate)
+	}
+
+	for name, test := range map[string]struct {
+		key      any
+		token    string
+		expected string
+	}{
+		"no secret":         {[]byte(nil), unsigned("HS256") + "." + encode(signedWithNothing), refused},
+		"no RSA key":        {(*stdrsa.PublicKey)(nil), unsigned("RS256") + junk, refused},
+		"no ECDSA key":      {(*stdecdsa.PublicKey)(nil), unsigned("ES256") + junk, refused},
+		"zero ECDSA key":    {&stdecdsa.PublicKey{}, unsigned("ES256") + junk, refused},
+		"ECDSA curve only":  {&stdecdsa.PublicKey{Curve: elliptic.P256()}, unsigned("ES256") + junk, refused},
+		"RSA key too large": {rsaKey(8193), unsigned("RS256") + junk, refused},
+		"largest RSA key":   {rsaKey(8192), unsigned("RS256") + junk, verified},
+	} {
+		for _, key := range []any{test.key, jwt.VerificationKeySet{Keys: []jwt.VerificationKey{test.key}}} {
+			cfg := jwtware.Config{KeyFunc: func(*jwt.Token) (any, error) { return key, nil }}
+			require.Contains(t, description(cfg, test.token), test.expected, "%s, %T", name, key)
+		}
+	}
+	for _, cfg := range []jwtware.Config{
+		{SigningKeys: map[string]jwtware.SigningKey{"k": {Key: rsaKey(8193)}}},
+		{JWKSetURLs: []string{jwkSet.URL}},
+	} {
+		require.Contains(t, description(cfg, unsigned("RS256")+junk), refused)
+	}
+
+	// The other keys of a set stay in use.
+	keys := jwt.VerificationKeySet{Keys: []jwt.VerificationKey{[]byte(nil), []byte(defaultSigningKey)}}
+	app := protectedApp(jwtware.Config{KeyFunc: func(*jwt.Token) (any, error) { return keys, nil }})
+	require.Equal(t, fiber.StatusOK, doGet(t, app, "Bearer "+hamac[0].Token).StatusCode)
 }
 
 // TestChallengeOnRejection covers RFC 9110 Section 15.5.2 and RFC 6750
@@ -461,6 +530,48 @@ func TestClaimsAreNotSharedBetweenRequests(t *testing.T) {
 	require.Empty(t, configured.Name, "the configured claims value must not be written to")
 }
 
+// TestClaimsWithAnEmbeddedPointer covers claims types that take the methods of
+// jwt.Claims from a pointer they embed. encoding/json leaves it nil for a token
+// without any claim it holds, and the methods are called all the same.
+func TestClaimsWithAnEmbeddedPointer(t *testing.T) {
+	t.Parallel()
+
+	type embedded struct {
+		*jwt.RegisteredClaims
+	}
+	type named struct {
+		*jwt.RegisteredClaims `json:"registered"`
+	}
+	type Base struct {
+		*jwt.RegisteredClaims
+	}
+	type nested struct {
+		*Base
+	}
+
+	for _, test := range []struct {
+		claims  jwt.Claims
+		payload jwt.MapClaims
+	}{
+		{claims: &embedded{}, payload: jwt.MapClaims{}},
+		{claims: &named{}, payload: jwt.MapClaims{"registered": nil}},
+		{claims: nested{}, payload: jwt.MapClaims{}},
+	} {
+		app := fiber.New()
+		app.Use(recoverer.New(), jwtware.New(jwtware.Config{
+			Claims: test.claims,
+			KeyFunc: func(token *jwt.Token) (any, error) {
+				_, err := token.Claims.GetIssuer()
+				return []byte(defaultSigningKey), err
+			},
+		}))
+		app.Get("/ok", func(c fiber.Ctx) error { return c.SendString("OK") })
+
+		resp := doGet(t, app, "Bearer "+signWith(t, test.payload, nil))
+		require.Equal(t, fiber.StatusOK, resp.StatusCode, "%T", test.claims)
+	}
+}
+
 // TestQueryTokenResponseIsPrivate covers RFC 6750 Section 2.3: a token in the
 // query string travels in the URL, so a shared cache must not keep the response.
 func TestQueryTokenResponseIsPrivate(t *testing.T) {
@@ -580,6 +691,27 @@ func TestChallengeJoinsAnEarlierMiddlewares(t *testing.T) {
 		resp.Header.Get(fiber.HeaderWWWAuthenticate))
 }
 
+// TestChallengeJoinsEveryEarlierLine is the same with two challenges on lines of
+// their own.
+func TestChallengeJoinsEveryEarlierLine(t *testing.T) {
+	t.Parallel()
+
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Res().Add(fiber.HeaderWWWAuthenticate, `Basic realm="other"`)
+		c.Res().Add(fiber.HeaderWWWAuthenticate, "Negotiate")
+		return c.Next()
+	})
+	app.Use(jwtware.New(jwtware.Config{
+		SigningKey: jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
+		Extractor:  extractors.FromAuthHeader("JWT"),
+	}))
+
+	resp := doGet(t, app, "JWT not-a-jwt")
+	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+	require.Equal(t, `Basic realm="other", Negotiate, JWT realm="Restricted"`, resp.Header.Get(fiber.HeaderWWWAuthenticate))
+}
+
 // TestQueryTokenIsPrivateOverPublicPolicy covers a handler that would otherwise
 // let a shared cache store a response whose URL carries the token.
 func TestQueryTokenIsPrivateOverPublicPolicy(t *testing.T) {
@@ -592,6 +724,7 @@ func TestQueryTokenIsPrivateOverPublicPolicy(t *testing.T) {
 	}{
 		{name: "public is replaced", policy: "public, max-age=60", expected: "max-age=60, private"},
 		{name: "no-store is enough", policy: "no-store", expected: "no-store"},
+		{name: "no-store that must-understand lifts is not", policy: "must-understand, no-store", expected: "must-understand, no-store, private"},
 		{name: "private is enough", policy: "private, max-age=60", expected: "private, max-age=60"},
 		{name: "field-scoped private is not", policy: `private="x-user", max-age=60`, expected: `private="x-user", max-age=60, private`},
 		{name: "unrelated policy is kept", policy: "max-age=60", expected: "max-age=60, private"},
@@ -616,6 +749,31 @@ func TestQueryTokenIsPrivateOverPublicPolicy(t *testing.T) {
 			require.Equal(t, fiber.StatusOK, resp.StatusCode)
 			require.Equal(t, test.expected, resp.Header.Get(fiber.HeaderCacheControl))
 		})
+	}
+}
+
+// TestQueryTokenKeepsEveryPolicyLine covers a policy on more than one line. The
+// one of a net/http handler always is: Fiber adds its lines after the one that
+// is there already.
+func TestQueryTokenKeepsEveryPolicyLine(t *testing.T) {
+	t.Parallel()
+
+	for expected, lines := range map[string][]string{
+		"private, no-store":   {"no-store"},
+		"private, max-age=60": {`ext="unterminated`, "public", "private, max-age=60"},
+	} {
+		app := fiber.New()
+		app.Use(jwtware.New(jwtware.Config{
+			SigningKey: jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
+			Extractor:  extractors.FromQuery("token"),
+		}))
+		app.Get("/ok", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header()[fiber.HeaderCacheControl] = lines
+		})
+
+		resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/ok?token="+hamac[0].Token, nil))
+		require.NoError(t, err)
+		require.Equal(t, []string{expected}, resp.Header.Values(fiber.HeaderCacheControl))
 	}
 }
 
@@ -693,6 +851,40 @@ func TestUnselectedURLCredentialIsPrivate(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "alice", string(body), "the cookie is what authenticated")
 	require.Equal(t, "private", resp.Header.Get(fiber.HeaderCacheControl))
+}
+
+// TestUnverifiedURLCredentialIsPrivate covers a chain that goes on although this
+// middleware accepted no token. Another credential may earn the response, and a
+// cache still files it under the URL.
+func TestUnverifiedURLCredentialIsPrivate(t *testing.T) {
+	t.Parallel()
+
+	for name, cfg := range map[string]jwtware.Config{
+		"resumed by ErrorHandler": {ErrorHandler: func(c fiber.Ctx, _ error) error { return c.Next() }},
+		"skipped by Next":         {Next: func(fiber.Ctx) bool { return true }},
+	} {
+		cfg.SigningKey = jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)}
+		cfg.Extractor = extractors.FromQuery("token")
+
+		app := fiber.New()
+		app.Use(jwtware.New(cfg))
+		app.Get("/ok", func(c fiber.Ctx) error {
+			err := c.SendString(c.GetRespHeader(fiber.HeaderCacheControl))
+			c.Set(fiber.HeaderCacheControl, "public, max-age=60")
+			return err
+		})
+
+		for target, expected := range map[string][]string{
+			"/ok?token=not-a-jwt": {"private", "max-age=60, private"},
+			"/ok":                 {"", "public, max-age=60"},
+		} {
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, target, nil))
+			require.NoError(t, err)
+			seen, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, expected, []string{string(seen), resp.Header.Get(fiber.HeaderCacheControl)}, "%s, %s", name, target)
+		}
+	}
 }
 
 // TestPrivateIsSetBeforeTheHandlerRuns pins the ordering the directive depends
@@ -1044,6 +1236,26 @@ func TestTypedNilErrorFromHandler(t *testing.T) {
 	})
 }
 
+// TestNilPointerFromHandler is the same with a type whose methods panic on nil.
+// Fiber answers any nil pointer with 500.
+func TestNilPointerFromHandler(t *testing.T) {
+	t.Parallel()
+
+	app := fiber.New()
+	app.Use(recoverer.New(), jwtware.New(jwtware.Config{
+		SigningKey: jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
+		ErrorHandler: func(_ fiber.Ctx, _ error) error {
+			var nilPointer *url.Error
+			return nilPointer
+		},
+	}))
+
+	resp := doGet(t, app, "Bearer not-a-jwt")
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, fiber.ErrInternalServerError.Message, string(body))
+}
+
 // TestTypedNilErrorReachesDefaultHandler is the same typed nil arriving at the
 // default error handler, which reads a *fiber.Error's status the same way and
 // so has to guard the same case. A token processor is one of the places a
@@ -1063,6 +1275,25 @@ func TestTypedNilErrorReachesDefaultHandler(t *testing.T) {
 		resp := doGet(t, app, "Bearer "+hamac[0].Token)
 		require.NotNil(t, resp)
 	})
+}
+
+// TestNilPointerReachesDefaultHandler is the same with a type whose methods
+// panic on nil: the token is refused like any other the processor fails on.
+func TestNilPointerReachesDefaultHandler(t *testing.T) {
+	t.Parallel()
+
+	app := fiber.New()
+	app.Use(recoverer.New(), jwtware.New(jwtware.Config{
+		SigningKey: jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
+		TokenProcessorFunc: func(string) (string, error) {
+			var nilPointer *url.Error
+			return "", nilPointer
+		},
+	}))
+
+	resp := doGet(t, app, "Bearer "+hamac[0].Token)
+	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+	require.Equal(t, `Bearer realm="Restricted", error="invalid_token"`, resp.Header.Get(fiber.HeaderWWWAuthenticate))
 }
 
 // TestPathParamTokenIsPrivate covers extractors.FromParam: a route parameter is
@@ -1193,4 +1424,58 @@ func TestRejectionLeavesTimedOutResponseAlone(t *testing.T) {
 
 	close(answered)
 	require.Empty(t, <-seen)
+}
+
+// TestTimeoutInAppRunByHand covers an app run with Handler() on the same
+// RequestCtx: a timeout in it abandons its own Ctx, not the one jwt has, while
+// the handler goes on with the response and the context of both.
+func TestTimeoutInAppRunByHand(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		target, authorization string
+		status                int
+	}{
+		"token in the URL":        {target: "/?token=" + hamac[0].Token, status: fiber.StatusOK},
+		"token in a header":       {target: "/", authorization: "Bearer " + hamac[0].Token, status: fiber.StatusOK},
+		"resumed after a refusal": {target: "/", status: fiber.StatusUnauthorized},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			wrote := make(chan struct{})
+			answered := make(chan struct{})
+			seen := make(chan []any, 1)
+
+			inner := fiber.New()
+			inner.Get("/", timeout.New(func(c fiber.Ctx) error {
+				c.Status(test.status).Set(fiber.HeaderCacheControl, "public")
+				close(wrote)
+				<-answered
+				seen <- []any{c.GetRespHeader(fiber.HeaderCacheControl), c.GetRespHeader(fiber.HeaderWWWAuthenticate), c.Context().Err()}
+				return nil
+			}, timeout.Config{Timeout: 20 * time.Millisecond}))
+
+			app := fiber.New(fiber.Config{PassLocalsToContext: true})
+			app.Use(jwtware.New(jwtware.Config{
+				SigningKey:   jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte(defaultSigningKey)},
+				Extractor:    extractors.Chain(extractors.FromAuthHeader("Bearer"), extractors.FromQuery("token")),
+				ErrorHandler: func(c fiber.Ctx, _ error) error { return c.Next() },
+			}))
+			app.Use(func(c fiber.Ctx) error {
+				inner.Handler()(c.RequestCtx())
+				<-wrote
+				return nil
+			})
+
+			req := httptest.NewRequest(http.MethodGet, test.target, nil)
+			req.Header.Set(fiber.HeaderAuthorization, test.authorization)
+			resp, err := app.Test(req)
+			require.NoError(t, err)
+			require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+
+			close(answered)
+			require.Equal(t, []any{"public", "", context.DeadlineExceeded}, <-seen)
+		})
+	}
 }

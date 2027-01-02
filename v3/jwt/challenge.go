@@ -1,6 +1,7 @@
 package jwtware
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -150,10 +151,7 @@ func (ch *challenge) apply(c fiber.Ctx, handlerErr, cause error, inherited chall
 	// reaches errors.As.
 	status := c.Response().StatusCode()
 	if handlerErr != nil {
-		// A typed-nil *fiber.Error satisfies errors.As without being something
-		// to dereference, and Fiber's own error handler tolerates one.
-		var fiberErr *fiber.Error
-		if errors.As(handlerErr, &fiberErr) && fiberErr != nil {
+		if fiberErr := asFiberError(handlerErr); fiberErr != nil {
 			status = fiberErr.Code
 		}
 	}
@@ -173,7 +171,7 @@ func (ch *challenge) apply(c fiber.Ctx, handlerErr, cause error, inherited chall
 	}
 
 	// Who put a challenge there decides what happens to it.
-	switch existing := string(c.Response().Header.Peek(header)); {
+	switch existing := fieldValue(c, header); {
 	case existing == "":
 		c.Set(header, values[describe(cause)])
 	case existing == inherited.get(header):
@@ -188,6 +186,15 @@ func (ch *challenge) apply(c fiber.Ctx, handlerErr, cause error, inherited chall
 	}
 }
 
+// asFiberError returns the *fiber.Error that err is or wraps, and nil if there
+// is none. errors.As calls methods of err, which may panic if it holds a nil
+// pointer, and Fiber's own error handler tolerates one.
+func asFiberError(err error) (fiberErr *fiber.Error) {
+	defer func() { _ = recover() }()
+	errors.As(err, &fiberErr)
+	return fiberErr
+}
+
 // challengeHeaders is the pair of challenge headers as they stood before an
 // error handler ran.
 type challengeHeaders struct {
@@ -195,14 +202,20 @@ type challengeHeaders struct {
 	proxyAuthenticate string
 }
 
-// inheritedChallenges reads them off the response. Peeking an absent header
-// yields an empty slice, which converts to "" without allocating, so the usual
-// rejection - nothing there to inherit - stays allocation free.
+// inheritedChallenges reads them off the response. An absent header yields ""
+// without allocating, so the usual rejection - nothing there to inherit - stays
+// allocation free.
 func inheritedChallenges(c fiber.Ctx) challengeHeaders {
 	return challengeHeaders{
-		wwwAuthenticate:   string(c.Response().Header.Peek(fiber.HeaderWWWAuthenticate)),
-		proxyAuthenticate: string(c.Response().Header.Peek(fiber.HeaderProxyAuthenticate)),
+		wwwAuthenticate:   fieldValue(c, fiber.HeaderWWWAuthenticate),
+		proxyAuthenticate: fieldValue(c, fiber.HeaderProxyAuthenticate),
 	}
+}
+
+// fieldValue returns the lines of a response header as the one list they amount
+// to (RFC 9110 Section 5.3). Set leaves a single line, so it has to hold them all.
+func fieldValue(c fiber.Ctx, header string) string {
+	return string(bytes.Join(c.Response().Header.PeekAll(header), []byte(", ")))
 }
 
 // get returns the one belonging to the named header.
@@ -214,8 +227,10 @@ func (h challengeHeaders) get(header string) string {
 }
 
 // describe classifies a failure so that the challenge can say what was wrong
-// with the token without repeating the error itself.
-func describe(err error) challengeReason {
+// with the token without repeating the error itself. The methods of err may
+// panic, as in asFiberError.
+func describe(err error) (reason challengeReason) {
+	defer func() { _ = recover() }()
 	switch {
 	case err == nil:
 		return reasonUnknown

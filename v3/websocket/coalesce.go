@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,8 @@ const (
 	coalesceLimit    = 64 << 10               // a write that would push pending past this goes out
 	coalesceMaxDelay = time.Millisecond       // flush if the reader has not returned by then
 	closeFlushGrace  = 100 * time.Millisecond // how long Close waits to send what is pending
+	attachWriteGrace = time.Second            // how long a write that attach's reads cause may take
+	resetGrace       = 500 * time.Millisecond // how long a peer that this side refused gets to read why
 	// minCoalesceFill is the smallest fill that can hold two client frames, each
 	// at least 6 bytes of header and mask; a smaller one has nothing to
 	// coalesce a reply with, so the reply goes straight out.
@@ -57,26 +60,28 @@ var scratchPool = sync.Pool{New: func() any { b := make([]byte, 4096); return &b
 // mu guards pending and the flags; wmu orders socket writes and is never
 // taken under mu, so Close and the reader never wait behind a stalled writer.
 type coalescingConn struct {
-	src   net.Conn  // fasthttp's hijacked conn; its Close is the one fasthttp expects
-	raw   net.Conn  // the socket underneath, nil until attach
-	rd    io.Reader // raw once fasthttp's buffer is in stash, else src
-	stash []byte    // bytes fasthttp had read past the handshake
+	raw   net.Conn      // the socket under fasthttp's hijacked conn, nil until attach
+	rd    io.Reader     // raw once fasthttp's buffer is in stash, else the hijacked conn
+	stash []byte        // bytes fasthttp had read past the handshake
+	done  chan struct{} // closed once the socket is
+	// failed gets what closes the connection, see closeAfterHandler.
+	failed chan func()
 
-	batch atomic.Bool
+	batch  atomic.Bool
+	closed atomic.Bool // set under mu
 
 	mu       sync.Mutex
 	pending  []byte
 	timer    *time.Timer
 	maxDelay time.Duration
 	armed    bool
-	closed   bool
 	err      error
 
 	wmu sync.Mutex
 }
 
 func newCoalescingConn() *coalescingConn {
-	return &coalescingConn{maxDelay: coalesceMaxDelay}
+	return &coalescingConn{maxDelay: coalesceMaxDelay, done: make(chan struct{}), failed: make(chan func(), 1)}
 }
 
 // takeHandshake returns what the library wrote during Upgrade, the 101 that
@@ -91,8 +96,9 @@ func (c *coalescingConn) takeHandshake() []byte {
 
 // attach binds the hijacked conn. Whatever fasthttp buffered past the
 // handshake is stashed so reads can go straight to the socket; with that
-// buffer empty the expired deadline fails before any syscall. A conn that
-// refuses the deadline would block the drain instead, so it keeps reading
+// buffer empty the expired deadline fails before any syscall. Writes get a
+// deadline too, since a TLS conn answers a key update while it reads. A conn
+// that refuses either would block the drain instead, so it keeps reading
 // through fasthttp's buffer.
 func (c *coalescingConn) attach(src net.Conn) {
 	raw := src
@@ -100,7 +106,7 @@ func (c *coalescingConn) attach(src net.Conn) {
 	var stash []byte
 	if u, ok := src.(interface{ UnsafeConn() net.Conn }); ok {
 		raw = u.UnsafeConn()
-		if src.SetReadDeadline(time.Unix(1, 0)) == nil {
+		if src.SetWriteDeadline(time.Now().Add(attachWriteGrace)) == nil && src.SetReadDeadline(time.Unix(1, 0)) == nil {
 			scratch := scratchPool.Get().(*[]byte)
 			for {
 				n, err := src.Read(*scratch)
@@ -110,12 +116,12 @@ func (c *coalescingConn) attach(src net.Conn) {
 				}
 			}
 			scratchPool.Put(scratch)
-			_ = raw.SetReadDeadline(time.Time{})
 			rd = raw
 		}
+		_ = raw.SetDeadline(time.Time{})
 	}
 	c.mu.Lock()
-	c.src, c.raw, c.rd, c.stash = src, raw, rd, stash
+	c.raw, c.rd, c.stash = raw, rd, stash
 	c.mu.Unlock()
 	// The stash is one fill captured at attach. The library's bufio reader
 	// drains it in ReadBufferSize-sized reads while parsing frames, so decide
@@ -124,6 +130,9 @@ func (c *coalescingConn) attach(src net.Conn) {
 }
 
 func (c *coalescingConn) Read(p []byte) (int, error) {
+	if c.closed.Load() { // the stash would outlive the socket
+		return 0, net.ErrClosed
+	}
 	if len(c.stash) > 0 {
 		// Still consuming a fill already in hand: keep its batch flag and
 		// do not flush, so replies queued between buffer-sized stash reads
@@ -148,7 +157,7 @@ func (c *coalescingConn) Write(p []byte) (int, error) {
 		c.mu.Unlock()
 		return 0, err
 	}
-	if c.closed {
+	if c.closed.Load() {
 		c.mu.Unlock()
 		return 0, net.ErrClosed
 	}
@@ -257,6 +266,29 @@ func (c *coalescingConn) fail(err error) {
 		c.err = err
 	}
 	c.mu.Unlock()
+	c.closeAfterHandler(err)
+}
+
+// closeAfterHandler is called when a read or write has failed with err. Nobody
+// can use the connection after that, so it closes once the handler has returned,
+// without a call of Close. A deadline leaves the other direction usable.
+func (c *coalescingConn) closeAfterHandler(err error) {
+	ne, network := errors.AsType[net.Error](err)
+	if network && ne.Timeout() {
+		return
+	}
+	_, ended := errors.AsType[*websocket.CloseError](err)
+	select {
+	case c.failed <- func() {
+		if !network && !ended {
+			// The peer may still be sending. Closing with unread data resets the
+			// connection, and the peer could lose the close frame.
+			time.Sleep(resetGrace)
+		}
+		_ = c.Close()
+	}:
+	default: // not the first failure
+	}
 }
 
 // arm starts the safety timer. Caller holds mu.
@@ -293,29 +325,53 @@ func (c *coalescingConn) onTimer() {
 // the wait. A second Close is a no-op.
 func (c *coalescingConn) Close() error {
 	c.mu.Lock()
-	if c.closed {
+	if c.closed.Swap(true) {
 		c.mu.Unlock()
 		return nil
 	}
-	c.closed = true
-	src, raw := c.src, c.raw
+	raw := c.raw
 	c.mu.Unlock()
 	if raw == nil {
 		return nil
 	}
+	defer func() {
+		close(c.done)
+		runtime.KeepAlive(c) // or closeDropped could close it first
+	}()
 	if !c.wmu.TryLock() {
 		if raw.SetWriteDeadline(time.Unix(1, 0)) != nil {
 			_ = raw.Close()
 		}
 		c.wmu.Lock()
 	}
-	if raw.SetWriteDeadline(time.Now().Add(closeFlushGrace)) == nil {
+	grace := time.Now().Add(closeFlushGrace)
+	if raw.SetWriteDeadline(grace) == nil {
 		_ = c.drainAndRelease()
 	} else {
 		c.wmu.Unlock()
 	}
-	return src.Close()
+	if t, ok := raw.(interface{ NetConn() net.Conn }); ok {
+		// Closing a TLS conn writes an alert, for which it allows itself seconds.
+		cut := time.AfterFunc(time.Until(grace), func() { _ = t.NetConn().Close() })
+		defer cut.Stop()
+	}
+	// Not through the hijacked conn: its Close does nothing unless the server
+	// keeps hijacked conns.
+	return raw.Close()
 }
+
+// closeDropped stands in for the Close of a connection that nobody holds any more.
+func closeDropped(done chan struct{}) {
+	select {
+	case <-done: // it was closed before
+	default:
+		close(done)
+	}
+}
+
+// Closed reports whether Close was called. The event package asks it through
+// Conn.NetConn.
+func (c *coalescingConn) Closed() bool { return c.closed.Load() }
 
 // UnsafeConn returns the socket underneath, as fasthttp's hijacked conn does.
 func (c *coalescingConn) UnsafeConn() net.Conn { return c.raw }
@@ -332,7 +388,7 @@ func (c *coalescingConn) SetDeadline(t time.Time) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return c.raw.SetReadDeadline(t)
 	}
 	return c.raw.SetDeadline(t)
@@ -352,7 +408,7 @@ func (c *coalescingConn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// Close's deadline bounds its flush, and the library resets it before every write.
-	if c.closed {
+	if c.closed.Load() {
 		return nil
 	}
 	return c.raw.SetWriteDeadline(t)
@@ -470,8 +526,33 @@ func upgrade(c fiber.Ctx, upgrader *websocket.Upgrader, conn *Conn, cfg *Config,
 		_ = netConn.SetWriteDeadline(time.Now().Add(cfg.HandshakeTimeout))
 	}
 	fctx.Hijack(func(netConn net.Conn) {
+		// fasthttp closes the connection when this returns, unless the application
+		// set KeepHijackedConns on its server.
+		defer func() { _ = netConn.Close() }()
+		// It calls this whatever response it sent. One that is not the 101, because
+		// middleware replaced it, refused the client.
+		if fctx.Response.StatusCode() != fiber.StatusSwitchingProtocols {
+			return
+		}
 		cc.attach(netConn)
 		runHandler(conn, fconn, cfg.RecoverHandler, handler)
+		select {
+		case <-cc.done:
+			return
+		default:
+		}
+		// The handler saw the connection fail, left it to another goroutine or
+		// dropped it. The request is over, so let go of its body and close its Locals.
+		fctx.Request.ReleaseBody(0)
+		fctx.Request.Reset()
+		done, failed := cc.done, cc.failed
+		runtime.AddCleanup(cc, closeDropped, done)
+		cc, conn, fconn = nil, nil, nil // for the cleanup to run
+		select {
+		case <-done:
+		case closeConn := <-failed:
+			closeConn()
+		}
 	})
 	return nil
 }

@@ -45,9 +45,9 @@ type Config struct {
 	// Optional. Default: "".
 	Subsystem string
 
-	// MetricsPath is the path served with the exposition format. Compared against the
-	// full request path, case-sensitively, ignoring trailing slashes; on a group, set
-	// it to the full path. Optional. Default: "/metrics".
+	// MetricsPath is the path served with the exposition format. It has to equal the
+	// full request path, letter case and trailing slash included; on a group, set it to
+	// the full path. Optional. Default: "/metrics".
 	MetricsPath string
 
 	// Labels are attached to every metric; a "service" key here is overridden by
@@ -107,8 +107,8 @@ type Config struct {
 
 	// TrackUnmatchedRequests records requests that do not resolve to a registered
 	// Fiber route, timing them from this middleware rather than from fasthttp's
-	// timestamp. Known limitation: a request fasthttp rejects before routing is
-	// counted as a 200 - see the README. Optional. Default: false.
+	// timestamp. Requests fasthttp rejects before routing are among them - see the
+	// README. Optional. Default: false.
 	TrackUnmatchedRequests bool
 
 	// UnmatchedRouteLabel is the path label used for unmatched requests. A label value
@@ -179,7 +179,8 @@ type Config struct {
 	// DynamicLabels adds labels computed per request, after the handler chain has
 	// returned. Names follow the Labels rules. Every distinct value is a new series,
 	// so map untrusted input first. Repeats of a recorded label set are matched
-	// against it without allocating; see the README. Optional. Default: none.
+	// against it without allocating; see the README. The functions are not called for
+	// a request that timed out, whose values stay empty. Optional. Default: none.
 	DynamicLabels map[string]func(fiber.Ctx) string
 
 	// Next skips the middleware when it returns true, including for MetricsPath, and
@@ -199,7 +200,9 @@ var (
 // endpoint, say - reaches the argument-less call. The bucket fields are the one
 // exception: they are shared with every copy taken from here, so an argument-less
 // New takes its bounds from the package's own arrays rather than from whatever
-// those fields now hold. Pass a Config to choose different buckets.
+// those fields now hold. Pass a Config to choose different buckets. A supplied
+// Config takes Namespace, MetricsPath, UnmatchedRouteLabel and Next from here where
+// it leaves them unset, and nothing else.
 var ConfigDefault = Config{
 	Namespace:           "http",
 	MetricsPath:         "/metrics",
@@ -256,6 +259,11 @@ func configDefault(config ...Config) Config {
 
 	if cfg.Namespace == "" {
 		cfg.Namespace = ConfigDefault.Namespace
+	}
+
+	// Next may have been set for the metrics path, which falls back to ConfigDefault too.
+	if cfg.Next == nil {
+		cfg.Next = ConfigDefault.Next
 	}
 
 	// Trimmed like the list-valued options, so that a value carrying the

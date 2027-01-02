@@ -1,6 +1,8 @@
 package otel
 
 import (
+	"strings"
+
 	"github.com/gofiber/fiber/v3"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
@@ -94,7 +96,8 @@ func WithLoggerProvider(provider otellog.LoggerProvider) Option {
 }
 
 // WithSpanNameFormatter takes a function that names recording spans once the route is known.
-// The default is "{method} {route}", or "{method}" without a route.
+// The default is "{method} {route}", or "{method}" without a route. It also names a request
+// that timed out, whose handler may still be using ctx.
 func WithSpanNameFormatter(f func(ctx fiber.Ctx) string) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.SpanNameFormatter = f
@@ -131,6 +134,7 @@ func WithCustomMetricAttributes(f func(ctx fiber.Ctx) []attribute.KeyValue) Opti
 // exported after the request ends, so copy strings read from fiber.Ctx methods
 // such as Params, Get, and GetRespHeader with utils.CopyString unless
 // fiber.Config.Immutable is enabled.
+// It is not called for a request that timed out, whose handler may still be using ctx.
 // If a response attribute callback panics, telemetry records an error with
 // error.type=response_callback_panic and omits the final HTTP status and response
 // size, which depend on outer recovery. The original panic propagates normally.
@@ -146,7 +150,7 @@ func WithCustomResponseAttributes(f func(ctx fiber.Ctx) []attribute.KeyValue) Op
 // Copy strings read from fiber.Ctx as described for WithCustomResponseAttributes,
 // and keep metric attributes low-cardinality because each distinct attribute
 // set creates a new metric series.
-// Callback panics are recorded as described for WithCustomResponseAttributes.
+// Timeouts and callback panics are handled as described for WithCustomResponseAttributes.
 func WithCustomResponseMetricAttributes(f func(ctx fiber.Ctx) []attribute.KeyValue) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.CustomResponseMetricAttributes = f
@@ -174,7 +178,8 @@ func WithSpanStartOptions(opts ...oteltrace.SpanStartOption) Option {
 }
 
 // WithResponsePropagators sets the propagators that inject the trace context into responses.
-// They default to the extraction propagators.
+// They default to the extraction propagators, which then send no baggage. Those set here may
+// send it, but a shared cache would serve one client's baggage to the others.
 func WithResponsePropagators(propagators propagation.TextMapPropagator) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.ResponsePropagators = propagators
@@ -197,10 +202,14 @@ func WithCapturedResponseHeaders(headers ...string) Option {
 }
 
 // WithRedactedQueryParams redacts these query parameters in url.query, in addition to the
-// ones semconv names. Names are matched case-sensitively.
+// ones semconv names. Names are matched case-sensitively, and token also stands for token[],
+// token[key] and auth[token].
 func WithRedactedQueryParams(params ...string) Option {
 	return optionFunc(func(cfg *config) {
-		cfg.RedactedQueryParams = append(cfg.RedactedQueryParams, params...)
+		for _, param := range params {
+			// As given, and without empty brackets, as Fiber's binder reads it: token[] is token as well.
+			cfg.RedactedQueryParams = append(cfg.RedactedQueryParams, param, strings.ReplaceAll(param, "[]", ""))
+		}
 	})
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -184,10 +185,8 @@ func TestNewPanicsOnABadConfig(t *testing.T) {
 func TestSkippedRequestsUseNothing(t *testing.T) {
 	t.Parallel()
 	limiter := ratelimiter.NewBursty[any](1, time.Hour)
-	app := fiber.New(fiber.Config{BodyLimit: 1})
-	var seen int
+	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
-		seen = c.Response().StatusCode()
 		if strings.HasPrefix(c.Path(), "/status-set") {
 			c.Status(fiber.StatusNotFound)
 		}
@@ -204,16 +203,38 @@ func TestSkippedRequestsUseNothing(t *testing.T) {
 	status, _ := get(t, app, "/healthz")
 	require.Equal(t, fiber.StatusOK, status)
 
-	// Fiber runs the Use chain for a request that its server could not read, with the status set.
-	_, err := app.Test(httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("over the limit")))
-	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
-	require.Equal(t, fiber.StatusRequestEntityTooLarge, seen)
-
 	require.True(t, limiter.TryAcquirePermit(), "the only permit is still there")
 	for _, path := range []string{"/status-set", "/status-set-for-use", "/no-route"} {
 		status, _ = get(t, app, path)
 		require.Equal(t, fiber.StatusTooManyRequests, status, "%s is no reason to skip", path)
 	}
+}
+
+// Fiber runs the Use chain for a request that its server could not read, with the status set.
+func TestARequestTheServerCouldNotReadMeetsThePolicies(t *testing.T) {
+	t.Parallel()
+	breaker := newBreaker(100)
+	app := fiber.New(fiber.Config{BodyLimit: 1})
+	var seen, runs int
+	app.Use(func(c fiber.Ctx) error { seen = c.Response().StatusCode(); return c.Next() })
+	app.Use(recover.New(), failsafe.New(failsafe.Config{
+		RateLimiter: ratelimiter.NewBursty[any](2, time.Hour), CircuitBreaker: breaker,
+		IsFailure: func(fiber.Ctx, error) bool { return true },
+	}))
+	app.Use(func(fiber.Ctx) error {
+		if runs++; runs == 2 {
+			panic("boom")
+		}
+		return nil
+	})
+	for range 3 {
+		_, err := app.Test(httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("over the limit")))
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+		require.Equal(t, fiber.StatusRequestEntityTooLarge, seen)
+	}
+	require.Equal(t, 2, runs, "there were two permits")
+	require.Equal(t, uint(1), breaker.Metrics().Executions())
+	require.Zero(t, breaker.Metrics().Failures(), "the status is the server's, not a handler's")
 }
 
 func TestWhatCountsAsAFailure(t *testing.T) {
@@ -224,6 +245,7 @@ func TestWhatCountsAsAFailure(t *testing.T) {
 	fail := func(err error) fiber.Handler {
 		return func(fiber.Ctx) error { return err }
 	}
+	badQuery := &fiber.BindError{Source: fiber.BindSourceQuery, Err: io.EOF}
 	for name, tc := range map[string]struct {
 		handler fiber.Handler
 		failed  bool
@@ -232,20 +254,27 @@ func TestWhatCountsAsAFailure(t *testing.T) {
 		"404":                         {answer(404), false},
 		"499":                         {answer(499), false},
 		"500":                         {answer(500), true},
+		"501":                         {answer(501), false},
 		"503":                         {answer(503), true},
 		"fiber 404":                   {fail(fiber.ErrNotFound), false},
 		"fiber 500":                   {fail(fiber.ErrInternalServerError), true},
+		"fiber 501":                   {fail(fiber.ErrNotImplemented), false},
 		"wrapped fiber 404":           {fail(fmt.Errorf("load: %w", fiber.ErrNotFound)), false},
 		"fiber 400 around a cause":    {fail(fmt.Errorf("%w: %w", fiber.ErrBadRequest, io.EOF)), false},
 		"unexpected error":            {fail(io.ErrUnexpectedEOF), true},
 		"error Go cannot compare":     {fail(fieldErrors{"name"}), true},
 		"nil fiber error":             {fail((*fiber.Error)(nil)), true},
 		"nil bind error":              {fail((*fiber.BindError)(nil)), true},
+		"nil error that panics":       {fail((*url.Error)(nil)), true},
+		"fiber 400 around a nil":      {fail(fmt.Errorf("%w: %w", fiber.ErrBadRequest, (*url.Error)(nil))), false},
+		"two bind errors":             {fail(errors.Join(badQuery, badQuery)), false},
+		"bind error and another one":  {fail(errors.Join(badQuery, io.EOF)), true},
 		"response header not binding": {fail(&fiber.BindError{Source: fiber.BindSourceRespHeader, Err: io.EOF}), true},
 		"malformed body": {func(c fiber.Ctx) error {
 			var in struct{ A int }
 			return c.Bind().JSON(&in)
 		}, false},
+		"panic": {func(fiber.Ctx) error { panic(fiber.ErrNotFound) }, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -253,7 +282,7 @@ func TestWhatCountsAsAFailure(t *testing.T) {
 			throttler := adaptivethrottler.NewBuilder[any]().WithFailureRateThreshold(0, 1, time.Hour).Build()
 			for _, config := range []failsafe.Config{{CircuitBreaker: breaker}, {AdaptiveThrottler: throttler}} {
 				app := fiber.New()
-				app.Get("/", failsafe.New(config), tc.handler)
+				app.Get("/", recover.New(), failsafe.New(config), tc.handler)
 				get(t, app, "/")
 			}
 			require.Equal(t, uint(1), breaker.Metrics().Executions())
@@ -262,6 +291,62 @@ func TestWhatCountsAsAFailure(t *testing.T) {
 			require.Equal(t, tc.failed, throttler.RejectionRate() > 0)
 		})
 	}
+}
+
+// With StreamRequestBody a handler waits for the client to send the body, which may take forever.
+func TestATrialRequestWaitsForItsBody(t *testing.T) {
+	t.Parallel()
+	breaker := newBreaker(1)
+	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: 6})
+	app.Use(failsafe.New(failsafe.Config{CircuitBreaker: breaker}))
+	app.Get("/", ok)
+	app.Post("/", func(c fiber.Ctx) error {
+		body, err := io.ReadAll(c.BodyStream())
+		return errors.Join(err, c.Send(body))
+	})
+	handler := app.Handler()
+	post := func(body io.Reader) <-chan string {
+		answer := make(chan string, 1)
+		go func() {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fiber.MethodPost)
+			ctx.Request.SetBodyStream(body, -1)
+			handler(ctx)
+			answer <- string(ctx.Response.Body())
+		}()
+		return answer
+	}
+	send := func(client *io.PipeWriter, part string) { // returns once it was read
+		_, err := io.WriteString(client, part)
+		require.NoError(t, err)
+	}
+	refused := fiber.ErrServiceUnavailable.Message
+
+	breaker.Open()
+	body, client := io.Pipe()
+	require.Equal(t, refused, <-post(io.MultiReader(body)), "an open breaker refuses at once")
+
+	breaker.HalfOpen()
+	answer := post(io.MultiReader(body)) // like the server's own stream, this is no io.Closer
+	send(client, "begin")
+	require.NoError(t, client.CloseWithError(io.ErrUnexpectedEOF))
+	require.Equal(t, refused, <-answer, "the client gave up")
+
+	body, client = io.Pipe()
+	answer = post(io.MultiReader(body))
+	send(client, "begin")
+	status, _ := get(t, app, "/")
+	require.Equal(t, fiber.StatusOK, status, "the only permit is still there")
+	send(client, ", past the limit")
+	require.NoError(t, client.Close())
+	require.Equal(t, "begin, past the limit", <-answer)
+
+	breaker.HalfOpen()
+	body, client = io.Pipe()
+	answer = post(body)
+	send(client, "a stream of the app's own")
+	require.NoError(t, client.Close())
+	require.Equal(t, "a stream of the app's own", <-answer)
 }
 
 func TestAFailingAnswerReachesTheClientUnchanged(t *testing.T) {
@@ -426,11 +511,54 @@ func TestAdaptiveLimiterLearnsOnlyFromSuccesses(t *testing.T) {
 	}
 }
 
+// countingTracker counts how often each user is charged.
+type countingTracker struct {
+	priority.UsageTracker
+	charges map[string]int
+}
+
+func (t countingTracker) RecordUsage(user string, _ int64) { t.charges[user]++ }
+
+func TestAUserIsChargedOnceForEveryRequestThatRan(t *testing.T) {
+	t.Parallel()
+	for name, handler := range map[string]fiber.Handler{
+		"success":       ok,
+		"404":           func(fiber.Ctx) error { return fiber.ErrNotFound },
+		"panic":         func(fiber.Ctx) error { panic("boom") },
+		"context ended": ok,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tracker := countingTracker{priority.NewUsageTracker(time.Hour, 10), map[string]int{}}
+			prioritizer := adaptivelimiter.NewPrioritizerBuilder().WithUsageTracker(tracker).Build()
+			app := fiber.New()
+			app.Use(recover.New(), func(c fiber.Ctx) error {
+				ctx, cancel := context.WithCancel(priority.ContextWithUser(c.Context(), c.Get("X-User")))
+				defer cancel()
+				if name == "context ended" {
+					cancel()
+				}
+				c.SetContext(ctx)
+				return c.Next()
+			})
+			app.Get("/", failsafe.New(failsafe.Config{
+				AdaptiveLimiter: adaptivelimiter.NewBuilder[any]().BuildPrioritized(prioritizer), UsageTracker: tracker,
+			}), handler)
+			ctx := &fasthttp.RequestCtx{}
+			for _, user := range []string{"alice", "bobby"} { // the second request reuses the memory of the first
+				ctx.Request.Header.Set("X-User", user)
+				app.Handler()(ctx)
+			}
+			require.Equal(t, map[string]int{"alice": 1, "bobby": 1}, tracker.charges)
+		})
+	}
+}
+
 func TestAPanicFreesEverySlot(t *testing.T) {
 	t.Parallel()
 	full := bulkhead.New[any](1)
 	limiter := adaptivelimiter.NewBuilder[any]().WithLimits(1, 1, 1).Build()
-	breaker := newBreaker(1)
+	breaker := circuitbreaker.NewBuilder[any]().WithFailureThresholdRatio(2, 2).WithDelay(time.Hour).Build()
 	breaker.HalfOpen()
 	app := fiber.New()
 	app.Use(recover.New(), failsafe.New(failsafe.Config{
@@ -441,7 +569,25 @@ func TestAPanicFreesEverySlot(t *testing.T) {
 	require.Equal(t, fiber.StatusInternalServerError, status)
 	require.True(t, full.TryAcquirePermit(), "bulkhead slot")
 	require.Zero(t, limiter.Inflight(), "limiter slot")
-	require.True(t, breaker.TryAcquirePermit(), "half-open probe")
+	require.Equal(t, uint(1), breaker.Metrics().Failures())
+	for range 2 {
+		require.True(t, breaker.TryAcquirePermit(), "half-open trial")
+	}
+	require.False(t, breaker.TryAcquirePermit(), "a trial was freed twice")
+}
+
+// Like an error, it must not fail a trial if the request was admitted before the breaker opened.
+func TestALatePanicDoesNotCount(t *testing.T) {
+	t.Parallel()
+	breaker := newBreaker(1)
+	app := fiber.New()
+	app.Use(recover.New(), failsafe.New(failsafe.Config{CircuitBreaker: breaker}))
+	app.Get("/", func(fiber.Ctx) error {
+		breaker.HalfOpen()
+		panic("boom")
+	})
+	get(t, app, "/")
+	require.True(t, breaker.IsHalfOpen())
 }
 
 func TestPriorityReachesTheLimiterAndTheHandler(t *testing.T) {
@@ -461,6 +607,31 @@ func TestPriorityReachesTheLimiterAndTheHandler(t *testing.T) {
 	limiter.TryAcquirePermit()
 	get(t, app, "/")
 	require.Equal(t, priority.VeryHigh, limiterSaw)
+}
+
+// A refusal is about the load at that moment, so a cache must not serve it later.
+func TestARefusalIsNotStored(t *testing.T) {
+	for name, tc := range map[string]struct {
+		onReject func(fiber.Ctx, error) error
+		want     string
+	}{
+		"default":  {nil, "no-store"},
+		"OnReject": {func(c fiber.Ctx, _ error) error { return c.SendString("busy") }, "no-store"},
+		"OnReject with a value of its own": {func(c fiber.Ctx, _ error) error {
+			c.Set(fiber.HeaderCacheControl, "max-age=1")
+			return c.SendString("busy")
+		}, "max-age=1"},
+	} {
+		app := fiber.New()
+		app.Use(failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), OnReject: tc.onReject}))
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := resp.Header.Get(fiber.HeaderCacheControl); got != tc.want {
+			t.Errorf("%s: Cache-Control %q, want %q", name, got, tc.want)
+		}
+	}
 }
 
 // Letting refused requests through and only logging them is a way to try limits out.
@@ -564,16 +735,21 @@ func TestAHandlerThatOutlivesItsTimeout(t *testing.T) {
 		onTimeout fiber.Handler
 		status    int
 		returned  error
+		byHand    bool // in an app of its own, which the handler runs on the same RequestCtx
 	}{
-		"directly inside": {next, nil, 503, fiber.ErrServiceUnavailable},
+		"directly inside": {next, nil, 503, fiber.ErrServiceUnavailable, false},
 		"behind a swallowed error": {
-			func(c fiber.Ctx) error { _ = c.Next(); return nil }, nil, 503, nil,
+			func(c fiber.Ctx) error { _ = c.Next(); return nil }, nil, 503, nil, false,
 		},
 		"let through by OnReject": {
-			failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), OnReject: letThrough}), nil, 503, fiber.ErrServiceUnavailable,
+			failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), OnReject: letThrough}), nil, 503, fiber.ErrServiceUnavailable, false,
 		},
 		"answered with a 408": {
-			next, func(fiber.Ctx) error { return fiber.ErrRequestTimeout }, 408, fiber.ErrRequestTimeout,
+			next, func(fiber.Ctx) error { return fiber.ErrRequestTimeout }, 408, fiber.ErrRequestTimeout, false,
+		},
+		"in an app run by hand": {next, nil, 503, nil, true},
+		"in an app run by hand, let through by OnReject": {
+			failsafe.New(failsafe.Config{Bulkhead: fullBulkhead(), OnReject: letThrough}), nil, 503, nil, true,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -591,7 +767,7 @@ func TestAHandlerThatOutlivesItsTimeout(t *testing.T) {
 					return failsafe.ConfigDefault.IsFailure(c, err)
 				},
 			}), tc.between)
-			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+			handler := timeout.New(func(c fiber.Ctx) error {
 				defer close(done)
 				for i := 0; ; i++ {
 					select {
@@ -603,13 +779,21 @@ func TestAHandlerThatOutlivesItsTimeout(t *testing.T) {
 						c.Locals(i - 1)
 					}
 				}
-			}, timeout.Config{Timeout: time.Millisecond, OnTimeout: tc.onTimeout}))
+			}, timeout.Config{Timeout: time.Millisecond, OnTimeout: tc.onTimeout})
+			if tc.byHand {
+				inner := fiber.New()
+				inner.Get("/", handler)
+				handler = func(c fiber.Ctx) error { inner.Handler()(c.RequestCtx()); return nil }
+			}
+			app.Get("/", handler)
 			status, _ := get(t, app, "/")
 			close(answered)
 			<-done
 			require.Equal(t, tc.status, status)
 			require.Equal(t, fiber.ErrServiceUnavailable, judged)
-			require.Equal(t, tc.returned, returned)
+			if !tc.byHand { // whether Fiber reports that timeout further out depends on its version
+				require.Equal(t, tc.returned, returned)
+			}
 			require.Equal(t, uint(1), breaker.Metrics().Failures())
 			require.Equal(t, 100, limiter.Limit())
 		})

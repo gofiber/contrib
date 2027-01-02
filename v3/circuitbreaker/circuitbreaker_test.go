@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,10 @@ import (
 
 	"github.com/gofiber/contrib/v3/circuitbreaker"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/fiber/v3/middleware/cache"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -185,6 +190,24 @@ func TestOpenRejectsWithOnOpen(t *testing.T) {
 	resp := get(t, app, "/ok")
 	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
 	require.Equal(t, 1, openCalls)
+}
+
+func TestRefusalsStayOutOfSharedCaches(t *testing.T) {
+	t.Parallel()
+
+	cb := circuitbreaker.New(circuitbreaker.Config{OnOpen: func(c fiber.Ctx) error {
+		return c.SendString("fallback")
+	}})
+	app := fiber.New()
+	app.Use(cache.New(), circuitbreaker.Middleware(cb))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("OK") })
+
+	cb.ForceOpen()
+	get(t, app, "/")
+	cb.ForceClose()
+	body, err := io.ReadAll(get(t, app, "/").Body)
+	require.NoError(t, err)
+	require.Equal(t, "OK", string(body), "the fallback outlived the open circuit")
 }
 
 func TestRecoversToHalfOpenOnTheClock(t *testing.T) {
@@ -863,6 +886,9 @@ func TestClientErrorsDoNotCloseHalfOpen(t *testing.T) {
 	app.Get("/not-found", func(c fiber.Ctx) error {
 		return c.SendStatus(fiber.StatusNotFound)
 	})
+	app.Get("/not-implemented", func(c fiber.Ctx) error {
+		return fiber.ErrNotImplemented
+	})
 
 	trip(t, app, 1)
 	clock.Advance(time.Minute)
@@ -872,6 +898,7 @@ func TestClientErrorsDoNotCloseHalfOpen(t *testing.T) {
 		require.Equal(t, fiber.StatusNotFound, get(t, app, "/no-such-route").StatusCode)
 		require.Equal(t, fiber.StatusBadRequest, get(t, app, "/bad-request").StatusCode)
 		require.Equal(t, fiber.StatusNotFound, get(t, app, "/not-found").StatusCode)
+		require.Equal(t, fiber.StatusNotImplemented, get(t, app, "/not-implemented").StatusCode)
 	}
 	require.Equal(t, circuitbreaker.StateHalfOpen, cb.GetState(), "4xx probes say nothing about recovery")
 
@@ -881,6 +908,88 @@ func TestClientErrorsDoNotCloseHalfOpen(t *testing.T) {
 	clock.Advance(time.Minute)
 	require.Equal(t, fiber.StatusOK, get(t, app, "/ok").StatusCode)
 	require.Equal(t, circuitbreaker.StateClosed, cb.GetState(), "a real success still closes it")
+}
+
+// Requests that all end with a 4xx must not keep everybody else out of a half-open circuit.
+func TestNeutralProbesMakeRoomForOthers(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock()
+	cb := circuitbreaker.New(circuitbreaker.Config{FailureThreshold: 1, Timeout: time.Minute, Clock: clock.Now})
+	app := newApp(cb)
+	entered, release := make(chan struct{}), make(chan struct{})
+	app.Get("/slow", func(fiber.Ctx) error {
+		entered <- struct{}{}
+		<-release
+		return fiber.ErrNotFound
+	})
+	// probe has up to limit requests admitted at once, ends them with a 404 after d and returns how many they were.
+	probe := func(limit int, d time.Duration) int {
+		var admitted []*bgRequest
+		for refused := false; !refused && len(admitted) < limit; {
+			r := inBackground(app, "/slow")
+			select {
+			case <-entered:
+				admitted = append(admitted, r)
+			case <-r.done:
+				refused = true
+			case <-time.After(waitBound):
+				t.Fatal("a request was neither admitted nor refused")
+			}
+		}
+		clock.Advance(d)
+		for range admitted {
+			release <- struct{}{}
+		}
+		for _, r := range admitted {
+			r.wait(t)
+		}
+		return len(admitted)
+	}
+
+	trip(t, app, 1)
+	clock.Advance(time.Minute)
+	require.Equal(t, 1, probe(9, time.Second))
+	probe(1, time.Minute)
+	require.Equal(t, 2, probe(9, time.Second), "one more at once, but none for a probe that left a slot free")
+	require.Equal(t, 3, probe(9, time.Second), "another one after a Timeout of neutral probes")
+	require.Equal(t, 3, probe(9, time.Second), "and none before the next Timeout is full")
+
+	get(t, app, "/fail")
+	clock.Advance(time.Minute)
+	require.Equal(t, 1, probe(9, time.Second), "the next half-open state starts over")
+}
+
+// Nor must requests that outlast their slot, which would hand it on to the next one of the same client.
+func TestOverdueNeutralProbeMakesRoomForOthers(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock()
+	cb := circuitbreaker.New(circuitbreaker.Config{FailureThreshold: 1, Timeout: time.Minute, Clock: clock.Now})
+	app := newApp(cb)
+	entered, firstOut, secondOut := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	for path, out := range map[string]chan struct{}{"/first": firstOut, "/second": secondOut} {
+		app.Get(path, func(fiber.Ctx) error {
+			entered <- struct{}{}
+			<-out
+			return fiber.ErrNotFound
+		})
+	}
+	releaseFirst, releaseSecond := releaser(t, firstOut), releaser(t, secondOut)
+
+	trip(t, app, 1)
+	clock.Advance(time.Minute)
+	first := inBackground(app, "/first")
+	awaitEntry(t, entered, "the first probe was not admitted")
+	clock.Advance(time.Minute)
+	second := inBackground(app, "/second")
+	awaitEntry(t, entered, "the overdue probe's slot was not lent on")
+
+	releaseFirst()
+	first.wait(t)
+	require.Equal(t, fiber.StatusOK, get(t, app, "/ok").StatusCode)
+	releaseSecond()
+	second.wait(t)
 }
 
 func TestBindErrorsAreNeutral(t *testing.T) {
@@ -979,7 +1088,7 @@ func TestNilErrorsCountAsServerErrors(t *testing.T) {
 
 	var nilErr *fiber.Error
 	var nilBindErr *fiber.BindError
-	for _, handlerErr := range []error{nilErr, fmt.Errorf("lookup: %w", nilErr), nilBindErr, &fiber.BindError{Source: fiber.BindSourceBody, Err: nilErr}} {
+	for _, handlerErr := range []error{nilErr, fmt.Errorf("lookup: %w", nilErr), nilBindErr, &fiber.BindError{Source: fiber.BindSourceBody, Err: nilErr}, (*url.Error)(nil)} {
 		for _, tc := range []struct {
 			isFailure func(fiber.Ctx, error) bool
 			want      circuitbreaker.State
@@ -1044,6 +1153,58 @@ func TestCustomIsFailureCountsANilFiberErrorInABindErrorAsSuccess(t *testing.T) 
 	require.Equal(t, circuitbreaker.StateClosed, cb.GetState())
 }
 
+func TestARequestThatComesBackIsJudgedOnce(t *testing.T) {
+	t.Parallel()
+
+	for name, prefix := range map[string]string{
+		"routing restarted":      "/restart",
+		"registered twice":       "/twice",
+		"registered in two apps": "/adapted",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			clock := newFakeClock()
+			config := circuitbreaker.Config{FailureThreshold: 2, Timeout: time.Minute, Clock: clock.Now}
+			cb, other := circuitbreaker.New(config), circuitbreaker.New(config)
+			app := newApp(cb)
+			app.Use(circuitbreaker.Middleware(other))
+			app.Get("/restart/:name", func(c fiber.Ctx) error {
+				c.Path("/" + c.Params("name"))
+				return c.RestartRouting()
+			})
+			app.Get("/twice/ok", circuitbreaker.Middleware(cb), func(fiber.Ctx) error { return nil })
+			app.Get("/twice/fail", circuitbreaker.Middleware(cb), func(fiber.Ctx) error { return fiber.ErrBadGateway })
+			app.Use("/adapted", adaptor.HTTPHandler(http.StripPrefix("/adapted", adaptor.FiberApp(newApp(cb)))))
+
+			get(t, app, prefix+"/fail")
+			require.Equal(t, circuitbreaker.StateClosed, cb.GetState(), "one request is one failure")
+			get(t, app, prefix+"/fail")
+			require.Equal(t, circuitbreaker.StateOpen, cb.GetState())
+			require.Equal(t, circuitbreaker.StateOpen, other.GetState(), "another circuit breaker judges the request too")
+
+			clock.Advance(time.Minute)
+			require.Equal(t, fiber.StatusOK, get(t, app, prefix+"/ok").StatusCode, "a probe must not be refused for its own slot")
+			require.Equal(t, circuitbreaker.StateClosed, cb.GetState())
+		})
+	}
+}
+
+func TestARestartOfAJudgedRequestIsJudgedAgain(t *testing.T) {
+	t.Parallel()
+
+	cb := circuitbreaker.New(circuitbreaker.Config{FailureThreshold: 1, Timeout: time.Minute})
+	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+		c.Path("/fail")
+		return c.RestartRouting()
+	}})
+	app.Use(circuitbreaker.Middleware(cb))
+	app.Get("/fail", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusInternalServerError) })
+
+	require.Equal(t, fiber.StatusInternalServerError, get(t, app, "/missing").StatusCode)
+	require.Equal(t, circuitbreaker.StateOpen, cb.GetState())
+}
+
 // refuse reports a connection reset before any request arrived, as fasthttp does.
 func refuse(t *testing.T, app *fiber.App) {
 	t.Helper()
@@ -1092,6 +1253,118 @@ func TestRequestsRefusedByTheServerAreNeutral(t *testing.T) {
 			require.Equal(t, circuitbreaker.StateClosed, cb.GetState())
 		})
 	}
+}
+
+// timeout.New answers and leaves the handler running, so c is no longer the circuit breaker's to touch.
+func TestTimedOutRequestsAreFailures(t *testing.T) {
+	t.Parallel()
+
+	limited := func(h fiber.Handler) fiber.Handler {
+		return timeout.New(h, timeout.Config{
+			Timeout:   time.Millisecond,
+			OnTimeout: func(fiber.Ctx) error { return fiber.ErrRequestTimeout },
+		})
+	}
+	byHand := func(h fiber.Handler) fiber.Handler {
+		inner := fiber.New()
+		inner.Get("/", h)
+		return func(c fiber.Ctx) error {
+			inner.Handler()(c.RequestCtx())
+			return nil
+		}
+	}
+	same := func(h fiber.Handler) fiber.Handler { return h }
+	for name, wrap := range map[string]struct {
+		breaker, handler func(fiber.Handler) fiber.Handler
+	}{
+		"behind the circuit breaker":      {same, limited},
+		"in an app run by hand":           {same, func(h fiber.Handler) fiber.Handler { return byHand(limited(h)) }},
+		"in front of the circuit breaker": {limited, same},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cb := circuitbreaker.New(circuitbreaker.Config{IsFailure: func(fiber.Ctx, error) bool {
+				t.Error("IsFailure was given a c that the handler may still be using")
+				return false
+			}})
+			release, judged, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			answered := releaser(t, release)
+			app := fiber.New()
+			app.Get("/", wrap.breaker(func(c fiber.Ctx) error {
+				defer close(judged)
+				return circuitbreaker.Middleware(cb)(c)
+			}), wrap.handler(func(c fiber.Ctx) error {
+				defer close(done)
+				for i := 0; ; i++ {
+					select {
+					case <-release:
+						return nil
+					default: // still using the request
+						c.Status(fiber.StatusOK)
+						c.Locals(i%2, i)
+					}
+				}
+			}))
+
+			get(t, app, "/")
+			answered()
+			<-done
+			<-judged
+			require.Equal(t, int64(1), cb.Metrics()["failures"])
+		})
+	}
+}
+
+// A timeout.New in front can give up after the handler has answered, while IsFailure runs.
+func TestTimeoutDuringIsFailureIsAFailure(t *testing.T) {
+	t.Parallel()
+
+	answered, judged := make(chan struct{}), make(chan struct{})
+	cb := circuitbreaker.New(circuitbreaker.Config{IsFailure: func(fiber.Ctx, error) bool {
+		<-answered
+		return false
+	}})
+	app := fiber.New()
+	app.Get("/", timeout.New(func(c fiber.Ctx) error {
+		defer close(judged)
+		return circuitbreaker.Middleware(cb)(c)
+	}, timeout.Config{Timeout: time.Millisecond}), func(c fiber.Ctx) error { return c.SendString("OK") })
+
+	get(t, app, "/")
+	close(answered)
+	<-judged
+	require.Equal(t, int64(1), cb.Metrics()["failures"])
+}
+
+// The recover middleware in front answers with a 500, which the circuit breaker does not see.
+func TestPanicsAreFailures(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock()
+	cb := circuitbreaker.New(circuitbreaker.Config{
+		FailureThreshold: 2,
+		Timeout:          time.Minute,
+		Clock:            clock.Now,
+		IsFailure:        func(fiber.Ctx, error) bool { return false },
+	})
+	app := fiber.New()
+	app.Use(recoverer.New(), circuitbreaker.Middleware(cb), func(fiber.Ctx) error { panic("no") })
+	app.Handler()
+
+	for range 5 {
+		refuse(t, app)
+	}
+	require.Equal(t, circuitbreaker.StateClosed, cb.GetState(), "a request the server refused is not a failure of the service")
+
+	for range 2 {
+		require.Equal(t, fiber.StatusInternalServerError, get(t, app, "/").StatusCode)
+	}
+	require.Equal(t, circuitbreaker.StateOpen, cb.GetState())
+
+	clock.Advance(time.Minute)
+	require.Equal(t, fiber.StatusInternalServerError, get(t, app, "/").StatusCode)
+	require.Equal(t, circuitbreaker.StateOpen, cb.GetState(), "the probe failed")
 }
 
 // TestDefaultOnCloseDoesNotAdvanceChainTwice guards the regression where a

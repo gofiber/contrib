@@ -2,10 +2,13 @@ package pasetoware
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
+	o1eglpaseto "github.com/o1egl/paseto"
 )
 
 // The contextKey type is unexported to prevent collisions with context keys defined in
@@ -34,6 +37,12 @@ func New(authConfigs ...Config) fiber.Handler {
 		return config.ErrorHandler(c, err)
 	}
 
+	// What every token for this configuration starts with
+	header := fmt.Sprintf("v%d.public.", config.Version)
+	if config.SymmetricKey != nil {
+		header = fmt.Sprintf("v%d.local.", config.Version)
+	}
+
 	// Return middleware handler
 	return func(c fiber.Ctx) error {
 		// Filter request to skip middleware
@@ -47,6 +56,11 @@ func New(authConfigs ...Config) fiber.Handler {
 				return reject(c, missingChallenge, ErrMissingToken)
 			}
 			return reject(c, missingChallenge, err)
+		}
+
+		// Checked here, because go-paseto's error for a wrong header quotes the token
+		if !strings.HasPrefix(token, header) {
+			return reject(c, invalidChallenge, o1eglpaseto.ErrIncorrectTokenHeader)
 		}
 
 		var outData []byte

@@ -28,6 +28,10 @@ type Config struct {
 
 	// ErrorHandler defines a function which is executed for an invalid token.
 	// It may be used to define a custom PASETO error.
+	//
+	// The default sends a fixed text for the errors of this package, the message
+	// but not the code of a *fiber.Error, and the text below for any other error.
+	//
 	// Optional. Default: 401 Invalid or expired PASETO
 	ErrorHandler fiber.ErrorHandler
 
@@ -105,7 +109,23 @@ func defaultErrorHandler(c fiber.Ctx, err error) error {
 	if errors.Is(err, ErrMissingToken) {
 		errorStatus = fiber.StatusBadRequest
 	}
-	return c.Status(errorStatus).SendString(err.Error())
+	// The response may have another type from an earlier handler
+	c.Set(fiber.HeaderContentType, fiber.MIMETextPlainCharsetUTF8)
+	return c.Status(errorStatus).SendString(errorText(err))
+}
+
+// errorText returns what the client may read about err. Any other text can
+// quote the token or name internals of the application.
+func errorText(err error) string {
+	if fiberErr, ok := errors.AsType[*fiber.Error](err); ok && fiberErr != nil {
+		return fiberErr.Message
+	}
+	for _, known := range []error{ErrMissingToken, ErrExpiredToken, ErrTokenNotYetValid, ErrDataUnmarshal} {
+		if errors.Is(err, known) {
+			return known.Error()
+		}
+	}
+	return "Invalid or expired PASETO"
 }
 
 // authChallenge returns the WWW-Authenticate challenge RFC 9110 Section 15.5.2 and

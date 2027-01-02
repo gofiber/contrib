@@ -7,15 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/fasthttp/websocket"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // captureConnect registers an EventConnect listener that hands the first
@@ -60,6 +62,59 @@ func rawReadUntilError(conn *websocket.Conn, timeout time.Duration) error {
 func isTimeout(err error) bool {
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// forEachTransport runs f over WebSocket and over polling. start serves
+// callback, connects a client that never reads again and has it send packets.
+func forEachTransport(t *testing.T, f func(t *testing.T, start func(callback func(*Websocket), packets string))) {
+	t.Helper()
+	t.Run("websocket", func(t *testing.T) {
+		resetSIOGlobals(t)
+		f(t, func(callback func(*Websocket), packets string) {
+			ln, teardown := newSIOTestServer(t, callback)
+			t.Cleanup(teardown)
+			conn := dialSIO(t, ln)
+			t.Cleanup(func() { _ = conn.Close() })
+			require.NoError(t, sioHandshake(t, conn))
+			if packets != "" {
+				require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(packets)))
+			}
+		})
+	})
+	t.Run("polling", func(t *testing.T) {
+		resetSIOGlobals(t)
+		f(t, func(callback func(*Websocket), packets string) {
+			_, c, teardown := newPollingTestServer(t, callback)
+			t.Cleanup(teardown)
+			sid, _, _ := pollOpen(t, c)
+			pollPost(t, c, sid, []byte("40\x1e"+packets))
+		})
+	})
+}
+
+func await[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out")
+		panic("unreachable")
+	}
+}
+
+// smallSendQueues lets a client that does not read overflow its queue at once.
+func smallSendQueues(t *testing.T) {
+	t.Helper()
+	prevSize, prevCap := SendQueueSize, PollQueueMaxFrames
+	SendQueueSize, PollQueueMaxFrames = 4, 4
+	t.Cleanup(func() { SendQueueSize, PollQueueMaxFrames = prevSize, prevCap })
+}
+
+func overflow(kws *Websocket) {
+	for kws.IsAlive() {
+		kws.Emit(bytes.Repeat([]byte("x"), 64<<10))
+	}
 }
 
 // TestSocketIOCloseCompletesClosingHandshakeAndReleasesSocket pins the
@@ -107,12 +162,13 @@ func TestSocketIOCloseCompletesClosingHandshakeAndReleasesSocket(t *testing.T) {
 
 // TestSocketIOCloseTimeoutClosesUnresponsivePeer verifies that a peer which
 // never answers the Close frame cannot pin the session: after CloseTimeout
-// the socket is closed regardless.
+// the socket is closed regardless. A shorter WriteTimeout does not end the
+// wait earlier.
 func TestSocketIOCloseTimeoutClosesUnresponsivePeer(t *testing.T) {
 	resetSIOGlobals(t)
-	prev := CloseTimeout
-	CloseTimeout = 300 * time.Millisecond
-	defer func() { CloseTimeout = prev }()
+	prev, prevWrite := CloseTimeout, WriteTimeout
+	CloseTimeout, WriteTimeout = 300*time.Millisecond, 50*time.Millisecond
+	defer func() { CloseTimeout, WriteTimeout = prev, prevWrite }()
 
 	kwsCh := captureConnect(t)
 	ln, teardown := newSIOTestServer(t, func(_ *Websocket) {})
@@ -131,6 +187,7 @@ func TestSocketIOCloseTimeoutClosesUnresponsivePeer(t *testing.T) {
 	// CloseTimeout is one budget for the whole tear-down, not one for the
 	// read side and another for the writer.
 	waitClosed(t, kws, 3*time.Second)
+	require.GreaterOrEqual(t, time.Since(start), CloseTimeout)
 	require.Less(t, time.Since(start), 1500*time.Millisecond)
 
 	err := rawReadUntilError(conn, 2*time.Second)
@@ -347,6 +404,188 @@ func TestSocketIOQueueOverflowDuringCallbackFiresDisconnectAfterwards(t *testing
 	require.ErrorIs(t, errs[0], ErrSendQueueClosed)
 }
 
+// The application may emit while holding a lock that its listeners and ack
+// callbacks take, and the client decides when a queue is full.
+func TestSocketIOEmitRunsNoUserCode(t *testing.T) {
+	smallSendQueues(t)
+	for _, drop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("drop=%t", drop), func(t *testing.T) {
+			DropFramesOnOverflow = drop
+			defer func() { DropFramesOnOverflow = false }()
+			forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+				lock, seen := make(chan struct{}, 1), map[error]int{}
+				record := func(err error) {
+					select {
+					case lock <- struct{}{}:
+						seen[err]++
+						<-lock
+					case <-time.After(time.Second):
+						t.Error("user code ran inside the emit")
+					}
+				}
+				On(EventDisconnect, func(p *EventPayload) { record(p.Error) })
+				On(EventError, func(p *EventPayload) { record(p.Error) })
+				kwsCh := captureConnect(t)
+				start(func(*Websocket) {}, "")
+				kws := awaitSession(t, kwsCh)
+
+				const emits = 50
+				lock <- struct{}{}
+				for i := 0; i < emits && !t.Failed(); i++ {
+					kws.EmitWithAckTimeout("e", bytes.Repeat([]byte("x"), 64<<10), 0, func(_ []byte, err error) { record(err) })
+				}
+				<-lock
+
+				require.Eventually(t, func() bool {
+					lock <- struct{}{}
+					defer func() { <-lock }()
+					if drop { // one event per dropped frame, and few found room
+						return seen[ErrSendQueueOverflow] > emits/2
+					}
+					return seen[ErrSendQueueClosed] == 2 && seen[ErrAckDisconnected] == emits
+				}, 3*time.Second, 5*time.Millisecond)
+			})
+		})
+	}
+}
+
+// A listener whose connection is lost may still register state, so the end is
+// reported after it, unless it takes longer than CloseTimeout.
+func TestSocketIOLostSessionReportedAfterListener(t *testing.T) {
+	smallSendQueues(t)
+	prev := CloseTimeout
+	defer func() { CloseTimeout = prev }()
+	for _, CloseTimeout = range []time.Duration{5 * time.Second, 50 * time.Millisecond} {
+		t.Run(CloseTimeout.String(), func(t *testing.T) {
+			forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+				gone, during := make(chan struct{}), make(chan bool, 1)
+				On(EventDisconnect, func(*EventPayload) { close(gone) })
+				On(EventMessage, func(p *EventPayload) {
+					overflow(p.Kws)
+					select {
+					case <-gone:
+						during <- true
+					case <-time.After(300 * time.Millisecond):
+						during <- false
+					}
+				})
+				start(func(*Websocket) {}, `42["message"]`)
+
+				require.Equal(t, CloseTimeout < time.Second, await(t, during))
+				await(t, gone)
+			})
+		})
+	}
+}
+
+// On a lost session Close still stops what a listener passed on with Fire. What
+// EventDisconnect passes on is clean-up and reaches every listener.
+func TestSocketIOCloseStopsFireOnLostSession(t *testing.T) {
+	smallSendQueues(t)
+	for packet, want := range map[string][]string{
+		`42["pass on"]`: {"transfer 1", "leave 1", "leave 2"},
+		`42["lose"]`:    {"leave 1", "leave 2"},
+	} {
+		t.Run(packet, func(t *testing.T) {
+			forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+				order := make(chan string, 8)
+				On("lose", func(p *EventPayload) { overflow(p.Kws) })
+				On("pass on", func(p *EventPayload) {
+					overflow(p.Kws)
+					p.Kws.Fire("transfer", nil)
+				})
+				On(EventDisconnect, func(p *EventPayload) { p.Kws.Fire("leave", nil) })
+				for _, event := range []string{"transfer", "leave"} {
+					On(event, func(p *EventPayload) {
+						order <- event + " 1"
+						p.Kws.Close()
+					})
+					On(event, func(*EventPayload) { order <- event + " 2" })
+				}
+				start(func(*Websocket) {}, packet)
+				for _, event := range want {
+					require.Equal(t, event, await(t, order))
+				}
+			})
+		})
+	}
+}
+
+// A client refused while another goroutine, such as Shutdown, is inside Close stays refused.
+func TestSocketIORefusalDuringConcurrentClose(t *testing.T) {
+	for _, stage := range []string{"callback", EventConnect, "chat"} {
+		t.Run(stage, func(t *testing.T) {
+			forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+				closing, release := make(chan struct{}), make(chan struct{})
+				On(EventClose, func(*EventPayload) {
+					close(closing)
+					<-release
+				})
+				var other sync.WaitGroup
+				defer other.Wait()
+				defer close(release)
+				refused := make(chan *Websocket, 1)
+				refuse := func(kws *Websocket) {
+					other.Go(kws.Close)
+					<-closing
+					kws.Close()
+					refused <- kws
+				}
+				callback, guarded := refuse, EventConnect
+				if stage != "callback" {
+					callback, guarded = func(*Websocket) {}, stage
+					On(stage, func(p *EventPayload) { refuse(p.Kws) })
+				}
+				var served atomic.Bool
+				On(guarded, func(*EventPayload) { served.Store(true) })
+
+				start(callback, `42["chat"]`)
+				kws := await(t, refused)
+				require.Never(t, served.Load, 100*time.Millisecond, 5*time.Millisecond)
+				require.Equal(t, stage == "chat", kws.connected.Load())
+			})
+		})
+	}
+}
+
+// A session can end between the check in front of a packet and its dispatch.
+func TestSocketIOClientEventSkipsDeadSession(t *testing.T) {
+	resetSIOGlobals(t)
+	var fired atomic.Int32
+	for _, event := range []string{"chat", EventMessage, EventPong, EventError} {
+		On(event, func(*EventPayload) { fired.Add(1) })
+	}
+	kws := createWS()
+	kws.setAlive(false)
+	for _, packet := range []string{`42["chat"]`, "45raw", "3", `42["error"]`} {
+		kws.dispatchEIOPacket([]byte(packet))
+		require.Zero(t, fired.Load(), packet)
+	}
+}
+
+// Shutdown returns only once the EventDisconnect listeners of a session that was
+// lost just before have returned.
+func TestSocketIOShutdownWaitsForLostSession(t *testing.T) {
+	forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		On(EventDisconnect, func(*EventPayload) {
+			close(entered)
+			<-release
+		})
+		kwsCh := captureConnect(t)
+		start(func(*Websocket) {}, "")
+		awaitSession(t, kwsCh).lost(ErrHeartbeatTimeout)
+		<-entered
+
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		err := Shutdown(ctx)
+		close(release)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NoError(t, Shutdown(context.Background()))
+	})
+}
+
 // TestSocketIOStalledPeerDoesNotWedgeTeardown floods a peer that stopped
 // reading over a real TCP socket, so the send goroutine blocks inside a
 // write. The queue overflow tears the session down, and the tear-down must
@@ -402,6 +641,138 @@ func TestSocketIOStalledPeerDoesNotWedgeTeardown(t *testing.T) {
 	start := time.Now()
 	waitClosed(t, kws, 10*time.Second)
 	require.Less(t, time.Since(start), 5*time.Second, "stalled write held the tear-down")
+}
+
+// replyingConn writes before each read once EIO OPEN is out, as a TLS conn does
+// to answer a key update. The reply is an empty Pong frame, which clients skip.
+type replyingConn struct {
+	net.Conn
+	open atomic.Bool
+}
+
+func (c *replyingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if bytes.Contains(p, []byte(`"sid"`)) {
+		c.open.Store(true)
+	}
+	return n, err
+}
+
+func (c *replyingConn) Read(p []byte) (int, error) {
+	if c.open.Load() {
+		if _, err := c.Conn.Write([]byte{0x8A, 0}); err != nil {
+			return 0, err
+		}
+	}
+	return c.Conn.Read(p)
+}
+
+// No read deadline ends a read that is stuck in such a write.
+func TestSocketIOStalledReadReleasesSocket(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		reads        int // messages the client reads before it stops
+		closeTimeout time.Duration
+	}{
+		{"CONNECT", 1, 100 * time.Millisecond},
+		{"session", 2, 100 * time.Millisecond},
+		{"session without CloseTimeout", 2, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resetSIOGlobals(t)
+			prevHandshake, prevInterval, prevTimeout, prevClose := HandshakeTimeout, PingInterval, PingTimeout, CloseTimeout
+			HandshakeTimeout, PingInterval, PingTimeout, CloseTimeout = 100*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond, tt.closeTimeout
+			t.Cleanup(func() {
+				HandshakeTimeout, PingInterval, PingTimeout, CloseTimeout = prevHandshake, prevInterval, prevTimeout, prevClose
+			})
+			disconnected := make(chan *Websocket, 1)
+			On(EventDisconnect, func(p *EventPayload) { disconnected <- p.Kws })
+
+			app := fiber.New()
+			app.Get("/", New(func(*Websocket) {}))
+			_ = app.Handler()            // ServeConn skips the start-up that builds the routes
+			server, client := net.Pipe() // unbuffered, so a write waits for its reader
+			defer client.Close()
+			go func() { _ = app.Server().ServeConn(&replyingConn{Conn: server}) }()
+
+			dialer := &websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) { return client, nil }}
+			conn, _, err := dialer.Dial("ws://localhost/", nil)
+			require.NoError(t, err)
+			go func() { _ = conn.WriteMessage(websocket.TextMessage, []byte("40")) }()
+			for range tt.reads {
+				_, _, err = conn.ReadMessage()
+				require.NoError(t, err)
+			}
+			waitClosed(t, await(t, disconnected), 3*time.Second)
+		})
+	}
+}
+
+// The handshake's deadline must not stay on the connection, neither for the
+// next write nor for one that a read causes before it.
+func TestSocketIOSessionOutlivesHandshakeTimeout(t *testing.T) {
+	resetSIOGlobals(t)
+	prev := HandshakeTimeout
+	HandshakeTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { HandshakeTimeout = prev })
+
+	direct := make(chan error, 1)
+	app := fiber.New()
+	app.Get("/", New(func(kws *Websocket) {
+		time.Sleep(2 * HandshakeTimeout)
+		_, err := kws.Conn.NetConn().Write([]byte{0x8A, 0}) // an empty Pong frame
+		direct <- err
+		kws.EmitEvent("late", nil)
+	}))
+	ln, err := net.Listen("tcp", "127.0.0.1:0") // the in-memory one ignores the deadline of a write that fits
+	require.NoError(t, err)
+	go func() { _ = app.Listener(ln) }()
+	defer func() { _ = app.ShutdownWithTimeout(5 * time.Second) }()
+
+	conn, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, sioHandshake(t, conn))
+	require.NoError(t, await(t, direct))
+	_, msg, err := conn.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, `42["late"]`, string(msg))
+}
+
+// TestSocketIOWriteTimeoutIsNotAHeartbeatTimeout verifies that a write to a
+// peer that stopped reading is reported as what it is, although the timeout
+// also ends the read in progress.
+func TestSocketIOWriteTimeoutIsNotAHeartbeatTimeout(t *testing.T) {
+	resetSIOGlobals(t)
+	prev := WriteTimeout
+	WriteTimeout = 50 * time.Millisecond
+	defer func() { WriteTimeout = prev }()
+
+	kwsCh := captureConnect(t)
+	disc := make(chan error, 1)
+	On(EventDisconnect, func(p *EventPayload) { disc <- p.Error })
+
+	app := fiber.New()
+	app.Use(upgradeMiddleware)
+	app.Get("/", New(func(_ *Websocket) {}))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = app.Listener(ln) }()
+	defer func() { _ = app.ShutdownWithTimeout(5 * time.Second) }()
+
+	conn, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, sioHandshake(t, conn))
+
+	awaitSession(t, kwsCh).Emit(bytes.Repeat([]byte("x"), 16<<20)) // never read
+	select {
+	case err := <-disc:
+		require.NotErrorIs(t, err, ErrHeartbeatTimeout)
+		require.Truef(t, isTimeout(err), "expected the write's timeout, got %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stalled write did not end the session")
+	}
 }
 
 // TestSocketIONewCallbackCloseCompletesClosingHandshake pins the documented
@@ -662,6 +1033,149 @@ func TestSocketIOShutdownWaitsForClosingSessions(t *testing.T) {
 	}
 }
 
+// A session that still waits for its CONNECT is in the pool, so Shutdown closes
+// it. A CONNECT that comes after that must not run New any more.
+func TestSocketIOConnectAfterShutdownSkipsCallback(t *testing.T) {
+	resetSIOGlobals(t)
+	gone := make(chan struct{})
+	On(EventDisconnect, func(*EventPayload) { close(gone) })
+	var callbacks atomic.Int32
+	ln, teardown := newSIOTestServer(t, func(*Websocket) { callbacks.Add(1) })
+	defer teardown()
+	conn := dialSIO(t, ln)
+	defer conn.Close()
+	_, _, err := conn.ReadMessage() // EIO OPEN
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() { done <- Shutdown(context.Background()) }()
+	await(t, gone)
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("40")))
+	for err == nil {
+		_, _, err = conn.ReadMessage()
+	}
+	require.NoError(t, await(t, done))
+	require.Zero(t, callbacks.Load())
+}
+
+// EventDisconnect has to find what New and EventConnect register before they
+// return, so Shutdown lets them finish. It does not wait for other listeners.
+func TestSocketIOShutdownDuringUserCode(t *testing.T) {
+	smallSendQueues(t)
+	prev := CloseTimeout
+	CloseTimeout = time.Second // the WebSocket client does not answer the Close frame
+	defer func() { CloseTimeout = prev }()
+	for stage, want := range map[string][]string{
+		"callback":      {"returned", EventClose, EventDisconnect},
+		"lost callback": {"returned", EventDisconnect},
+		EventConnect:    {"returned", EventClose, EventDisconnect},
+		"chat":          {EventClose, EventDisconnect, "returned"},
+	} {
+		t.Run(stage, func(t *testing.T) {
+			forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+				order, gone := make(chan string, 4), make(chan struct{})
+				On(EventClose, func(*EventPayload) { order <- EventClose })
+				On(EventDisconnect, func(*EventPayload) {
+					order <- EventDisconnect
+					close(gone)
+				})
+				done := make(chan error, 1)
+				run := func(kws *Websocket) {
+					go func() { done <- Shutdown(context.Background()) }()
+					for kws.acceptsInbound() {
+						time.Sleep(time.Millisecond)
+					}
+					patience := 50 * time.Millisecond
+					switch stage {
+					case "lost callback":
+						overflow(kws)
+					case "chat":
+						patience = 3 * time.Second
+					}
+					select {
+					case <-gone:
+					case <-time.After(patience):
+					}
+					order <- "returned"
+				}
+				callback := func(*Websocket) {}
+				if strings.Contains(stage, "callback") {
+					callback = run
+				} else {
+					On(stage, func(p *EventPayload) { run(p.Kws) })
+				}
+				start(callback, `42["chat"]`)
+				for _, event := range want {
+					require.Equal(t, event, await(t, order))
+				}
+				require.NoError(t, await(t, done))
+			})
+		})
+	}
+}
+
+// EventClose must not run into the New callback when the connection is lost between the steps of Shutdown.
+func TestSocketIOShutdownLeavesALostSessionToItsCallback(t *testing.T) {
+	kws := createWS()
+	kws.connected.Store(false)
+	kws.running.Store(userCode)
+	require.True(t, kws.beginsClose())
+	kws.lost(errors.New("gone"))
+	require.True(t, kws.holdClose())
+}
+
+// Shutdown has not seen a session that joins while it is running.
+func TestSocketIOShutdownRefusesLateSession(t *testing.T) {
+	forEachTransport(t, func(t *testing.T, start func(func(*Websocket), string)) {
+		first := newWebsocket()
+		first.pollQ = newPollQueue()
+		pool.set(first)
+		closing, release := make(chan struct{}), make(chan struct{})
+		On(EventClose, func(p *EventPayload) {
+			if p.Kws == first {
+				close(closing)
+				<-release
+			}
+		})
+		done := make(chan error, 1)
+		go func() { done <- Shutdown(context.Background()) }()
+		await(t, closing)
+
+		var callbacks atomic.Int32
+		start(func(*Websocket) { callbacks.Add(1) }, `42["chat"]`)
+		close(release)
+		require.NoError(t, await(t, done))
+		require.Never(t, func() bool { return callbacks.Load() > 0 }, 100*time.Millisecond, 5*time.Millisecond)
+	})
+}
+
+// TestSocketIOShutdownDeadlineClosesTogether verifies that sessions whose
+// clients never answer the Close frame do not each add their wait to a
+// Shutdown that is past its deadline.
+func TestSocketIOShutdownDeadlineClosesTogether(t *testing.T) {
+	resetSIOGlobals(t)
+	prev := CloseTimeout
+	CloseTimeout = 10 * time.Second
+	defer func() { CloseTimeout = prev }()
+	kwsCh := captureConnect(t)
+
+	ln, teardown := newSIOTestServer(t, func(_ *Websocket) {})
+	defer teardown()
+
+	for range 20 {
+		conn := dialSIO(t, ln)
+		defer conn.Close()
+		require.NoError(t, sioHandshake(t, conn))
+		awaitSession(t, kwsCh)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	require.ErrorIs(t, Shutdown(ctx), context.DeadlineExceeded)
+	require.Less(t, time.Since(start), time.Second)
+}
+
 // TestSocketIOClientDisconnectPacketCompletesClosingHandshake verifies that
 // an inbound SIO DISCONNECT is answered with a Close frame, reported as a
 // clean disconnect, and followed by the socket being closed.
@@ -878,6 +1392,44 @@ func TestSocketIOBroadcastAcrossNamespaces(t *testing.T) {
 	require.Equal(t, `42/admin,["message","hi"]`, string(msg))
 }
 
+// A large broadcast reaches every client whole and under its own namespace.
+func TestBroadcastReachesEachNamespaceIntact(t *testing.T) {
+	resetSIOGlobals(t)
+	kwsCh := captureConnect(t)
+	_, c, stopPolling := newPollingTestServer(t, func(*Websocket) {})
+	defer stopPolling()
+	ln, stop := newSIOTestServer(t, func(*Websocket) {})
+	defer stop()
+
+	prefixes := []string{"", "/a,", "/b,", "/c,"}
+	conns, sids := make([]*websocket.Conn, len(prefixes)), make([]string, len(prefixes))
+	for i, prefix := range prefixes {
+		conns[i] = dialSIO(t, ln)
+		defer conns[i].Close()
+		sioHandshakeWithConnect(t, conns[i], prefix)
+		require.Eventually(t, awaitSession(t, kwsCh).isConnected, 2*time.Second, time.Millisecond)
+		sids[i], _, _ = pollOpen(t, c)
+		pollPost(t, c, sids[i], []byte("40"+prefix))
+		awaitSession(t, kwsCh)
+		pollGet(t, c, sids[i]) // the CONNECT ack
+	}
+
+	payload := `"` + strings.Repeat("x", 100<<10) + `"`
+	Broadcast([]byte(payload))
+	Broadcast([]byte(payload))
+	for i, prefix := range prefixes {
+		event := "42" + prefix + `["message",` + payload + "]"
+		for range 2 {
+			_ = conns[i].SetReadDeadline(time.Now().Add(3 * time.Second))
+			_, msg, err := sioReadSkipPings(conns[i])
+			require.NoError(t, err)
+			require.True(t, string(msg) == event, "websocket client in %q", prefix)
+		}
+		body, _ := pollGet(t, c, sids[i])
+		require.True(t, string(body) == event+"\x1e"+event, "polling client in %q", prefix)
+	}
+}
+
 // TestSocketIOEventCloseListenerEmitsBeforeDisconnect verifies that frames
 // emitted from an EventClose listener are delivered ahead of the SIO
 // DISCONNECT packet: the closing frames are queued after the listener ran.
@@ -1058,6 +1610,56 @@ func TestSocketIOPollingSessionReleasesOnDisconnect(t *testing.T) {
 // ---------------------------------------------------------------------------
 // codec
 // ---------------------------------------------------------------------------
+
+func TestMaxJSONDepth(t *testing.T) {
+	nested := func(levels int) string { return strings.Repeat("[", levels) + strings.Repeat("]", levels) }
+	// Neither brackets in a string nor values next to each other add a level.
+	flat := `"` + strings.Repeat(`[\"{`, MaxJSONDepth) + `",[` + strings.Repeat(`[],`, MaxJSONDepth) + `{}]`
+	for _, tt := range []struct {
+		levels int
+		err    error
+	}{{MaxJSONDepth, nil}, {MaxJSONDepth + 1, ErrJSONTooDeep}} {
+		_, _, err := parseSIOEvent([]byte(`["e",` + flat + `,` + nested(tt.levels-1) + `]`))
+		require.ErrorIs(t, err, tt.err)
+		auth := `{"a":[` + flat + `],"b":` + nested(tt.levels-1) + `}`
+		require.Equal(t, tt.err == nil, isValidAuthPayload([]byte(auth)))
+	}
+	require.Equal(t, `42["e",`+nested(9000)+`]`, string(buildSIOEvent(nil, "e", []byte(nested(9000)))), "emits are not limited")
+}
+
+// Since Go 1.27 json.Valid takes stack for every level of nesting, and a
+// goroutine that serves a connection would keep it.
+func TestDeepJSONDoesNotGrowStack(t *testing.T) {
+	deep := strings.Repeat("[", 9999) + strings.Repeat("]", 9999)
+	for name, validate := range map[string]func(){
+		"auth":  func() { isValidAuthPayload([]byte(`{"a":` + deep[:8000])) },
+		"event": func() { _, _, _ = parseSIOEvent([]byte(deep)) },
+		"ack":   func() { _, _ = parseSIOAckArgs([]byte(deep)) },
+		"emit":  func() { buildSIOEvent(nil, "e", []byte(deep)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			const connections = 32
+			validated, release := make(chan struct{}), make(chan struct{})
+			defer close(release)
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			for range connections {
+				go func() {
+					validate()
+					validated <- struct{}{}
+					<-release
+				}()
+			}
+			for range connections {
+				<-validated
+			}
+			runtime.GC()
+			runtime.ReadMemStats(&after)
+			require.Less(t, int64(after.StackInuse)-int64(before.StackInuse), int64(connections*256<<10))
+		})
+	}
+}
 
 func TestSplitJSONArray(t *testing.T) {
 	cases := []struct {
@@ -1285,6 +1887,73 @@ func TestEmitBinaryQueuesCopyOfMessage(t *testing.T) {
 	require.Same(t, &listFirst.data[0], &listSecond.data[0], "a list copies the message once")
 }
 
+// Listeners may keep a payload, while the memory of a request, which Fire is
+// often given, belongs to the next request once the handler has returned.
+func TestFireHandsListenersACopy(t *testing.T) {
+	resetSIOGlobals(t)
+	t.Cleanup(pool.reset)
+	var kept []*EventPayload
+	On("note", func(p *EventPayload) { kept = append(kept, p) })
+	kws := createWS()
+	pool.set(kws)
+
+	app := fiber.New()
+	app.Post("/:event", func(c fiber.Ctx) error {
+		kws.Fire(c.Params("event"), c.Body())
+		Fire(c.Params("event"), c.Body())
+		return nil
+	})
+	handler := app.Handler()
+	var request fasthttp.RequestCtx
+	request.Request.Header.SetMethod(fiber.MethodPost)
+	for _, sent := range []string{"note first", "else other"} {
+		event, body, _ := strings.Cut(sent, " ")
+		request.Request.SetRequestURI("/" + event)
+		request.Request.SetBodyString(body)
+		handler(&request)
+	}
+
+	require.Len(t, kept, 2)
+	for _, p := range kept {
+		require.Equal(t, "note", p.Name)
+		require.Equal(t, "first", string(p.Data))
+		require.Equal(t, len(p.Data), cap(p.Data), "an append must not reach what other listeners hold")
+	}
+	kws.Fire("note", nil)
+	require.Nil(t, kept[2].Args)
+}
+
+// Clients choose their namespace, so a fan-out must not copy the message once
+// for each, nor encode it once for each polling session.
+func TestFanOutSharesMessageAcrossNamespaces(t *testing.T) {
+	resetSIOGlobals(t)
+	t.Cleanup(pool.reset)
+	data := bytes.Repeat([]byte("x"), 1<<20)
+	uuids := make([]string, 64)
+	for i := range uuids {
+		kws := createWS()
+		kws.queue = make(chan message, 4)
+		if i%2 == 1 {
+			kws.pollQ = newPollQueue()
+		}
+		kws.bindNamespace(fmt.Appendf(nil, "/room%d", i), nil)
+		pool.set(kws)
+		uuids[i] = kws.UUID
+	}
+	for _, mType := range []int{TextMessage, BinaryMessage} {
+		for name, send := range map[string]func(){
+			"Broadcast":  func() { Broadcast(data, mType) },
+			"EmitToList": func() { EmitToList(uuids, data, mType) },
+		} {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			send()
+			runtime.ReadMemStats(&after)
+			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(4*len(data)), "%s, type %d", name, mType)
+		}
+	}
+}
+
 // Compared with a pool sharing one namespace rather than a fixed budget, so
 // the check holds on any machine and under -race.
 func TestBroadcastDistinctNamespacesStaysLinear(t *testing.T) {
@@ -1326,8 +1995,11 @@ func TestBroadcastDistinctNamespacesStaysLinear(t *testing.T) {
 		}
 	}
 	require.Less(t, distinct, 20*shared, "Broadcast cost must not grow with the namespaces already seen")
-	last := <-conns[n-1].queue
-	require.Equal(t, fmt.Sprintf(`42%s%08d,["message","m"]`, prefix, n-1), string(last.data))
+	last := string((<-conns[n-1].queue).data)
+	if isShared([]byte(last)) {
+		last = string(*conns[n-1].eventHead.Load()) + last
+	}
+	require.Equal(t, fmt.Sprintf(`42%s%08d,["message","m"]`, prefix, n-1), last)
 }
 
 func TestSocketIOLateConnectOversizeNamespaceNotEchoed(t *testing.T) {

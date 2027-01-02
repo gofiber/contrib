@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
-	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/open-policy-agent/opa/v1/rego"
 )
 
@@ -26,6 +26,11 @@ type Config struct {
 	DeniedStatusCode      int
 	DeniedResponseMessage string
 	InputCreationMethod   InputCreationFunc
+	// AllowAmbiguousSlashes makes the middleware leave "%2F", "%5C", "\" and "//" in the
+	// path as they are. By default it also evaluates the path with all of them read as
+	// separators, as a handler does that uses a route param as a file name.
+	// Set it only if the params are opaque ids to every handler and upstream.
+	AllowAmbiguousSlashes bool
 }
 
 func New(cfg Config) fiber.Handler {
@@ -47,8 +52,7 @@ func New(cfg Config) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		input, err := cfg.InputCreationMethod(c)
 		if err != nil {
-			c.Response().SetStatusCode(fiber.StatusInternalServerError)
-			c.Response().SetBodyString(fmt.Sprintf("Error creating input: %s", err))
+			answer(c, fiber.StatusInternalServerError, fmt.Sprintf("Error creating input: %s", err))
 			return err
 		}
 		// A nil map leaves the input null unless query or headers have to go into it.
@@ -56,16 +60,18 @@ func New(cfg Config) fiber.Handler {
 			input = make(map[string]any)
 		}
 		if cfg.IncludeQueryString {
-			queryStringData := make(map[string][]string)
+			// OPA would pass a map[string][]string through JSON, which merges names that differ in invalid UTF-8.
+			queryStringData := make(map[string]any)
 			for key, value := range c.Request().URI().QueryArgs().All() {
 				k := utils.UnsafeString(key)
-				queryStringData[k] = append(queryStringData[k], utils.UnsafeString(value))
+				values, _ := queryStringData[k].([]any)
+				queryStringData[k] = append(values, utils.UnsafeString(value))
 			}
 			input["query"] = queryStringData
 		}
 		if len(cfg.IncludeHeaders) > 0 {
 			canonical := !c.App().Config().DisableHeaderNormalizing
-			headers := make(map[string]string)
+			headers := make(map[string]any)
 			for _, header := range cfg.IncludeHeaders {
 				// Readers pick different lines of a repeated field, so it is refused; Cookie lines form one list.
 				if lines := c.GetAll(header); len(lines) > 1 || headerLines(c, header, canonical) > 1 {
@@ -80,17 +86,17 @@ func New(cfg Config) fiber.Handler {
 			}
 			input["headers"] = headers
 		}
-		allowed, err := evaluate(c, query, input, c.Method())
+		input, _ = copyStrings(input).(map[string]any)
+		allowed, err := evaluate(c, query, input, c.Method(), cfg.AllowAmbiguousSlashes)
 		if err != nil {
 			// OPA errors can quote values the policy computed, so they go to the log, not the client.
 			log.Errorf("opa: error evaluating rego policy: %v", err)
-			c.Response().SetStatusCode(fiber.StatusInternalServerError)
-			c.Response().SetBodyString(evalErrorMessage)
+			answer(c, fiber.StatusInternalServerError, evalErrorMessage)
 			return fiber.NewError(fiber.StatusInternalServerError, evalErrorMessage)
 		}
 
 		if !allowed {
-			return cfg.deny(c, func() (string, bool) { return allowedMethods(c, query, input) })
+			return cfg.deny(c, func() (string, bool) { return allowedMethods(c, query, input, cfg.AllowAmbiguousSlashes) })
 		}
 
 		return c.Next()
@@ -119,14 +125,21 @@ func (c *Config) deny(ctx fiber.Ctx, allow func() (string, bool)) error {
 			}
 		}
 	}
-	ctx.Response().SetStatusCode(c.DeniedStatusCode)
-	ctx.Response().SetBodyString(c.DeniedResponseMessage)
+	answer(ctx, c.DeniedStatusCode, c.DeniedResponseMessage)
 	return nil
+}
+
+// answer writes a response in place of the handler. It is about this request and not about the URL, so a cache must
+// not store it, whatever an earlier middleware has set.
+func answer(c fiber.Ctx, status int, body string) {
+	c.Set(fiber.HeaderCacheControl, "no-store")
+	c.Response().SetStatusCode(status)
+	c.Response().SetBodyString(body)
 }
 
 // allowedMethods lists the methods the policy allows for the request. It reports false
 // if input does not carry c.Method(), as the policy cannot be asked about another one then.
-func allowedMethods(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any) (string, bool) {
+func allowedMethods(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any, allowAmbiguousSlashes bool) (string, bool) {
 	if input["method"] != c.Method() {
 		return "", false
 	}
@@ -135,9 +148,8 @@ func allowedMethods(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]
 		if method == c.Method() {
 			continue
 		}
-		in := maps.Clone(input)
-		in["method"] = method
-		if allowed, err := evaluate(c, query, in, method); err == nil && allowed {
+		in := with(input, map[string]any{"method": method})
+		if allowed, err := evaluate(c, query, in, method, allowAmbiguousSlashes); err == nil && allowed {
 			methods = append(methods, method)
 		}
 	}
@@ -145,66 +157,115 @@ func allowedMethods(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]
 }
 
 // evaluate reports whether the policy allows input, the input for a request with method.
-// The router serves other readings of the request alike, so the policy has to allow those too.
-func evaluate(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any, method string) (bool, error) {
-	res, err := query.Eval(context.Background(), rego.EvalInput(input))
-	if err != nil || !res.Allowed() {
-		return false, err
+// The router and handlers may read the request in other ways too, so the policy has to allow those as well.
+func evaluate(c fiber.Ctx, query rego.PreparedEvalQuery, input map[string]any, method string, allowAmbiguousSlashes bool) (bool, error) {
+	inputs, ok := routerInputs(c, input, method, allowAmbiguousSlashes)
+	if !ok {
+		return false, nil
 	}
-	for _, in := range routerInputs(c, input, method) {
-		if res, err = query.Eval(context.Background(), rego.EvalInput(in)); err != nil || !res.Allowed() {
+	for _, in := range inputs {
+		if res, err := query.Eval(context.Background(), rego.EvalInput(in)); err != nil || !res.Allowed() {
 			return false, err
 		}
 	}
 	return true, nil
 }
 
-// routerInputs returns copies of input with each other path spelling, if input carries c.Path(),
-// and with GET for HEAD, which the router answers with GET handlers unless DisableHeadAutoRegister.
-func routerInputs(c fiber.Ctx, input map[string]any, method string) []map[string]any {
-	var inputs []map[string]any
+// routerInputs returns input and a copy of it for each other reading of the request, at most sixteen times maxPaths:
+// with every spelling of the path, if input carries c.Path(), with GET for HEAD, which the router answers with GET
+// handlers unless DisableHeadAutoRegister, and with the hosts and cookies as Fiber reads them, one by one and together,
+// as the policy may expect one as it is read and another as it was sent. It reports false if the policy cannot judge
+// the path.
+func routerInputs(c fiber.Ctx, input map[string]any, method string, allowAmbiguousSlashes bool) ([]map[string]any, bool) {
+	inputs := []map[string]any{input}
 	if input["path"] == c.Path() {
-		for _, path := range routerPaths(c) {
-			in := maps.Clone(input)
-			in["path"] = path
-			inputs = append(inputs, in)
+		paths, ok := routePaths(c, method, allowAmbiguousSlashes)
+		if !ok {
+			return nil, false
+		}
+		for _, path := range paths[1:] {
+			inputs = append(inputs, with(input, map[string]any{"path": path}))
 		}
 	}
 	if method == fiber.MethodHead && input["method"] == method && !c.App().Config().DisableHeadAutoRegister {
-		for _, in := range append([]map[string]any{input}, inputs...) {
-			in = maps.Clone(in)
-			in["method"] = fiber.MethodGet
-			inputs = append(inputs, in)
+		for _, in := range inputs {
+			inputs = append(inputs, with(in, map[string]any{"method": fiber.MethodGet}))
 		}
 	}
-	return inputs
+	for _, header := range []string{fiber.HeaderHost, fiber.HeaderXForwardedHost, fiber.HeaderCookie} {
+		for _, in := range inputs {
+			if values := servedValues(c, in, header); len(values) > 0 {
+				inputs = append(inputs, with(in, values))
+			}
+		}
+	}
+	return inputs, true
 }
 
-// routerPaths returns the other spellings of c.Path() the router works with: slash-trimmed,
-// which route params are cut from, and that case-folded, which routes match on.
-func routerPaths(c fiber.Ctx) []string {
-	path := c.Path()
-	cfg := c.App().Config()
-	var paths []string
+// with returns a copy of input that has these values too.
+func with(input, values map[string]any) map[string]any {
+	input = maps.Clone(input)
+	maps.Copy(input, values)
+	return input
+}
 
-	trimmed := path
-	if !cfg.StrictRouting && len(trimmed) > 1 {
-		trimmed = utils.TrimRight(trimmed, '/')
-		// Slashes alone are the root, as in the router.
-		if trimmed == "" {
-			trimmed = "/"
+// servedValues returns the values of input that come from the header and that Fiber reads another way than they were
+// sent: with the host Domain routes match on, or the cookies as handlers read them.
+func servedValues(c fiber.Ctx, input map[string]any, header string) map[string]any {
+	host, sent := utils.CopyString(servedHost(c)), c.Get(fiber.HeaderHost)
+	served := make(map[string]any)
+	for key, value := range input {
+		source := ""
+		switch value {
+		case "":
+		case sent:
+			source = fiber.HeaderHost
+		case c.Host(), c.Hostname():
+			source = fiber.HeaderXForwardedHost
+			if c.Host() == sent {
+				source = fiber.HeaderHost
+			}
+		}
+		// A host can have the name of the method.
+		if source == header && key != "method" && value != host {
+			served[key] = host
 		}
 	}
-	if trimmed != path {
-		paths = append(paths, trimmed)
-	}
-
-	if !cfg.CaseSensitive {
-		if routed := utilsstrings.ToLower(trimmed); routed != trimmed {
-			paths = append(paths, routed)
+	headers, _ := input["headers"].(map[string]any)
+	for name, value := range headers {
+		value, ok := value.(string)
+		if !ok {
+			continue // as InputCreationMethod made it
+		}
+		source, read := "", value
+		switch {
+		case utils.EqualFold(name, fiber.HeaderHost):
+			source, read = fiber.HeaderHost, host
+		// From any peer: one that is not trusted is routed by Host, whatever X-Forwarded-Host it sends.
+		case utils.EqualFold(name, fiber.HeaderXForwardedHost) && c.App().Config().TrustProxy:
+			source, read = fiber.HeaderXForwardedHost, host
+			if value == sent {
+				source = fiber.HeaderHost // the proxy passes it on, and a policy may compare the two
+			}
+		case utils.EqualFold(name, fiber.HeaderCookie):
+			source, read = fiber.HeaderCookie, readCookies(c)
+		}
+		if source == header && read != value {
+			headers = with(headers, map[string]any{name: read})
+			served["headers"] = headers
 		}
 	}
-	return paths
+	return served
+}
+
+// readCookies returns the Cookie header as handlers read it with c.Cookies: names and values are trimmed, the quotes
+// around a value are gone, and so are cookies with any other quote or a backslash.
+func readCookies(c fiber.Ctx) string {
+	var cookies []string
+	for name, value := range c.Request().Header.Cookies() {
+		cookies = append(cookies, string(name)+"="+string(value))
+	}
+	return strings.Join(cookies, "; ")
 }
 
 func (c *Config) fillAndValidate() error {
@@ -233,6 +294,31 @@ func defaultInput(ctx fiber.Ctx) (map[string]any, error) {
 		"path":   ctx.Path(),
 	}
 	return input, nil
+}
+
+// copyStrings returns v with a copy of each string in it: OPA keeps some, for example as keys of its caches, while
+// those of a request change with the next one. Maps and slices of other types reach OPA as JSON, which copies.
+func copyStrings(v any) any {
+	switch v := v.(type) {
+	case string:
+		return utils.CopyString(v)
+	case []any:
+		v = slices.Clone(v)
+		for i, value := range v {
+			v[i] = copyStrings(value)
+		}
+		return v
+	case map[string]any:
+		if v == nil {
+			return v // null, which an empty map is not
+		}
+		copied := make(map[string]any, len(v))
+		for key, value := range v {
+			copied[utils.CopyString(key)] = copyStrings(value)
+		}
+		return copied
+	}
+	return v
 }
 
 // headerLines counts the lines of a header in any letter case, empty ones included.

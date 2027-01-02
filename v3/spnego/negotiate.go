@@ -175,6 +175,8 @@ type verdict struct {
 	// forbidden is set as well for a client that has proved who it is. For the negotiation
 	// that counts as a success.
 	forbidden bool
+	// resumed is set if the client is in by its session, and not by credentials.
+	resumed bool
 }
 
 // refusal ends an exchange. A client that waits for a Kerberos token gets one. For the others

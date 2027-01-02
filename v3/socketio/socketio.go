@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -158,8 +160,8 @@ var (
 	// rejected with CONNECT_ERROR before any user code runs.
 	ErrInvalidNamespace = errors.New("socketio: invalid namespace in SIO CONNECT")
 	// ErrInvalidAuthPayload is returned from the SIO CONNECT handshake
-	// when the auth field is malformed JSON, exceeds MaxAuthPayload, or
-	// is not a JSON object per socket.io-protocol v5.
+	// when the auth field is malformed JSON, exceeds MaxAuthPayload or
+	// MaxJSONDepth, or is not a JSON object per socket.io-protocol v5.
 	ErrInvalidAuthPayload = errors.New("socketio: invalid auth payload in SIO CONNECT")
 	// ErrHeartbeatTimeout is the disconnection cause delivered to
 	// EventDisconnect when no client PONG arrives within
@@ -176,7 +178,8 @@ var (
 	// packets. Remaining packets in the frame are dropped.
 	ErrBatchPacketsExceeded = errors.New("socketio: batched frame exceeds MaxBatchPackets")
 	// ErrPollingBodyTooLarge is delivered to EventDisconnect when an
-	// inbound polling POST exceeds PollingMaxBufferSize. The session
+	// inbound polling POST exceeds PollingMaxBufferSize, or the BodyLimit
+	// of the app once it is decoded or read from a stream. The session
 	// is torn down to mirror the WebSocket SetReadLimit behaviour;
 	// repeated oversized POSTs would otherwise keep sessions alive
 	// until heartbeat reaped them.
@@ -192,6 +195,10 @@ var (
 	// array holds more elements than MaxEventArgs; an ACK array over the
 	// limit is dropped silently, like any other malformed ACK.
 	ErrTooManyArgs = errors.New("socketio: packet exceeds MaxEventArgs")
+	// ErrJSONTooDeep is surfaced via EventError when an inbound EVENT array
+	// nests deeper than MaxJSONDepth; an ACK array over the limit is dropped
+	// silently, like any other malformed ACK.
+	ErrJSONTooDeep = errors.New("socketio: packet exceeds MaxJSONDepth")
 
 	errInvalidUTF8 = errors.New("socketio: text message is not valid UTF-8")
 )
@@ -234,9 +241,9 @@ var (
 	// is dropped when no frame arrives within PingInterval + PingTimeout.
 	// Read once per connection at handshake time.
 	PingTimeout = 20 * time.Second
-	// HandshakeTimeout caps how long the server waits for the client SIO
-	// CONNECT packet ("40") after sending the EIO OPEN packet. Set to
-	// zero to disable.
+	// HandshakeTimeout caps the handshake: sending the EIO OPEN packet,
+	// waiting for the client SIO CONNECT packet ("40") and answering it.
+	// Set to zero to disable.
 	HandshakeTimeout = 10 * time.Second
 	// CloseTimeout bounds the closing handshake. After Websocket.Close
 	// (or a client SIO DISCONNECT) the server sends its Close frame and
@@ -244,8 +251,10 @@ var (
 	// EOF arrives, so the SIO DISCONNECT packet is never lost to a TCP
 	// reset; the socket is closed regardless once CloseTimeout elapses.
 	// It also bounds how long Close waits for a saturated send queue to
-	// accept the closing frames. Set to zero to close the socket as soon
-	// as the frames are queued. Read once per Close call.
+	// accept the closing frames, and how long a polling session that was
+	// closed or refused waits for the GETs that fetch what is left. Set to
+	// zero to close the socket as soon as the frames are queued. Read once
+	// per Close call.
 	CloseTimeout = 5 * time.Second
 	// WriteTimeout bounds a single WebSocket frame write by the send
 	// goroutine. A peer that stops reading is otherwise only detected by
@@ -294,6 +303,12 @@ var (
 	// comfortably above any legitimate argument list. Set to zero to
 	// disable the bound (not recommended).
 	MaxEventArgs = 256
+	// MaxJSONDepth caps how deep arrays and objects may nest in the auth
+	// payload of a SIO CONNECT and in an inbound EVENT or ACK array, itself
+	// included. Decoding JSON takes stack for each level, which a connection
+	// then holds on to. Emitted arguments are not limited. Set to zero to
+	// disable the bound (not recommended).
+	MaxJSONDepth = 128
 	// SendQueueSize is the buffered capacity of the per-connection
 	// outbound frame queue. Tune it before connections are accepted;
 	// existing sockets retain the size in effect at New() time.
@@ -408,9 +423,9 @@ type message struct {
 // Byte-slice fields (Args, Data, HandshakeAuth) are backed by memory that
 // belongs to the connection, never by a buffer the transport reuses: the
 // WebSocket transport hands over a fresh buffer per message, the polling
-// transport copies each request body once, and HandshakeAuth is captured
-// during the handshake. Listeners may safely retain these slices across
-// goroutine boundaries.
+// transport copies each request body once, Fire copies its data, and
+// HandshakeAuth is captured during the handshake. Listeners may safely retain
+// these slices across goroutine boundaries.
 type EventPayload struct {
 	// Kws is the connection that fired the event. Use it to call
 	// Emit/EmitEvent/Close from inside the listener.
@@ -495,10 +510,16 @@ func (ep *EventPayload) Ack(args ...[]byte) error {
 // block so a panicking callback cannot leak the session. Returns the
 // recovered panic value (nil on clean return). Used by both the
 // WebSocket and polling open paths so a single recover discipline
-// applies regardless of transport.
+// applies regardless of transport. A session that Shutdown closed while it
+// waited for its CONNECT is not handed to the callback any more.
 func runUserCallback(callback func(*Websocket), kws *Websocket) (recovered any) {
+	if kws.running.CompareAndSwap(idle, userCode) {
+		defer kws.release()
+	}
 	defer func() { recovered = recover() }()
-	callback(kws)
+	if kws.acceptsInbound() {
+		callback(kws)
+	}
 	return nil
 }
 
@@ -541,12 +562,15 @@ type Websocket struct {
 	// finishOnce guards finishRun: the final cleanup (socket close,
 	// send goroutine join, closed channel) runs exactly once.
 	finishOnce sync.Once
-	// closeStarted flips on the first Close call; concurrent or re-entrant
-	// callers return immediately.
+	// closeStarted flips on the first Close call, also on a session that is
+	// already gone, or when the end is reported. Later Close calls return
+	// immediately.
 	closeStarted atomic.Bool
-	// acceptState and sendErr hold a send failure's events until accept ends, see sendFailed.
-	acceptState atomic.Int32
-	sendErr     error
+	// running and lostErr let lost leave its events to the session's own goroutine.
+	running atomic.Int32
+	lostErr error
+	// dropped counts the dropped frames that frameDropped has yet to report.
+	dropped atomic.Int64
 	// closeRequested reports that the closing handshake has been queued:
 	// disconnected then keeps the socket open, bounded by closeGrace, so
 	// the read loop can consume the peer's Close frame.
@@ -568,6 +592,9 @@ type Websocket struct {
 	// the closing handshake and an in-flight write all share what is left
 	// of it. Zero when CloseTimeout is zero: nothing waits.
 	closeDeadline atomic.Int64
+	// closeTimer closes the socket when that budget is spent, whatever the
+	// read loop is in. Set by the first disconnected, stopped by finishRun.
+	closeTimer *time.Timer
 	// mu guards UUID, attributes and handshakeAuth.
 	mu sync.RWMutex
 	// Conn is the underlying Fiber WebSocket connection. Treat it as
@@ -582,8 +609,8 @@ type Websocket struct {
 	queue chan message
 	// done is closed by disconnected once the connection is torn down.
 	done chan struct{}
-	// closed is closed by finishRun once the socket is closed and the
-	// send goroutine has exited; Shutdown waits on it.
+	// closed is closed by finishRun once the socket is closed, the send
+	// goroutine has exited and done is closed; Shutdown waits on it.
 	closed chan struct{}
 	// sendDone is closed when the send goroutine exits. finishRun waits
 	// on it, bounded by CloseTimeout, so the closing frames reach the
@@ -593,11 +620,11 @@ type Websocket struct {
 	ctx context.Context
 	// cancelCtx cancels ctx when the connection is torn down.
 	cancelCtx context.CancelFunc
-	// namespace is the Socket.IO namespace this connection belongs to.
-	// nil means the root namespace. Captured during the handshake from
-	// the client's CONNECT packet so outbound events can mirror it;
-	// read lock-free on every emit.
-	namespace atomic.Pointer[[]byte]
+	// eventHead is "42/<ns>,", the start of this connection's events, with
+	// the Socket.IO namespace it belongs to. nil means the root namespace.
+	// Captured during the handshake from the client's CONNECT packet so
+	// outbound events can mirror it; read lock-free on every emit.
+	eventHead atomic.Pointer[[]byte]
 	// handshakeAuth is the raw JSON auth payload supplied by the client in
 	// its SIO CONNECT packet (e.g. `{"token":"..."}`). nil for clients that
 	// connect without an auth payload.
@@ -650,6 +677,15 @@ type Websocket struct {
 	// sessions. Non-nil identifies a polling session; nil means the
 	// session is bound to the WebSocket transport. See polling.go.
 	pollQ *pollQueue
+	// pollEndpoint is where the polling session was opened, and pollGuard what
+	// the handler there checks. Each of its requests has to match both.
+	pollEndpoint pollingEndpoint
+	pollGuard    *pollingGuard
+	// originUnknown is set on a session opened by a GET without the Origin that
+	// the config asks for, until a POST has passed the guard. Any site can have
+	// a browser send that GET with the user's cookies, but not such a POST, so
+	// no listener hears of the session before that.
+	originUnknown atomic.Bool
 	// pollGate ensures at most one concurrent long-poll GET per polling
 	// session. Engine.IO mandates a single in-flight poll per sid; a
 	// second GET while another is blocked is rejected with HTTP 400 and
@@ -662,15 +698,12 @@ type Websocket struct {
 	connectFired atomic.Bool
 	// connected is set once New and EventConnect admitted the session; only then is it a Broadcast/Fire target.
 	connected atomic.Bool
-	// postGate serialises polling POST handlers per session. Engine.IO
-	// clients send POSTs sequentially, but a misbehaving or hostile
-	// client could fire two simultaneously; without serialisation the
-	// dispatch order across the two POSTs would race and break the
-	// per-session FIFO guarantee that user listeners rely on. Held for
-	// the whole of ingestPolling - the body is materialised under it, so
-	// queued POSTs wait before allocating rather than after - but never
-	// held across other locks.
-	postGate sync.Mutex
+	// postGate ensures at most one concurrent POST per polling session, held
+	// for the whole of ingestPolling. Engine.IO clients send POSTs
+	// sequentially; dispatching two at a time would break the per-session
+	// FIFO order that user listeners rely on, and a queue of them would have
+	// no end: a waiting handler does not notice that its client has gone.
+	postGate atomic.Bool
 	// handshakeTimer is the time.AfterFunc scheduled by openPollingSession
 	// to enforce HandshakeTimeout on polling sessions. Stopped in
 	// disconnected so a gracefully-closed session does not keep the
@@ -783,7 +816,8 @@ func (p *safePool) reset() {
 	p.Unlock()
 }
 
-// eioSessions indexes live sessions by eioSID, separate from the pool's UUID keys.
+// eioSessions indexes sessions by eioSID, separate from the pool's UUID keys: live ones, and ended
+// polling sessions that the client has yet to fetch the rest of.
 var eioSessions = struct {
 	sync.RWMutex
 	m map[string]*Websocket
@@ -796,8 +830,12 @@ func (kws *Websocket) registerEIOSession() {
 }
 
 func (kws *Websocket) releaseEIOSession() {
+	releaseEIOSID(kws.eioSID)
+}
+
+func releaseEIOSID(sid string) {
 	eioSessions.Lock()
-	delete(eioSessions.m, kws.eioSID)
+	delete(eioSessions.m, sid)
 	eioSessions.Unlock()
 }
 
@@ -808,11 +846,11 @@ func getEIOSession(sid string) (*Websocket, bool) {
 	return kws, ok
 }
 
-// draining holds WebSocket sessions that have left the pool but still own
-// their socket: the closing handshake, or the last write, is in flight
-// until finishRun. Shutdown waits for these too, so a session closed a
-// moment before Shutdown cannot outlive it. A session is added before it
-// leaves the pool, so it is in at least one of the two sets at any time.
+// draining holds sessions that have left the pool but are not released yet:
+// until finishRun the closing handshake, the last write or the listeners of
+// EventDisconnect are in flight. Shutdown waits for these too, so a session
+// closed a moment before Shutdown cannot outlive it. A session is added before
+// it leaves the pool, so it is in at least one of the two sets at any time.
 var draining = struct {
 	sync.Mutex
 	m map[*Websocket]struct{}
@@ -962,7 +1000,6 @@ func New(callback func(kws *Websocket), config ...websocket.Config) func(fiber.C
 		ctx, cancelCtx := context.WithCancel(context.Background())
 		kws.ctx = ctx
 		kws.cancelCtx = cancelCtx
-		kws.acceptState.Store(accepting)
 		go kws.send(ctx)
 
 		// 3. Execute the user callback on a fully established socket.
@@ -971,37 +1008,33 @@ func New(callback func(kws *Websocket), config ...websocket.Config) func(fiber.C
 		//    the polling path in openPollingSession.
 		if r := runUserCallback(callback, kws); r != nil {
 			logf("error", "ws_callback_panic", "uuid", kws.UUID, "panic", fmt.Sprintf("%v", r))
-			kws.finishAccept()
 			kws.disconnected(fmt.Errorf("socketio: WebSocket callback panic: %v", r))
 			kws.finishRun()
 			return
 		}
 
-		// If the callback actively closed the socket (for example after
-		// inspecting HandshakeAuth), do not emit EventConnect for a connection
-		// user code already rejected. The closing handshake it queued still
-		// runs to completion: read drains until the peer's Close frame or
-		// the CloseTimeout deadline, exactly as it would after run.
-		if !kws.IsAlive() {
-			kws.finishAccept()
-			kws.read()
-			kws.finishRun()
-			return
-		}
-
-		// 4. Notify listeners that the socket is ready.
+		// 4. Notify listeners that the socket is ready. fireEvent runs none
+		//    for a connection that the callback rejected with Close (for
+		//    example after inspecting HandshakeAuth), nor while another
+		//    goroutine is closing it.
 		kws.fireEvent(EventConnect, nil, nil)
-		if kws.IsAlive() {
+		if kws.acceptsInbound() {
 			kws.connected.Store(true)
 		}
-		kws.finishAccept()
 
-		// 5. Heartbeat and read loop; blocks until the connection closes.
+		// 5. Heartbeat and read loop; blocks until the connection closes. On
+		//    a closed one it drains until the peer's Close frame or the
+		//    CloseTimeout deadline.
 		kws.run()
 	}, config...)
 	guard := newPollingGuard(config)
 
 	return func(c fiber.Ctx) error {
+		// No route guarding the endpoint ran for a refused request, and Fiber
+		// answers it itself.
+		if refused(c) {
+			return c.Next()
+		}
 		// Reject unsupported Engine.IO protocol versions BEFORE the
 		// WebSocket upgrade. The reference server returns HTTP 400 with
 		// {"code":5,"message":"Unsupported protocol version"} so socket.io
@@ -1040,6 +1073,20 @@ func New(callback func(kws *Websocket), config ...websocket.Config) func(fiber.C
 	}
 }
 
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refused reports whether the server refused this request while reading it. Fiber runs the Use
+// chain for such a request all the same, with the routes skipped, discards the error and the body
+// the chain produced, and sends its own answer with the headers the chain left.
+func refused(c fiber.Ctx) (marked bool) {
+	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		marked = marked || (key != nil && reflect.TypeOf(key).PkgPath() == replayPackage)
+	})
+	return marked
+}
+
 // GetUUID returns the unique identifier of this connection in a
 // concurrency-safe manner.
 func (kws *Websocket) GetUUID() string {
@@ -1070,6 +1117,15 @@ func (kws *Websocket) handshake() error {
 		conn.SetReadLimit(MaxPayload)
 	}
 
+	// One deadline for the whole handshake, so dead clients do not pin a
+	// goroutine forever. It is set for writes too, since a TLS conn answers a
+	// key update while it reads.
+	deadline := time.Time{}
+	if HandshakeTimeout > 0 {
+		deadline = time.Now().Add(HandshakeTimeout)
+	}
+	_ = conn.SetWriteDeadline(deadline)
+
 	// 1. Send EIO OPEN
 	frame, err := buildEIOOpenFrame(kws.eioSID)
 	if err != nil {
@@ -1079,13 +1135,9 @@ func (kws *Websocket) handshake() error {
 		return fmt.Errorf("socketio: write EIO OPEN: %w", err)
 	}
 
-	// 2. Wait for client SIO CONNECT, with a deadline so dead clients do not
-	//    pin a goroutine forever.
-	deadline := time.Time{}
-	if HandshakeTimeout > 0 {
-		deadline = time.Now().Add(HandshakeTimeout)
-	}
+	// 2. Wait for client SIO CONNECT
 	_ = conn.SetReadDeadline(deadline)
+	kws.refuseDuringShutdown()
 	mType, msg, err := conn.ReadMessage()
 	if err != nil {
 		if websocket.IsUnexpectedCloseError(err) {
@@ -1132,6 +1184,9 @@ func (kws *Websocket) handshake() error {
 	if err := conn.WriteMessage(TextMessage, buildSIOConnectAckSID(kws.getNamespace(), kws.UUID)); err != nil {
 		return fmt.Errorf("socketio: write SIO CONNECT: %w", err)
 	}
+	// The library sets its deadline on the socket with each write, where the last one left it.
+	_ = conn.SetWriteDeadline(time.Time{})
+	_ = conn.NetConn().SetWriteDeadline(time.Time{})
 	return nil
 }
 
@@ -1180,8 +1235,11 @@ func (kws *Websocket) writeInvalidUTF8Close() {
 // to the transport.
 func (kws *Websocket) bindNamespace(namespace, auth []byte) {
 	if len(namespace) > 0 {
-		ns := utils.CopyBytes(namespace)
-		kws.namespace.Store(&ns)
+		head := appendSIOPrefix(nil, sioEvent, namespace)
+		kws.eventHead.Store(&head)
+		if kws.pollQ != nil {
+			kws.pollQ.head = head
+		}
 	}
 	if len(auth) > 0 {
 		kws.mu.Lock()
@@ -1351,17 +1409,21 @@ func frameType(mType []int) int {
 	return TextMessage
 }
 
-// broadcastFrames caches the encoded "message" event of one broadcast per
-// namespace, so a fan-out to N connections builds each frame once rather
-// than N times. The root namespace, by far the most common, has its own
-// slot so a root-only pool costs a single allocation: the frame itself.
-// Namespaces are client-chosen, so a list scan would make a broadcast quadratic.
+// broadcastFrames caches the encoded "message" event of one broadcast, so a
+// fan-out to N connections encodes the message once rather than N times. The
+// root namespace, by far the most common, and the first other one get a whole
+// frame. Namespaces are client-chosen, so further ones are not given a copy of
+// the message each: their connections queue the array of the root frame, and
+// their own eventHead goes in front of it when it is written, see isShared.
 type broadcastFrames struct {
-	root   []byte
-	frames map[string][]byte
-	raw    []byte // the copy shared by recipients of a non-text message
+	root      []byte
+	other     []byte // the frame of namespace
+	namespace []byte
+	raw       []byte // the copy shared by recipients of a non-text message
+	polling   []byte // and its encoding for polling sessions
 }
 
+// frame returns the whole frame for namespace, or nil if it gets none.
 func (b *broadcastFrames) frame(namespace, message []byte) []byte {
 	if len(namespace) == 0 {
 		if b.root == nil {
@@ -1369,15 +1431,19 @@ func (b *broadcastFrames) frame(namespace, message []byte) []byte {
 		}
 		return b.root
 	}
-	if f, ok := b.frames[string(namespace)]; ok {
-		return f
+	if b.other == nil {
+		b.other, b.namespace = buildSIOEvent(namespace, EventMessage, message), namespace
 	}
-	f := buildSIOEvent(namespace, EventMessage, message)
-	if b.frames == nil {
-		b.frames = make(map[string][]byte)
+	if bytes.Equal(namespace, b.namespace) {
+		return b.other
 	}
-	b.frames[string(namespace)] = f
-	return f
+	return nil
+}
+
+// isShared reports a queued frame that lacks the eventHead: it starts with the
+// array of an event, a whole one with its packet type.
+func isShared(frame []byte) bool {
+	return len(frame) > 0 && frame[0] == '['
 }
 
 func (b *broadcastFrames) verbatim(message []byte) []byte {
@@ -1385,6 +1451,13 @@ func (b *broadcastFrames) verbatim(message []byte) []byte {
 		b.raw = utils.CopyBytes(message)
 	}
 	return b.raw
+}
+
+func (b *broadcastFrames) pollingBinary(message []byte) []byte {
+	if b.polling == nil {
+		b.polling = encodePollingBinary(message)
+	}
+	return b.polling
 }
 
 func (b *broadcastFrames) deliver(conn ws, message []byte, mType []int) {
@@ -1395,16 +1468,24 @@ func (b *broadcastFrames) deliver(conn ws, message []byte, mType []int) {
 	conn.Emit(message, mType...)
 }
 
-// emitShared is Emit for a fan-out: text messages reuse the per-namespace
-// frame from cache, other types one copy of message. The bytes are shared
-// read-only between the send queues of every recipient; nothing on the
-// write path mutates queued bytes.
+// emitShared is Emit for a fan-out: text messages reuse a frame from cache,
+// other types one copy of message. The bytes are shared read-only between
+// the send queues of every recipient; nothing on the write path mutates
+// queued bytes.
 func (kws *Websocket) emitShared(cache *broadcastFrames, message []byte, mType int) {
-	if mType != TextMessage {
+	switch {
+	case mType == BinaryMessage && kws.pollQ != nil:
+		// As text, or write would encode it once more.
+		kws.write(TextMessage, cache.pollingBinary(message))
+	case mType != TextMessage:
 		kws.write(mType, cache.verbatim(message))
-		return
+	default:
+		frame := cache.frame(kws.getNamespace(), message)
+		if frame == nil {
+			frame = cache.frame(nil, message)[2:]
+		}
+		kws.write(TextMessage, frame)
 	}
-	kws.write(TextMessage, cache.frame(kws.getNamespace(), message))
 }
 
 // Broadcast sends message to every connected session in the pool. When except
@@ -1460,18 +1541,18 @@ func Broadcast(message []byte, mType ...int) {
 
 // Fire delivers a synthetic event to the listeners registered for event on
 // this connection only. It does not produce a wire frame; use it to inject
-// internal events from server-side code. The data slice is exposed as the
-// listener's EventPayload.Data and as Args[0].
+// internal events from server-side code. A copy of data is exposed as the
+// listener's EventPayload.Data and as Args[0], so the caller may reuse it.
 func (kws *Websocket) Fire(event string, data []byte) {
-	kws.fireEvent(event, data, nil)
+	kws.fireEvent(utils.CopyString(event), slices.Clip(bytes.Clone(data)), nil)
 }
 
 // Fire delivers a synthetic event to the listeners registered for event on
 // every connected session (see Websocket.Broadcast for what connected
-// means). It does not produce a wire frame. See Websocket.Fire for the
-// per-connection variant.
+// means). It does not produce a wire frame. The sessions share one copy of
+// data. See Websocket.Fire for the per-connection variant.
 func Fire(event string, data []byte) {
-	fireGlobalEvent(event, data, nil)
+	fireGlobalEvent(utils.CopyString(event), slices.Clip(bytes.Clone(data)), nil)
 }
 
 // Emit sends message to the client wrapped as a Socket.IO "message" event
@@ -1581,7 +1662,6 @@ func (kws *Websocket) EmitWithAckTimeout(event string, data []byte, timeout time
 	}
 	id, ok := kws.registerAck(adaptSingleArgAck(cb), timeout)
 	if !ok {
-		cb(nil, ErrAckDisconnected)
 		return
 	}
 	var args [][]byte
@@ -1618,7 +1698,6 @@ func (kws *Websocket) EmitWithAckArgs(event string, args [][]byte, cb func([][]b
 	// args=[[a,b]]. The two cases are distinguishable for callers.
 	id, ok := kws.registerAck(cb, OutboundAckTimeout)
 	if !ok {
-		cb(nil, ErrAckDisconnected)
 		return
 	}
 	kws.write(TextMessage, buildSIOEventWithAck(kws.getNamespace(), id, true, event, args))
@@ -1626,7 +1705,8 @@ func (kws *Websocket) EmitWithAckArgs(event string, args [][]byte, cb func([][]b
 
 // registerAck allocates the next ack id and records cb under it, arming the
 // timeout when positive. It reports false when the connection is already
-// torn down, in which case nothing was registered.
+// torn down, in which case nothing was registered and cb is failed from a
+// goroutine of its own: the emitter may hold a lock cb takes.
 //
 // IsAlive is re-checked while holding the ack mutex: disconnected() takes
 // the same mutex when it swaps the pending map. Without this re-check, a
@@ -1644,6 +1724,7 @@ func (kws *Websocket) registerAck(cb func(args [][]byte, err error), timeout tim
 	kws.outboundAcksMu.Lock()
 	defer kws.outboundAcksMu.Unlock()
 	if !kws.isAlive.Load() {
+		go failAck(cb)
 		return 0, false
 	}
 	kws.outboundAckSeq++
@@ -1688,10 +1769,11 @@ func (kws *Websocket) deliverOutboundAck(id uint64, args [][]byte) {
 		p.timer.Stop()
 	}
 	if p.cb != nil {
-		func() {
-			defer func() { _ = recover() }()
-			p.cb(args, nil)
-		}()
+		if kws.running.CompareAndSwap(idle, userCode) {
+			defer kws.release()
+		}
+		defer func() { _ = recover() }()
+		p.cb(args, nil)
 	}
 }
 
@@ -1718,6 +1800,12 @@ func (kws *Websocket) fireAckTimeout(id uint64) {
 	p.cb(nil, ErrAckTimeout)
 }
 
+// failAck tells cb that the connection is gone.
+func failAck(cb func(args [][]byte, err error)) {
+	defer func() { _ = recover() }()
+	cb(nil, ErrAckDisconnected)
+}
+
 // adaptSingleArgAck returns an internal [][]byte-shaped ack callback that
 // delegates to the public single-arg AckCallback shape: args[0] (or nil if
 // args is empty) plus the error are passed through. Used by EmitWithAck and
@@ -1739,18 +1827,25 @@ func adaptSingleArgAck(cb AckCallback) func(args [][]byte, err error) {
 // SIO DISCONNECT packet and the Close control frame are queued behind
 // every frame emitted so far, so a listener may still send a final message
 // that reaches the peer ahead of them. The regular disconnected tear-down
-// (which fires EventDisconnect) follows synchronously; the socket itself
-// is closed once the peer answers the Close frame or CloseTimeout elapses.
+// (which fires EventDisconnect) follows synchronously, even if another
+// goroutine is in the New callback or a listener of this session; the socket
+// itself is closed once the peer answers the Close frame or CloseTimeout
+// elapses.
 // Callers may invoke Close from inside an event listener; it does not
 // block on the listener's own goroutine.
 func (kws *Websocket) Close() {
-	if !kws.IsAlive() {
-		return
+	if kws.beginsClose() {
+		kws.close()
 	}
-	if !kws.closeStarted.CompareAndSwap(false, true) {
-		return
-	}
+}
 
+// beginsClose reports whether the caller is the one to close the session. The flag is taken on a
+// dead session too: it stops the dispatch Close is called from.
+func (kws *Websocket) beginsClose() bool {
+	return kws.closeStarted.CompareAndSwap(false, true) && kws.IsAlive()
+}
+
+func (kws *Websocket) close() {
 	kws.fireEvent(EventClose, nil, nil)
 
 	// Re-capture the grace period at call time so a caller that lowered
@@ -1760,17 +1855,15 @@ func (kws *Websocket) Close() {
 
 	disconnect := buildSIODisconnect(kws.getNamespace())
 	if kws.pollQ != nil {
-		// Polling: queue SIO DISCONNECT and EIO CLOSE so the next
-		// drain (or any in-flight long-poll) delivers them. They are
-		// appended past PollQueueMaxFrames: an EventClose listener
-		// may have filled the queue, and the peer must still learn
-		// the session is over rather than meet an unknown sid. The
-		// queue is closed by disconnected() below, after which
-		// further enqueues are silent no-ops. There is no
-		// equivalent of the WebSocket Close control frame on
-		// polling - the EIO "1" packet is the protocol-level
-		// disconnect signal.
-		kws.pollQ.enqueueTerminal(disconnect, []byte{eioClose})
+		// Polling: queue SIO DISCONNECT so the next drain (or any
+		// in-flight long-poll) delivers it. It is appended past
+		// PollQueueMaxFrames: an EventClose listener may have filled
+		// the queue, and the peer must still learn the session is
+		// over rather than meet an unknown sid. The queue is closed
+		// by disconnected() below, after which further enqueues are
+		// silent no-ops. Without an EIO CLOSE beside it, which
+		// socket.io-client acts on first, as a lost transport.
+		kws.pollQ.enqueueTerminal(disconnect)
 	} else {
 		kws.beginClose(disconnect)
 	}
@@ -1834,13 +1927,13 @@ func (kws *Websocket) armCloseDeadline() time.Time {
 // getNamespace returns the Socket.IO namespace this connection is bound to,
 // or nil for the root namespace.
 //
-// The returned slice MUST NOT be mutated by callers. namespace is written
+// The returned slice MUST NOT be mutated by callers. eventHead is written
 // exactly once during the handshake and never reassigned; readers can
 // therefore alias the underlying bytes safely. All internal callers feed
 // it into append() which never mutates the source.
 func (kws *Websocket) getNamespace() []byte {
-	if ns := kws.namespace.Load(); ns != nil {
-		return *ns
+	if head := kws.eventHead.Load(); head != nil {
+		return (*head)[2 : len(*head)-1]
 	}
 	return nil
 }
@@ -1867,6 +1960,12 @@ func (kws *Websocket) HandshakeAuth() json.RawMessage {
 // rejectHandshake, before the send goroutine exists.
 func (kws *Websocket) writeConnectError(namespace []byte, jsonMessage string) {
 	kws.write(TextMessage, buildSIOConnectError(namespace, jsonMessage))
+}
+
+// refusePolling answers a CONNECT that ends the session.
+func (kws *Websocket) refusePolling(namespace []byte, jsonMessage string, err error) {
+	kws.pollQ.enqueueTerminal(buildSIOConnectError(namespace, jsonMessage))
+	kws.disconnected(err)
 }
 
 // IsAlive reports whether the connection is still considered active and able
@@ -1943,7 +2042,7 @@ func (kws *Websocket) heartbeatTick() {
 	now := time.Now()
 	if last := kws.lastPongNanos.Load(); last > 0 && now.Sub(time.Unix(0, last)) > kws.hbDeadline {
 		logf("warn", "heartbeat_timeout", "uuid", kws.UUID, "deadline_ms", kws.hbDeadline.Milliseconds())
-		kws.disconnected(ErrHeartbeatTimeout)
+		kws.lost(ErrHeartbeatTimeout)
 		return
 	}
 	// Emit a PING only every PingInterval, regardless of tick rate. None
@@ -1977,6 +2076,9 @@ func (kws *Websocket) stopHeartbeat() {
 // dropped and EventError fires with ErrSendQueueOverflow so the caller is
 // not deadlocked when the send goroutine has died (e.g. after disconnected
 // fired). Calls on already-disconnected sockets are a no-op.
+//
+// The peer decides when the queue is full, and the caller may hold a lock the
+// listeners take: in both modes the events come from another goroutine.
 func (kws *Websocket) write(messageType int, messageBytes []byte) {
 	if !kws.IsAlive() {
 		return
@@ -1996,10 +2098,10 @@ func (kws *Websocket) write(messageType int, messageBytes []byte) {
 		switch kws.pollQ.enqueue(frame) {
 		case enqueueDroppedQueueFull:
 			logf("warn", "poll_queue_overflow_drop", "uuid", kws.UUID, "cap", PollQueueMaxFrames)
-			kws.fireEvent(EventError, nil, ErrSendQueueOverflow)
+			kws.frameDropped()
 		case enqueueRejectedDisconnect:
 			logf("error", "poll_queue_overflow_disconnect", "uuid", kws.UUID, "cap", PollQueueMaxFrames)
-			kws.sendFailed(ErrSendQueueClosed)
+			kws.lost(ErrSendQueueClosed)
 		case enqueueOK:
 		}
 		return
@@ -2011,22 +2113,36 @@ func (kws *Websocket) write(messageType int, messageBytes []byte) {
 			// Backpressure: drop the frame and surface an error event,
 			// keeping the connection alive for legitimate burst traffic.
 			logf("warn", "queue_overflow_drop", "uuid", kws.UUID, "queue_cap", cap(kws.queue))
-			kws.fireEvent(EventError, nil, ErrSendQueueOverflow)
+			kws.frameDropped()
 			return
 		}
 		// Queue is full and send is not draining; tear down rather than
 		// pin the calling goroutine.
 		logf("error", "queue_overflow_disconnect", "uuid", kws.UUID, "queue_cap", cap(kws.queue))
-		kws.sendFailed(ErrSendQueueClosed)
+		kws.lost(ErrSendQueueClosed)
 	}
+}
+
+// frameDropped fires EventError once for each dropped frame, from at most one
+// goroutine per session however many frames a burst loses.
+func (kws *Websocket) frameDropped() {
+	if kws.dropped.Add(1) > 1 {
+		return
+	}
+	go func() {
+		for {
+			kws.fireEvent(EventError, nil, ErrSendQueueOverflow)
+			if kws.dropped.Add(-1) == 0 || !kws.IsAlive() {
+				return
+			}
+		}
+	}()
 }
 
 // send drains the outbound message queue and writes frames to the wire. It
 // is the only goroutine that writes data frames, so no lock guards the
 // connection; the closing frames are written here too, in queue order,
-// after which it exits. The middleware coalesces writes made while the
-// peer still has frames queued for the read loop, so a burst of replies
-// leaves in one syscall.
+// after which it exits.
 func (kws *Websocket) send(ctx context.Context) {
 	defer close(kws.sendDone)
 	conn := kws.Conn
@@ -2042,12 +2158,28 @@ func (kws *Websocket) send(ctx context.Context) {
 			if kws.writeTimeout > 0 {
 				_ = conn.SetWriteDeadline(time.Now().Add(kws.writeTimeout))
 			}
-			if err := conn.WriteMessage(msg.mType, msg.data); err != nil {
-				kws.sendFailed(err)
+			if err := kws.writeMessage(msg); err != nil {
+				kws.lost(err)
 				return
 			}
 		}
 	}
+}
+
+// writeMessage writes a queued message, a shared one without joining its two
+// parts, so that a slow client does not hold a copy of it.
+func (kws *Websocket) writeMessage(msg message) error {
+	if msg.mType != TextMessage || !isShared(msg.data) {
+		return kws.Conn.WriteMessage(msg.mType, msg.data)
+	}
+	w, err := kws.Conn.NextWriter(TextMessage)
+	if err != nil {
+		return err
+	}
+	// Close returns the error of a failed Write.
+	_, _ = w.Write(*kws.eventHead.Load())
+	_, _ = w.Write(msg.data)
+	return w.Close()
 }
 
 // writeCloseFrames puts the closing handshake on the wire: the SIO
@@ -2066,7 +2198,12 @@ func (kws *Websocket) writeCloseFrames(disconnect []byte) {
 			return
 		}
 	}
-	_ = conn.WriteControl(CloseMessage, closeFramePayload, time.Now().Add(grace))
+	// The deadline also ends the wait for the peer's Close frame, so it is that of the tear-down.
+	deadline := time.Now().Add(grace)
+	if d := kws.closeDeadline.Load(); d != 0 {
+		deadline = time.Unix(0, d)
+	}
+	_ = conn.WriteControl(CloseMessage, closeFramePayload, deadline)
 }
 
 // run arms the heartbeat, installs the control-frame handlers and runs
@@ -2094,7 +2231,7 @@ func (kws *Websocket) installControlHandlers() {
 	conn := kws.Conn
 	conn.SetPingHandler(func(data string) error {
 		if kws.acceptsInbound() {
-			kws.fireEvent(EventPing, []byte(data), nil)
+			kws.fireInbound(EventPing, []byte(data))
 		}
 		err := conn.WriteControl(PongMessage, []byte(data), time.Now().Add(controlWriteTimeout))
 		if errors.Is(err, websocket.ErrCloseSent) {
@@ -2108,7 +2245,7 @@ func (kws *Websocket) installControlHandlers() {
 	})
 	conn.SetPongHandler(func(string) error {
 		if kws.acceptsInbound() {
-			kws.fireEvent(EventPong, nil, nil)
+			kws.fireInbound(EventPong, nil)
 		}
 		return nil
 	})
@@ -2148,11 +2285,13 @@ func (kws *Websocket) finishRun() {
 			if kws.cancelCtx != nil {
 				kws.cancelCtx()
 			}
+			kws.closeTimer.Stop()
 			kws.closeConn()
 			kws.waitSendDone(0)
 		} else if kws.cancelCtx != nil {
 			kws.cancelCtx()
 		}
+		<-kws.done // the events may still be running on another goroutine
 		kws.unmarkDraining()
 		close(kws.closed)
 	})
@@ -2186,22 +2325,28 @@ func (kws *Websocket) waitSendDone(d time.Duration) {
 // net.Conn. The deadline is always a moment ahead rather than in the past
 // because a conn that implements deadlines with a timer fires a deadline
 // that was reset, not one that was stopped.
+//
+// A read may be stuck in a write, of frames that were held back during a burst
+// or of the answer to a TLS key update. No read deadline ends that, so the
+// socket is closed under it once the budget is spent.
 func (kws *Websocket) armTeardownDeadline(graceful bool) {
 	deadline := time.Now().Add(time.Millisecond)
+	budget := deadline
+	if d := kws.closeDeadline.Load(); d > deadline.UnixNano() {
+		budget = time.Unix(0, d)
+	}
 	if graceful {
-		if d := kws.closeDeadline.Load(); d > deadline.UnixNano() {
-			deadline = time.Unix(0, d)
-		}
+		deadline = budget
 	}
 	kws.teardownDeadline.Store(deadline.UnixNano())
 	_ = kws.Conn.SetReadDeadline(deadline)
+	kws.closeTimer = time.AfterFunc(time.Until(budget), kws.closeConn)
 }
 
 // closeConn closes the underlying socket, which returns a blocked
-// ReadMessage or WriteMessage; closing twice is harmless. The middleware
-// flushes what it still holds before closing. Only finishRun (and the
-// Shutdown deadline) call it, once the send goroutine is out of its write
-// or its grace period has elapsed.
+// ReadMessage or WriteMessage; closing twice is harmless. Only finishRun,
+// closeTimer and the Shutdown deadline call it, once the send goroutine is out
+// of its write or its grace period has elapsed.
 func (kws *Websocket) closeConn() {
 	if c := kws.Conn; c != nil {
 		_ = c.Close()
@@ -2222,10 +2367,11 @@ func (kws *Websocket) read() {
 	// timer only fires a deadline set while a timer is already running.
 	idle := kws.hbDeadline + kws.hbTick
 	refreshEvery := idle / 4
-	var nextRefresh time.Time
+	var nextRefresh, idleEnd time.Time
 	for {
 		if now := time.Now(); kws.IsAlive() && now.After(nextRefresh) {
-			_ = conn.SetReadDeadline(now.Add(idle))
+			idleEnd = now.Add(idle)
+			_ = conn.SetReadDeadline(idleEnd)
 			nextRefresh = now.Add(refreshEvery)
 			if !kws.IsAlive() {
 				// Lost a race with the tear-down: its deadline stands.
@@ -2236,7 +2382,7 @@ func (kws *Websocket) read() {
 		}
 		mType, msg, err := conn.ReadMessage()
 		if err != nil {
-			kws.disconnected(kws.readCause(err))
+			kws.disconnected(kws.readCause(err, idleEnd))
 			return
 		}
 
@@ -2260,7 +2406,7 @@ func (kws *Websocket) read() {
 		case BinaryMessage:
 			// ReadMessage hands over a buffer the caller owns, so the
 			// bytes go to listeners without a copy.
-			kws.fireEvent(EventMessage, msg, nil)
+			kws.fireInbound(EventMessage, msg)
 		case TextMessage:
 			if !utf8.Valid(msg) {
 				kws.writeInvalidUTF8Close()
@@ -2282,13 +2428,14 @@ func (kws *Websocket) read() {
 // ErrHeartbeatTimeout when the idle deadline expired on a live session
 // (the peer sent nothing for PingInterval + PingTimeout, which is what the
 // heartbeat timer would have reported a moment later), the error itself
-// otherwise.
-func (kws *Websocket) readCause(err error) error {
+// otherwise. A timeout before idleEnd is that of a write, which ends the read
+// too.
+func (kws *Websocket) readCause(err error, idleEnd time.Time) error {
 	if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived) {
 		return nil
 	}
 	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() && kws.IsAlive() {
+	if errors.As(err, &ne) && ne.Timeout() && kws.IsAlive() && !time.Now().Before(idleEnd) {
 		return ErrHeartbeatTimeout
 	}
 	return err
@@ -2335,7 +2482,7 @@ func (kws *Websocket) dispatchEIOPacket(msg []byte) {
 	switch msg[0] {
 	case eioPong:
 		// EIO PONG: client's response to our PING.
-		kws.fireEvent(EventPong, nil, nil)
+		kws.fireInbound(EventPong, nil)
 
 	case eioPing:
 		// In EIO v4 the SERVER sends PING and the CLIENT replies with
@@ -2413,7 +2560,7 @@ func (kws *Websocket) handleSIOPacket(payload []byte) {
 			kws.fireEvent(EventError, payload, fmt.Errorf("socketio: client may not emit reserved event %q", eventName))
 			return
 		}
-		kws.fireEventWithAck(eventName, eventArgs, nil, ackID, hasAck)
+		kws.fireEventWithAck(eventName, eventArgs, nil, ackID, hasAck, true)
 
 	case sioDisconnect:
 		// Per socket.io-protocol v5, "41/<ns>," targets a single namespace
@@ -2442,10 +2589,11 @@ func (kws *Websocket) handleSIOPacket(payload []byte) {
 		// handshake() does for WebSocket sessions.
 		ns, auth := extractSIOConnect(payload[1:])
 		if !isValidNamespace(ns) {
-			kws.writeConnectError(ns, `{"message":"Invalid namespace"}`)
 			if kws.pollQ != nil {
-				kws.disconnected(ErrInvalidNamespace)
+				kws.refusePolling(ns, `{"message":"Invalid namespace"}`, ErrInvalidNamespace)
+				return
 			}
+			kws.writeConnectError(ns, `{"message":"Invalid namespace"}`)
 			return
 		}
 		if kws.pollQ != nil && !kws.connectFired.Load() {
@@ -2487,7 +2635,7 @@ func (kws *Websocket) handleSIOPacket(payload []byte) {
 		// Unknown SIO packet type (including BINARY_EVENT / BINARY_ACK,
 		// whose attachments are not reassembled): surface the payload
 		// as a raw message.
-		kws.fireEvent(EventMessage, payload, nil)
+		kws.fireInbound(EventMessage, payload)
 	}
 }
 
@@ -2500,8 +2648,7 @@ func (kws *Websocket) handleSIOPacket(payload []byte) {
 func (kws *Websocket) connectPolling(ns, auth []byte) {
 	if !isValidAuthPayload(auth) {
 		logf("warn", "invalid_auth_payload", "uuid", kws.UUID, "namespace", string(ns), "size", len(auth))
-		kws.writeConnectError(ns, `{"message":"Invalid auth payload"}`)
-		kws.disconnected(ErrInvalidAuthPayload)
+		kws.refusePolling(ns, `{"message":"Invalid auth payload"}`, ErrInvalidAuthPayload)
 		return
 	}
 	// Stop false means the handshake deadline fired first and owns the tear-down.
@@ -2513,20 +2660,14 @@ func (kws *Websocket) connectPolling(ns, auth []byte) {
 	kws.write(TextMessage, buildSIOConnectAckSID(kws.getNamespace(), kws.UUID))
 	pollCallback := kws.pollCallback
 	kws.pollCallback = nil
-	kws.acceptState.Store(accepting)
-	defer kws.finishAccept()
 	if r := runUserCallback(pollCallback, kws); r != nil {
 		logf("error", "polling_callback_panic", "uuid", kws.UUID, "panic", fmt.Sprintf("%v", r))
 		kws.disconnected(fmt.Errorf("socketio: polling callback panic: %v", r))
 		return
 	}
-	if !kws.IsAlive() {
-		kws.disconnected(nil)
-		return
-	}
 	if kws.connectFired.CompareAndSwap(false, true) {
 		kws.fireEvent(EventConnect, nil, nil)
-		if kws.IsAlive() {
+		if kws.acceptsInbound() {
 			kws.connected.Store(true)
 		}
 	}
@@ -2555,7 +2696,7 @@ func (kws *Websocket) disconnected(err error) {
 
 // end is the half of disconnected that takes effect at once; only the first call runs it.
 func (kws *Websocket) end(err error) bool {
-	first := false
+	first, explained := false, false
 	kws.once.Do(func() {
 		first = true
 		kws.setAlive(false)
@@ -2571,8 +2712,9 @@ func (kws *Websocket) end(err error) bool {
 		case kws.pollQ != nil:
 			// Polling: release any blocked long-poll drain. Frames
 			// already in the buffer are still drainable; subsequent
-			// enqueues become no-ops.
-			kws.pollQ.close()
+			// enqueues become no-ops. finishRun follows its events.
+			kws.markDraining()
+			explained = kws.pollQ.close()
 		case kws.Conn == nil:
 		default:
 			// A WebSocket session still owns its socket until finishRun,
@@ -2590,39 +2732,66 @@ func (kws *Websocket) end(err error) bool {
 	}
 
 	// Remove from the pool BEFORE firing user events so that listeners
-	// observing the pool do not see this dying connection. A WebSocket
-	// session joined the draining set above, so it is in at least one of
-	// the two sets at any time.
+	// observing the pool do not see this dying connection. It joined the
+	// draining set above, so it is in at least one of the two sets at any
+	// time.
 	pool.delete(kws.GetUUID())
-	kws.releaseEIOSession()
+	if explained {
+		// The client has yet to fetch why, with a GET that may be on its
+		// way. The timer gets the sid alone, so that it does not hold the
+		// session once all of it is delivered.
+		sid := kws.eioSID
+		time.AfterFunc(time.Duration(kws.closeGrace.Load()), func() { releaseEIOSID(sid) })
+	} else {
+		kws.releaseEIOSession()
+	}
 	return true
 }
 
+// What the session's own goroutine, the upgrade handler's or that of a POST, is in.
 const (
-	acceptIdle int32 = iota
-	accepting        // the New callback or EventConnect is running
-	acceptHeld       // and a send failure waits for them to return
+	idle      int32 = iota
+	userCode        // the New callback, the listeners of a client's event or an ack callback
+	heldEnd         // and the end of the session is reported once it has returned
+	heldClose       // and the session is closed once it has returned, see Shutdown
 )
 
-// sendFailed ends the session now; during accept its events wait for New and EventConnect to return.
-func (kws *Websocket) sendFailed(err error) {
+// lost ends the session for a goroutine that found the connection gone: an emitter, the writer or
+// the heartbeat. Its events run on another one, as an emitter may hold a lock the listeners take, and
+// after what the session is running, which may still register state for EventDisconnect to remove.
+func (kws *Websocket) lost(err error) {
 	if !kws.end(err) {
 		return
 	}
-	kws.sendErr = err
-	if !kws.acceptState.CompareAndSwap(accepting, acceptHeld) {
-		kws.fireDisconnect(err)
+	kws.lostErr = err
+	if !kws.running.CompareAndSwap(userCode, heldEnd) && !kws.running.CompareAndSwap(heldClose, heldEnd) {
+		go kws.fireDisconnect(err)
+	} else if kws.connected.Load() {
+		// A listener may itself be waiting for EventDisconnect.
+		time.AfterFunc(time.Duration(kws.closeGrace.Load()), kws.release)
 	}
 }
 
-func (kws *Websocket) finishAccept() {
-	if kws.acceptState.Swap(acceptIdle) == acceptHeld {
-		kws.fireDisconnect(kws.sendErr)
+// holdClose leaves it to the New callback or EventConnect listener, if one is running, to close the
+// session once it has returned. If the connection was lost by now, that reports the end instead.
+func (kws *Websocket) holdClose() bool {
+	return kws.running.CompareAndSwap(userCode, heldClose) || kws.running.Load() == heldEnd
+}
+
+func (kws *Websocket) release() {
+	switch kws.running.Swap(idle) {
+	case heldEnd:
+		kws.fireDisconnect(kws.lostErr)
+	case heldClose:
+		kws.close()
 	}
 }
 
 // fireDisconnect is the half of disconnected that user code sees; it runs once, after end.
 func (kws *Websocket) fireDisconnect(err error) {
+	// From here on a Fire is clean-up, which no Close cuts short.
+	kws.closeStarted.Store(true)
+
 	// Drain pending outbound ack callbacks: invoke each with
 	// ErrAckDisconnected so callers can distinguish "ack received" (cb
 	// gets ack bytes, err nil) from "connection closed" (cb gets nil,
@@ -2646,10 +2815,7 @@ func (kws *Websocket) fireDisconnect(err error) {
 			p.timer.Stop()
 		}
 		if p.cb != nil {
-			func(cb func(args [][]byte, err error)) {
-				defer func() { _ = recover() }()
-				cb(nil, ErrAckDisconnected)
-			}(p.cb)
+			failAck(p.cb)
 		}
 	}
 
@@ -2691,11 +2857,19 @@ func fireGlobalEvent(event string, data []byte, error error) {
 // Checks if there is at least a listener for a given event
 // and loop over the callbacks registered
 func (kws *Websocket) fireEvent(event string, data []byte, error error) {
-	var args [][]byte
-	if data != nil {
-		args = [][]byte{data}
+	kws.fireEventWithAck(event, singleArg(data), error, 0, false, event == EventConnect)
+}
+
+// fireInbound is fireEvent for what the client sent.
+func (kws *Websocket) fireInbound(event string, data []byte) {
+	kws.fireEventWithAck(event, singleArg(data), nil, 0, false, true)
+}
+
+func singleArg(data []byte) [][]byte {
+	if data == nil {
+		return nil
 	}
-	kws.fireEventWithAck(event, args, error, 0, false)
+	return [][]byte{data}
 }
 
 // fireEventWithAck is the ack-id aware multi-arg variant. ackID/hasAck are
@@ -2707,10 +2881,13 @@ func (kws *Websocket) fireEvent(event string, data []byte, error error) {
 // shape. SocketAttributes is a defensive copy so listeners cannot race
 // with concurrent SetAttribute mutations; a connection without attributes
 // dispatches nil rather than allocating an empty map per event.
-func (kws *Websocket) fireEventWithAck(event string, args [][]byte, fireErr error, ackID uint64, hasAck bool) {
+func (kws *Websocket) fireEventWithAck(event string, args [][]byte, fireErr error, ackID uint64, hasAck, inbound bool) {
 	callbacks := listeners.get(event)
-	if len(callbacks) == 0 {
+	if len(callbacks) == 0 || kws.originUnknown.Load() {
 		return
+	}
+	if inbound && kws.running.CompareAndSwap(idle, userCode) {
+		defer kws.release()
 	}
 
 	kws.mu.RLock()
@@ -2735,12 +2912,16 @@ func (kws *Websocket) fireEventWithAck(event string, args [][]byte, fireErr erro
 		firstArg = args[0]
 	}
 
-	// Once a listener closes the session (e.g. refused auth) the rest are skipped; tear-down events
-	// reach all, EventConnect none once the session is dead.
-	stopWhenDead := event == EventConnect || (event != EventDisconnect && event != EventClose && event != EventError && kws.IsAlive())
+	// Once a listener closes the session (e.g. refused auth) or loses it, the rest are skipped; what the
+	// client sent, EventConnect included, needs an open session to begin with. Tear-down events reach all.
+	alive, closing := true, false
+	if !inbound {
+		alive, closing = kws.IsAlive(), kws.closeStarted.Load()
+	}
+	tearDown := !inbound && (event == EventDisconnect || event == EventClose || event == EventError)
 
 	for _, callback := range callbacks {
-		if stopWhenDead && !kws.IsAlive() {
+		if !tearDown && (kws.IsAlive() != alive || kws.closeStarted.Load() != closing) {
 			return
 		}
 		// Recover from listener panics so one buggy handler cannot kill
@@ -2787,17 +2968,35 @@ type eventCallback func(payload *EventPayload)
 // On registers callback for the named event. The callback fires for every
 // connection that receives event, in registration order. Multiple callbacks
 // may be registered for the same event; all run synchronously on the
-// connection's read goroutine. Once a callback has ended the session (for
-// example with Websocket.Close), the callbacks registered after it are
-// skipped; EventDisconnect, EventClose and EventError always reach them all.
+// connection's read goroutine. Once a callback has called Websocket.Close or
+// lost the session, the callbacks registered after it are skipped; a client's
+// event and EventConnect reach none from the moment anything closes the
+// session. EventDisconnect, EventClose and EventError always reach them all,
+// and so does a Fire on a session that is already closed.
+//
+// Close, Fire and an emit whose target is gone or whose event name is reserved
+// run the callbacks on the caller's goroutine. A full send queue or a lost
+// connection is reported on another one, so an emit may hold a lock that the
+// callbacks for EventDisconnect take.
 //
 // On is concurrency-safe and may be called at any time, including from
 // inside another listener; later registrations may or may not be observed
 // by concurrent dispatch loops (eventual consistency). Listeners cannot be
-// unregistered. A listener that calls payload.Ack must do so synchronously
-// or pass the payload to a goroutine that copies any byte slices it needs.
+// unregistered. A listener may keep the payload, for example to call
+// payload.Ack from another goroutine later.
 func On(event string, callback eventCallback) {
 	listeners.set(event, callback)
+}
+
+// shutdowns is the number of Shutdown calls in progress.
+var shutdowns atomic.Int32
+
+// refuseDuringShutdown closes a session that has just joined the pool if Shutdown is running and may
+// have gone through the pool before that.
+func (kws *Websocket) refuseDuringShutdown() {
+	if shutdowns.Load() > 0 {
+		kws.Close()
+	}
 }
 
 // Shutdown closes every active socket.io connection in the pool and waits
@@ -2806,6 +3005,11 @@ func On(event string, callback eventCallback) {
 // closing handshake are waited for as well; whatever is still in flight
 // when ctx expires is closed outright.
 //
+// A client that connects while Shutdown is running is closed without reaching
+// the New callback; once it has returned, clients are served again. A session
+// that is in its New callback or an EventConnect listener is closed when that
+// returns, so that EventDisconnect finds what it registered.
+//
 // Wire this into fiber.App.Shutdown / fiber.App.ShutdownWithContext so an
 // application shutdown deterministically tears down sockets instead of
 // relying on the framework to close the underlying transport.
@@ -2813,6 +3017,8 @@ func On(event string, callback eventCallback) {
 // Returns ctx.Err() when ctx is cancelled before all connections finished
 // draining; otherwise returns nil.
 func Shutdown(ctx context.Context) error {
+	shutdowns.Add(1)
+	defer shutdowns.Add(-1)
 	conns := pool.snapshot()
 	inFlight := drainingSessions()
 	if len(conns) == 0 && len(inFlight) == 0 {
@@ -2837,7 +3043,10 @@ func Shutdown(ctx context.Context) error {
 		wg.Add(1)
 		go func(k *Websocket) {
 			defer wg.Done()
-			k.Close() // a no-op for a session that is already draining
+			// A no-op for a session that is already draining.
+			if k.beginsClose() && (k.connected.Load() || !k.holdClose()) {
+				k.close()
+			}
 			select {
 			case <-k.closed:
 			case <-ctx.Done():
@@ -2849,9 +3058,18 @@ func Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		// Together, since each may wait a moment for its close frame, but no longer for a slow peer's.
+		var closing sync.WaitGroup
 		for _, k := range sockets {
-			k.closeConn()
+			closing.Go(func() {
+				if conn := k.Conn; conn != nil {
+					cut := time.AfterFunc(100*time.Millisecond, func() { _ = conn.NetConn().Close() })
+					defer cut.Stop()
+				}
+				k.closeConn()
+			})
 		}
+		closing.Wait()
 		return ctx.Err()
 	}
 }

@@ -5,11 +5,13 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/swaggo/swag"
 )
@@ -126,6 +128,19 @@ func Test_Swagger(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func Test_Swagger_HandlerDefault_Uses_Changed_ConfigDefault(t *testing.T) {
+	original := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = original })
+	ConfigDefault.Title = "Changed"
+
+	app := fiber.New()
+	app.Get("/swag/*", HandlerDefault)
+
+	if _, body := swaggerRequest(t, app, "/swag/index.html", ""); !strings.Contains(body, "<title>Changed</title>") {
+		t.Fatal("the page does not have the title set in ConfigDefault")
 	}
 }
 
@@ -333,6 +348,28 @@ func Test_Swagger_Ignored_Forwarded_Prefix_Not_Cached(t *testing.T) {
 	}
 }
 
+// RFC 9110 Section 5.1: field names are case-insensitive, also where the app
+// keeps them as sent.
+func Test_Swagger_Forwarded_Prefix_In_Any_Case(t *testing.T) {
+	cfg := trustTestProxy
+	cfg.DisableHeaderNormalizing = true
+	app := fiber.New(cfg)
+	app.Get("/swag/*", New())
+
+	req := httptest.NewRequest(http.MethodGet, "/swag/", nil)
+	req.Header["x-forwarded-prefix"] = []string{"/tenant"}
+	resp, err := app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if location := resp.Header.Get("Location"); location != "/tenant/swag/index.html" {
+		t.Errorf(`Location: got %q - expected /tenant/swag/index.html`, location)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "private" {
+		t.Errorf(`Cache-Control: got %q - expected private`, cc)
+	}
+}
+
 func Test_Swagger_Forwarded_Prefix_Keeps_Cache_Control(t *testing.T) {
 	registrationOnce.Do(func() {
 		swag.Register(swag.Name, &mockedSwag{})
@@ -377,6 +414,7 @@ func Test_Swagger_Escaped_Last_Segment(t *testing.T) {
 		"/uploads/mallory/..%2f..%2fswag%2f%2findex.html": fiber.StatusNotFound,
 		"/swag%2Findex.html":                              fiber.StatusNotFound,
 		"/swag/index%2Ehtml":                              fiber.StatusNotFound,
+		"/swag/%FF/swagger-ui.css":                        fiber.StatusNotFound,
 		"/swag/index.html":                                fiber.StatusOK,
 		"/swag/swagger-ui-bundle.js":                      fiber.StatusOK,
 		"/swag/..%2Fswag/index.html":                      fiber.StatusOK,
@@ -386,6 +424,39 @@ func Test_Swagger_Escaped_Last_Segment(t *testing.T) {
 		if resp.StatusCode != statusCode {
 			t.Fatalf("%s: got %d, expected %d", url, resp.StatusCode, statusCode)
 		}
+	}
+}
+
+// The adaptor sets the request line to the decoded path, so only the page still
+// knows the path its relative URLs are resolved against.
+func Test_Swagger_Scripts_Depend_On_Page_Location(t *testing.T) {
+	app := fiber.New(fiber.Config{UnescapePath: true})
+	app.Use(adaptor.HTTPMiddleware(func(next http.Handler) http.Handler { return next }))
+	app.Get("/swag/*", New())
+
+	for _, page := range []string{"index.html", "%2Findex.html", "oauth2-redirect.html"} {
+		_, body := swaggerRequest(t, app, "/uploads/someone/..%2F..%2Fswag%2F"+page, "")
+		checked := strings.Contains(body, `if (location.pathname.split("/").pop().includes("%"))`)
+		if strings.Contains(body, "<script src=") || checked != (page == "index.html") {
+			t.Errorf("%s loads scripts from any directory it is opened in", page)
+		}
+	}
+}
+
+func Test_Swagger_Refused_Request_Not_Served(t *testing.T) {
+	var contentType string
+	app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+		contentType = c.GetRespHeader(fiber.HeaderContentType)
+		return fiber.DefaultErrorHandler(c, err)
+	}})
+	app.Use("/swag/*", New())
+
+	// For a request the server could not read, Test returns the read error and no response.
+	if _, err := app.Test(httptest.NewRequest(http.MethodPost, "/swag/index.html", strings.NewReader("too large"))); err == nil {
+		t.Fatal("the body over BodyLimit was not refused")
+	}
+	if contentType != fiber.MIMETextPlainCharsetUTF8 {
+		t.Fatalf("Content-Type: got %s - expected %s", contentType, fiber.MIMETextPlainCharsetUTF8)
 	}
 }
 
@@ -487,4 +558,67 @@ func Test_Swagger_Redirect_Location_From_Route_Without_Wildcard(t *testing.T) {
 	if location := resp.Header.Get("Location"); location != "/v1/swag/index.html" {
 		t.Fatalf(`Location: got %q - expected /v1/swag/index.html`, location)
 	}
+}
+
+// barrierSwag holds every ReadDoc call until all the expected ones have arrived,
+// so the requests are in the handler at the same time.
+type barrierSwag struct {
+	wg sync.WaitGroup
+}
+
+func (s *barrierSwag) ReadDoc() string {
+	s.wg.Done()
+	s.wg.Wait()
+	return (&mockedSwag{}).ReadDoc()
+}
+
+var (
+	barrierDoc          = &barrierSwag{}
+	barrierRegistration sync.Once
+)
+
+func Test_Swagger_ConcurrentDocRequests(t *testing.T) {
+	const instanceName = "concurrent"
+	barrierRegistration.Do(func() {
+		swag.Register(instanceName, barrierDoc)
+	})
+
+	app := fiber.New()
+	app.Get("/swag/*", New(Config{InstanceName: instanceName}))
+
+	const requests = 2
+	barrierDoc.wg.Add(requests)
+	expected := (&mockedSwag{}).ReadDoc()
+
+	var wg sync.WaitGroup
+	for range requests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			req, err := http.NewRequest(http.MethodGet, "/swag/doc.json", nil)
+			if err != nil {
+				t.Errorf("new request: %v", err)
+				return
+			}
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Errorf("request: %v", err)
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("status: got %d, expected %d", resp.StatusCode, http.StatusOK)
+			}
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Errorf("read body: %v", err)
+				return
+			}
+			if string(body) != expected {
+				t.Errorf("body: got %q, expected the registered document", body)
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/gofiber/fiber/v3"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
@@ -579,6 +582,49 @@ func Test_Res_Headers_RedactsSensitiveValues(t *testing.T) {
 	}
 }
 
+// Without normalizing, a header can have the name of a field. The entry has it under its canonical name, while
+// SkipHeader and RedactHeader get the name as it was sent.
+func Test_Headers_NamedLikeFields(t *testing.T) {
+	t.Parallel()
+
+	for wrapHeaders, want := range map[bool]string{
+		false: `{"level":"warn","status":403,"url":"/","message":"Client error",
+			"Level":"info","Status":["200","200"],"Secret":"[REDACTED]","Url":"/other"}`,
+		true: `{"level":"warn","status":403,"url":"/","message":"Client error",
+			"reqHeaders":{"Level":"info","Status":["200","200"],"Secret":"[REDACTED]"},"resHeaders":{"Url":"/other"}}`,
+	} {
+		t.Run(fmt.Sprintf("wrap=%t", wrapHeaders), func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+			app.Use(New(Config{
+				Logger: &logger,
+				Fields: []string{FieldStatus, FieldURL, FieldReqHeaders, FieldResHeaders},
+				SkipHeader: func(header string, _ fiber.Ctx) bool {
+					return slices.Contains([]string{"skipped", "Host", "Content-Type"}, header)
+				},
+				RedactHeader: func(header string, _ fiber.Ctx) bool { return header == "secret" },
+				WrapHeaders:  wrapHeaders,
+			}))
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set("url", "/other")
+				return c.SendStatus(fiber.StatusForbidden)
+			})
+
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header = http.Header{
+				"level": {"info"}, "status": {"200"}, "STATUS": {"200"}, "secret": {"value"}, "skipped": {"value"},
+			}
+			_, err := app.Test(req)
+			assert.NoError(t, err)
+			assert.JSONEq(t, want, buf.String())
+		})
+	}
+}
+
 func Test_FieldsSnakeCase(t *testing.T) {
 	t.Parallel()
 
@@ -988,6 +1034,85 @@ func Test_StreamedMultipartForm_NotMarshaled(t *testing.T) {
 	assert.Equal(t, "", logs[FieldBody])
 }
 
+// A form that a handler read is logged like any other body, unless it came off a stream and is all that is left of it.
+func Test_ParsedMultipartForm(t *testing.T) {
+	t.Parallel()
+
+	const form = "--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--b--\r\n"
+
+	for _, tc := range []struct {
+		name              string
+		streamed, chunked bool
+		body              string
+		received          int
+	}{
+		{name: "parsed by fasthttp", body: form, received: len(form)},
+		{name: "chunked", chunked: true, body: form, received: len(form)},
+		{name: "streamed", streamed: true, received: len(form)},
+		{name: "streamed and chunked", streamed: true, chunked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+
+			app := fiber.New()
+			app.Use(New(Config{Logger: &logger, Fields: []string{FieldBytesReceived, FieldBody, FieldResBody}}))
+			app.Post("/", func(c fiber.Ctx) error {
+				value := c.FormValue("field")
+				c.Request().Header.SetContentType(fiber.MIMETextPlain)
+				return c.SendString(value)
+			})
+			// The app that reads the request need not be the one the logger is in.
+			front := fiber.New(fiber.Config{StreamRequestBody: tc.streamed})
+			front.Use(func(c fiber.Ctx) error {
+				app.Handler()(c.RequestCtx())
+				return nil
+			})
+
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form))
+			req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=b")
+			if tc.chunked {
+				req.ContentLength = -1
+				req.TransferEncoding = []string{"chunked"}
+			}
+			_, err := front.Test(req)
+			assert.NoError(t, err)
+
+			var logs map[string]any
+			assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+			assert.EqualValues(t, tc.received, logs[FieldBytesReceived])
+			assert.Equal(t, tc.body, logs[FieldBody])
+			assert.Equal(t, "value", logs[FieldResBody])
+		})
+	}
+}
+
+// Looking for the body must not cost a copy of the form either. Not parallel: it reads the allocations of the whole process.
+func Test_ParsedMultipartForm_NotCopied(t *testing.T) {
+	const size = 1 << 20
+	form := "--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\n" + strings.Repeat("A", size) + "\r\n--b--\r\n"
+	logger := zerolog.New(io.Discard)
+	var before, after runtime.MemStats
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Use(func(c fiber.Ctx) error {
+		defer runtime.ReadMemStats(&after)
+		return c.Next()
+	}, New(Config{Logger: &logger, Fields: []string{FieldBytesReceived, FieldBody}}))
+	app.Post("/", func(c fiber.Ctx) error {
+		_, err := c.Request().MultipartForm()
+		runtime.ReadMemStats(&before)
+		return err
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form))
+	req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=b")
+	_, err := app.Test(req)
+	assert.NoError(t, err)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(size))
+}
+
 func Test_StreamedResponse_NotBuffered(t *testing.T) {
 	t.Parallel()
 
@@ -1090,6 +1215,96 @@ func Test_Body_LoggedAsReceived(t *testing.T) {
 			assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
 			assert.EqualValues(t, fiber.StatusNoContent, logs[FieldStatus])
 			assert.Equal(t, wantBody, logs[FieldBody])
+		})
+	}
+}
+
+// A chain restarted behind the logger returns its error to whoever restarted it, and the request has one entry, or none
+// if Next skipped it. The logger is done with a request when it panicked or when middleware in front restarts routing.
+func Test_Logger_RestartedRouting(t *testing.T) {
+	t.Parallel()
+
+	for path, entries := range map[string]int{"/behind": 1, "/skipped": 0, "/in-front": 2, "/panics": 1, "/next-panics": 1} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+
+			calls := 0
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				if calls++; calls < 10 { // ends what would overflow the stack
+					c.Path("/error")
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(recoverer.New(), func(c fiber.Ctx) error {
+				if c.Path() != "/in-front" {
+					return c.Next()
+				}
+				assert.NoError(t, c.Next())
+				c.Path("/missing")
+				return c.RestartRouting()
+			})
+			var logs [2]bytes.Buffer
+			for i := range logs {
+				logger := zerolog.New(&logs[i])
+				app.Use(New(Config{Logger: &logger, Next: func(c fiber.Ctx) bool {
+					if c.Path() == "/next-panics" {
+						panic("test")
+					}
+					return c.Path() == "/skipped"
+				}}))
+			}
+			app.Get("/behind", func(c fiber.Ctx) error {
+				c.Path("/missing")
+				err := c.RestartRouting()
+				assert.ErrorIs(t, err, fiber.ErrNotFound)
+				return err
+			})
+			app.Get("/panics", func(fiber.Ctx) error { panic("test") })
+
+			_, err := app.Test(httptest.NewRequest(http.MethodGet, path, nil))
+			assert.NoError(t, err)
+			for i := range logs {
+				assert.Equal(t, entries, strings.Count(logs[i].String(), "\n"))
+			}
+		})
+	}
+}
+
+// Fiber runs the Use chain for a request it refused to read, and then the error handler, once, for the refusal.
+func Test_Logger_RefusedRequest(t *testing.T) {
+	t.Parallel()
+
+	for name, next := range map[string]fiber.Handler{
+		"chain fails":   func(fiber.Ctx) error { return fiber.ErrForbidden },
+		"chain answers": func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusServiceUnavailable) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+
+			var handled []error
+			app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+				if handled = append(handled, err); len(handled) < 10 {
+					_ = c.RestartRouting()
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(New(Config{
+				Logger:     &logger,
+				Fields:     []string{FieldStatus, FieldBytesSent, FieldResBody, FieldRequestID},
+				GetResBody: func(c fiber.Ctx) []byte { return c.Response().Body() },
+			}), func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderXRequestID, "id")
+				return c.Next()
+			}, next)
+
+			_, err := app.Test(httptest.NewRequest(http.MethodPost, "/", strings.NewReader("too large")))
+			assert.Error(t, err, "Test returns the read error of a refused request")
+			assert.Equal(t, []error{fiber.ErrRequestEntityTooLarge}, handled)
+			assert.Equal(t, `{"level":"warn","status":413,"bytesSent":0,"resBody":"","requestId":"id","message":"Client error"}`+"\n", buf.String())
 		})
 	}
 }
@@ -1303,6 +1518,115 @@ func Test_Logger_TimedOutHandler_Request(t *testing.T) {
 	}
 }
 
+// The entry shows the request as it came in and the response the client got, and the handler keeps what is on c.
+func Test_Logger_TimedOutHandler_RewritesRequest(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		byHand  bool                       // in an app run on c.RequestCtx(), timeout.New abandons the Ctx of that app, not the logger's
+		path    string                     // "/missing" gets to the handler by a restart of the error handler
+		returns func(chainErr error) error // what the error handler returns instead of the restarted chain's error
+	}{
+		"same app":                     {path: "/upload"},
+		"app run by hand":              {path: "/upload", byHand: true},
+		"restarted chain":              {path: "/missing"},
+		"restarted chain, error kept":  {path: "/missing", returns: func(error) error { return nil }},
+		"restarted chain, other error": {path: "/missing", returns: func(error) error { return fiber.ErrNotFound }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+			var status int
+			var mark any
+			var contextErr error
+			answered, done := make(chan struct{}), make(chan struct{})
+
+			handler := timeout.New(func(c fiber.Ctx) error {
+				defer close(done)
+				c.Method(fiber.MethodPut)
+				c.Path("/late")
+				c.Request().SetRequestURI("/late?b=2")
+				c.Request().SetHost("late.example")
+				c.Request().Header.SetProtocol("HTTP/1.0")
+				c.Request().Header.SetContentLength(9)
+				<-answered
+				status, contextErr = c.Response().StatusCode(), c.Context().Err()
+				c.RequestCtx().VisitUserValuesAll(func(key, value any) {
+					if _, ok := key.(handlingErrorKey); ok {
+						mark = value
+					}
+				})
+				return nil
+			}, timeout.Config{Timeout: 10 * time.Millisecond})
+			if tc.byHand {
+				inner := fiber.New()
+				inner.Post("/upload", handler)
+				handler = func(c fiber.Ctx) error {
+					inner.Handler()(c.RequestCtx())
+					return nil
+				}
+			}
+
+			var returned error
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+				c.Path("/upload")
+				err := c.RestartRouting()
+				if tc.returns != nil {
+					return tc.returns(err)
+				}
+				return err
+			}})
+			app.Use(func(c fiber.Ctx) error {
+				c.SetContext(context.WithValue(c.Context(), ctxValueKey{}, "set"))
+				returned = c.Next()
+				return returned
+			})
+			app.Use(New(Config{Logger: &logger, Fields: []string{
+				FieldStatus, FieldError, FieldMethod, FieldPath, FieldURL, FieldHost, FieldProtocol, FieldBytesReceived,
+			}}))
+			app.Post("/upload", handler)
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodPost, tc.path+"?a=1", strings.NewReader("body")))
+			close(answered)
+			<-done
+			assert.NoError(t, err)
+			assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+			assert.Equal(t, fiber.ErrServiceUnavailable, returned)
+			assert.Equal(t, fiber.StatusOK, status, "the handler's response was written to")
+			assert.NotNil(t, mark, "the handler's user values were written to")
+			assert.ErrorIs(t, contextErr, context.DeadlineExceeded)
+			assert.JSONEq(t, `{"level":"error","message":"Server error","status":503,"error":"Service Unavailable","method":"POST",
+				"path":"`+tc.path+`","url":"`+tc.path+`?a=1","host":"example.com","protocol":"HTTP/1.1","bytesReceived":4}`, buf.String())
+		})
+	}
+}
+
+// go test -race: behind a timeout.New, fasthttp may be sending the response while its headers are read.
+// Not parallel, as other tests would put the two in order.
+func Test_Logger_BehindTimeout_ResHeaders(t *testing.T) {
+	logged := make(chan struct{})
+	logger := zerolog.New(io.Discard).Hook(zerolog.HookFunc(func(*zerolog.Event, zerolog.Level, string) { close(logged) }))
+
+	app := fiber.New(fiber.Config{ServerHeader: "Fiber"})
+	app.Use(timeout.New(New(Config{Logger: &logger, Fields: []string{FieldResHeaders}}), timeout.Config{
+		Timeout:   10 * time.Millisecond,
+		OnTimeout: func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusServiceUnavailable) },
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		for c.RequestCtx().LastTimeoutErrorResponse() == nil { // not ordered with the sending, as Done() would be
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	})
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.NoError(t, err)
+	assert.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+	<-logged
+}
+
 // Not parallel, and measured against GetRespHeaders so an upgrade does not break it.
 func Test_Res_Headers_Allocs(t *testing.T) {
 	app := fiber.New()
@@ -1351,6 +1675,57 @@ func Test_Logger_HookReadsUserContext(t *testing.T) {
 	assert.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
 	assert.Equal(t, "from-user-context", logs["ctx_value"])
 	assert.Equal(t, "rid-123", logs["hook_request_id"])
+}
+
+// A hook may keep the context and go on using it elsewhere: c.Locals is then out of reach, c.Context() is not.
+func Test_Logger_HookKeepsContext(t *testing.T) {
+	t.Parallel()
+
+	for _, level := range []zerolog.Level{zerolog.InfoLevel, zerolog.PanicLevel} {
+		t.Run(level.String(), func(t *testing.T) {
+			t.Parallel()
+
+			var last context.Context
+			kept, done := make(chan context.Context), make(chan struct{})
+			logger := zerolog.New(io.Discard).Hook(zerolog.HookFunc(func(e *zerolog.Event, _ zerolog.Level, _ string) {
+				last = e.GetCtx()
+				kept <- last
+			}))
+			go func() {
+				defer close(done)
+				for ctx := range kept {
+					for range 50 { // while the logger returns and c gets the next request
+						_, _ = ctx.Value("local"), fmt.Sprint(ctx)
+					}
+				}
+			}()
+
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				defer func() {
+					_ = recover()
+					assert.Nil(t, last.Value("local"))
+					assert.Equal(t, "from-user-context", last.Value(ctxValueKey{}))
+				}()
+				return c.Next()
+			})
+			app.Use(New(Config{Logger: &logger, Levels: []zerolog.Level{level}}))
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Locals("local", "local")
+				c.SetContext(context.WithValue(c.Context(), ctxValueKey{}, "from-user-context"))
+				return c.SendStatus(fiber.StatusOK)
+			})
+
+			handler := app.Handler()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.SetRequestURI("/")
+			for range 200 {
+				handler(fctx)
+			}
+			close(kept)
+			<-done
+		})
+	}
 }
 
 func Test_Logger_TimedOutHandler_HookContext(t *testing.T) {

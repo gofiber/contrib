@@ -8,11 +8,13 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gofiber/utils/v2"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/newrelic/go-agent/v3/newrelic"
+	"github.com/newrelic/go-agent/v3/newrelic/integrationsupport"
 )
 
 // The contextKey type is unexported to prevent collisions with context keys defined in
@@ -35,7 +37,8 @@ type Config struct {
 	TransportType string
 	// Application field is required to use an existing newrelic application
 	Application *newrelic.Application
-	// ErrorStatusCodeHandler is executed when an error is returned from handler
+	// ErrorStatusCodeHandler is executed when an error is returned from handler,
+	// but not for a request that timed out, whose handler may still be using c.
 	// Optional. Default: DefaultErrorStatusCodeHandler
 	ErrorStatusCodeHandler func(c fiber.Ctx, err error) int
 	// Next defines a function to skip this middleware when returned true.
@@ -57,6 +60,10 @@ var ConfigDefault = Config{
 	Next:                   nil,
 	RequestHeaderFilter:    DefaultRequestHeaderFilter,
 }
+
+// recordingKey is the key of the user value that marks a request while the middleware with this config
+// records it.
+type recordingKey struct{ cfg *Config }
 
 func New(cfg Config) fiber.Handler {
 	var app *newrelic.Application
@@ -91,31 +98,81 @@ func New(cfg Config) fiber.Handler {
 		}
 	}
 
+	// Neither setting changes once the application exists.
+	agentConfig, _ := app.Config()
+	recordPanics := agentConfig.ErrorCollector.RecordPanics
+	hasErrorCallback := agentConfig.ErrorCollector.ErrorGroupCallback != nil
+
+	mark := recordingKey{&cfg}
+
 	return func(c fiber.Ctx) error {
-		if cfg.Next != nil && cfg.Next(c) {
+		// Routing was restarted. The pass under way records the request, or skips it.
+		request := c.RequestCtx()
+		if request.UserValue(mark) != nil {
+			return c.Next()
+		}
+		skip := cfg.Next != nil && cfg.Next(c) // it may panic, so there is no mark yet
+		// Kept by a request that is skipped below: it is not recorded either when it is rerouted.
+		request.SetUserValue(mark, true)
+
+		if skip {
+			return c.Next()
+		}
+
+		// A request refused with a 5xx (the peer reset the connection, an unsupported transfer coding)
+		// tells nothing about the service, so no transaction is started for it.
+		refusal := refusalStatus(c)
+		if refusal >= fiber.StatusInternalServerError {
 			return c.Next()
 		}
 
 		txn := app.StartTransaction(createTransactionName(c))
-		defer txn.End()
+		if recordPanics {
+			defer endRecordingPanic(txn)
+		} else {
+			defer txn.End()
+		}
 
 		var (
 			host   = utils.CopyString(c.Host())
 			method = utils.CopyString(c.Method())
 		)
 
-		scheme := c.Request().URI().Scheme()
-		txn.SetWebRequest(createWebRequest(c, host, method, string(scheme), cfg.RequestHeaderFilter))
+		scheme := string(c.Request().URI().Scheme())
+		webRequest := createWebRequest(c, host, method, scheme, cfg.RequestHeaderFilter)
+		txn.SetWebRequest(webRequest)
+		if path := webRequest.URL.RawPath; path != "" {
+			// The agent encodes Path instead, which makes a separator of an encoded slash.
+			integrationsupport.AddAgentAttribute(txn, newrelic.AttributeRequestURI, scheme+"://"+host+path, nil)
+		}
 
 		fiber.StoreInContext(c, transactionKey, txn)
 		c.SetContext(newrelic.NewContext(c.Context(), txn))
 
+		defer func() { // the chain may panic
+			// Not after a timeout, as the handler may still be using the user values, and not for a refusal:
+			// Fiber runs the error handler for it next, which may restart routing.
+			if timedOutStatus(c) == 0 && refusal == 0 {
+				request.SetUserValue(mark, nil)
+			}
+		}()
 		handlerErr := c.Next()
-		statusCode := c.RequestCtx().Response.StatusCode()
+		timedOut := timedOutStatus(c)
+
+		var statusCode int
+		switch {
+		case timedOut != 0:
+			statusCode = timedOut
+		case refusal != 0:
+			statusCode = refusal
+		case handlerErr != nil:
+			statusCode = cfg.ErrorStatusCodeHandler(c, handlerErr)
+		default:
+			statusCode = request.Response.StatusCode()
+		}
 
 		if handlerErr != nil {
-			statusCode = cfg.ErrorStatusCodeHandler(c, handlerErr)
-			txn.NoticeError(newNoticedError(handlerErr))
+			txn.NoticeError(newNoticedError(handlerErr, hasErrorCallback))
 		}
 
 		txn.SetWebResponse(nil).WriteHeader(statusCode)
@@ -124,19 +181,67 @@ func New(cfg Config) fiber.Handler {
 	}
 }
 
+// replayPackage is the package of the key Fiber marks a refused request with. Being internal, it
+// cannot be imported, so the key is recognised by the package its type belongs to.
+var replayPackage = reflect.TypeFor[fiber.App]().PkgPath() + "/internal/errorreplay"
+
+// refusalStatus returns 0, or the status Fiber gave a request the server refused while reading it.
+// Fiber runs the Use chain for such a request all the same, with the routes skipped, discards the
+// error and the body the chain produced, and sends its own answer with the headers the chain left.
+// Call it before the chain runs: the chain may overwrite the status. Middleware in front may have
+// done so already, which cannot be told, as Fiber keeps the status nowhere else.
+func refusalStatus(c fiber.Ctx) (status int) {
+	c.RequestCtx().VisitUserValuesAll(func(key, _ any) {
+		if key != nil && reflect.TypeOf(key).PkgPath() == replayPackage {
+			status = c.Response().StatusCode()
+		}
+	})
+	return status
+}
+
+// timedOutStatus returns 0, or the status of what fasthttp sends for a request a timeout gave up on.
+// The request and the response on c then stay with the handler, which may still be using them.
+func timedOutStatus(c fiber.Ctx) int {
+	// An atomic load: a timeout.New in front may be storing the response right now.
+	response := c.RequestCtx().LastTimeoutErrorResponse()
+	if response == nil {
+		return 0
+	}
+
+	// A timeout.New in an app run on c.RequestCtx() abandons that app's Ctx only. Fiber would
+	// release this one, and with it clear the context the handler still uses.
+	c.Abandon()
+
+	return response.StatusCode()
+}
+
+// endRecordingPanic is deferred in place of txn.End, which would keep the text of a panic as it is.
+// End recovers, records and rethrows a copy, and then the value the handler threw goes on.
+func endRecordingPanic(txn *newrelic.Transaction) {
+	thrown := recover()
+	if thrown == nil {
+		txn.End()
+		return
+	}
+
+	defer panic(thrown)
+	defer txn.End()
+	panic(ownText(fmt.Sprint(thrown)))
+}
+
 // noticedError copies what the agent keeps from an error until its harvest: text, class and attributes.
 type noticedError struct {
-	err        error
 	msg        string
 	class      string
 	attributes map[string]any
 	stack      []uintptr
+	wrapped    []error
 }
 
 func (e *noticedError) Error() string { return e.msg }
 
-// Unwrap keeps the handler's error matchable with errors.Is and errors.As.
-func (e *noticedError) Unwrap() error { return e.err }
+// Unwrap keeps the handler's error matchable with errors.Is and errors.As in an ErrorGroupCallback.
+func (e *noticedError) Unwrap() []error { return e.wrapped }
 
 func (e *noticedError) ErrorClass() string { return e.class }
 
@@ -144,18 +249,23 @@ func (e *noticedError) ErrorAttributes() map[string]any { return e.attributes }
 
 func (e *noticedError) StackTrace() []uintptr { return e.stack }
 
-// newNoticedError looks where the agent does: on err, then on its deepest cause.
-func newNoticedError(err error) *noticedError {
-	if isNilPointer(err) {
-		// Not kept: the agent would call methods on it too. fmt prints "<nil>" if Error panics on it.
-		return &noticedError{msg: fmt.Sprint(err), class: fmt.Sprintf("%T", err)}
-	}
+// newNoticedError looks where the agent does: on err, then on its deepest cause. It keeps err itself,
+// which may be as large as the request body, only for an ErrorGroupCallback.
+func newNoticedError(err error, forCallback bool) (noticed *noticedError) {
+	defer func() {
+		// The error's own methods may panic, as those of a nil pointer do. It is not kept then, as the
+		// callback would call them too. fmt copes with an Error that panics.
+		if recover() != nil {
+			noticed = &noticedError{msg: ownText(fmt.Sprint(err)), class: fmt.Sprintf("%T", err)}
+		}
+	}()
 
-	noticed := &noticedError{err: err, msg: utils.CopyString(err.Error())}
+	cause := errorCause(err)
+	noticed = &noticedError{msg: ownText(err.Error())}
 
-	for _, e := range [...]error{err, errorCause(err)} {
+	for _, e := range [...]error{err, cause} {
 		if classer, ok := e.(interface{ ErrorClass() string }); ok && noticed.class == "" {
-			noticed.class = utils.CopyString(classer.ErrorClass())
+			noticed.class = ownText(classer.ErrorClass())
 		}
 		if attributer, ok := e.(interface{ ErrorAttributes() map[string]any }); ok && noticed.attributes == nil {
 			noticed.attributes = copyAttributes(attributer.ErrorAttributes())
@@ -164,8 +274,32 @@ func newNoticedError(err error) *noticedError {
 			noticed.stack = tracer.StackTrace()
 		}
 	}
+	if noticed.class == "" {
+		noticed.class = fmt.Sprintf("%T", cause)
+	}
+
+	if forCallback {
+		// The callback runs after the request, so it finds a copy of a *fiber.Error before the original.
+		if fiberErr, ok := errors.AsType[*fiber.Error](err); ok && fiberErr != nil {
+			noticed.wrapped = append(noticed.wrapped, fiber.NewError(fiberErr.Code, ownText(fiberErr.Message)))
+		}
+		noticed.wrapped = append(noticed.wrapped, err)
+	}
 
 	return noticed
+}
+
+// maxTextSize limits each text the agent keeps of an error, in bytes. An error may quote the
+// decompressed request body, and the agent cuts a message to this size but holds on to the whole.
+const maxTextSize = 4096
+
+// ownText copies a text that may be a view of the request's memory. Cut first, or all of it would be kept.
+func ownText(text string) string {
+	end := min(len(text), maxTextSize)
+	for end < len(text) && end > maxTextSize-utf8.UTFMax && !utf8.RuneStart(text[end]) {
+		end-- // not in the middle of a character
+	}
+	return utils.CopyString(text[:end])
 }
 
 // copyAttributes copies keys and string values, the only accepted values that can alias.
@@ -177,18 +311,12 @@ func copyAttributes(attributes map[string]any) map[string]any {
 	owned := make(map[string]any, len(attributes))
 	for key, value := range attributes {
 		if text, ok := value.(string); ok {
-			value = utils.CopyString(text)
+			value = ownText(text)
 		}
-		owned[utils.CopyString(key)] = value
+		owned[ownText(key)] = value
 	}
 
 	return owned
-}
-
-// isNilPointer reports whether err holds a nil pointer, whose methods may panic.
-func isNilPointer(err error) bool {
-	v := reflect.ValueOf(err)
-	return v.Kind() == reflect.Pointer && v.IsNil()
 }
 
 func errorCause(err error) error {
@@ -238,17 +366,27 @@ func createWebRequest(c fiber.Ctx, host, method, scheme string, filter func(key,
 		headers.Add(headerKey, headerValue)
 	}
 
+	target := &url.URL{
+		Host:   host,
+		Scheme: scheme,
+		// Not URI().Path(), which resolves an encoded slash before "..", and so may name another path than the routed one.
+		Path:     utils.CopyString(c.Path()),
+		RawQuery: string(c.Request().URI().QueryString()),
+	}
+	// Fiber leaves the path encoded unless UnescapePath is set.
+	if strings.Contains(target.Path, "%") && !c.App().Config().UnescapePath {
+		target.RawPath = target.Path
+		if decoded, err := url.PathUnescape(target.RawPath); err == nil {
+			target.Path = decoded
+		}
+	}
+
 	return newrelic.WebRequest{
 		Header:    headers,
 		Host:      host,
 		Method:    method,
 		Transport: transport(scheme),
-		URL: &url.URL{
-			Host:     host,
-			Scheme:   scheme,
-			Path:     string(c.Request().URI().Path()),
-			RawQuery: string(c.Request().URI().QueryString()),
-		},
+		URL:       target,
 	}
 }
 
@@ -289,18 +427,16 @@ func transport(schema string) newrelic.TransportType {
 // ErrorHandler runs, so an app whose ErrorHandler maps errors to other statuses
 // has to map them in Config.ErrorStatusCodeHandler too.
 // Without an error it returns the response's status code.
-func DefaultErrorStatusCodeHandler(c fiber.Ctx, err error) int {
+func DefaultErrorStatusCodeHandler(c fiber.Ctx, err error) (statusCode int) {
 	if err == nil {
 		return c.RequestCtx().Response.StatusCode()
 	}
 
-	if isNilPointer(err) {
-		return fiber.StatusInternalServerError
-	}
-
+	statusCode = fiber.StatusInternalServerError
+	defer func() { _ = recover() }() // the error's own methods may panic, as those of a nil pointer do
 	if fiberErr, ok := errors.AsType[*fiber.Error](err); ok && fiberErr != nil {
-		return fiberErr.Code
+		statusCode = fiberErr.Code
 	}
 
-	return fiber.StatusInternalServerError
+	return statusCode
 }

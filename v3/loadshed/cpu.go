@@ -2,9 +2,9 @@ package loadshed
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"math/rand"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,15 +25,24 @@ type CPULoadCriteria struct {
 	Interval       time.Duration
 	Getter         CPUPercentGetter
 
-	once    sync.Once
-	cached  atomic.Uint64
-	lastErr atomic.Value // stores error; nil means "no error"
-	cancel  context.CancelFunc
+	once   sync.Once
+	cached atomic.Uint64
+	cancel context.CancelFunc
 }
 
-// minSamplerSleep is the minimum pause between sampler iterations to prevent
+// samplerSteps is the number of samples that make up one Interval, as long as
+// that leaves minSamplerStep for each of them.
+const samplerSteps = 10
+
+// minSamplerStep is the minimum time from one sample to the next to prevent
 // busy-spin when a custom getter returns instantly or the interval is tiny.
-const minSamplerSleep = 100 * time.Millisecond
+const minSamplerStep = 100 * time.Millisecond
+
+// cpuSample is the CPU usage measured up to end.
+type cpuSample struct {
+	end     time.Time
+	percent float64
+}
 
 func (c *CPULoadCriteria) startSampler() {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -43,6 +52,7 @@ func (c *CPULoadCriteria) startSampler() {
 	if interval <= 0 {
 		interval = time.Second
 	}
+	step := max(interval/samplerSteps, minSamplerStep)
 
 	// Mark cached as "no sample yet" so callers (e.g. waitForSample in tests)
 	// can detect when the first real sample has been written.
@@ -64,18 +74,27 @@ func (c *CPULoadCriteria) startSampler() {
 			}
 		}()
 
-		for {
+		var window []cpuSample
+
+		for ctx.Err() == nil {
 			start := time.Now()
 
-			c.sample(ctx, interval)
+			// Measure a whole interval if there is no sample in the last one,
+			// as at the start, and the next step of it otherwise.
+			span := step
+			if len(window) == 0 || start.Sub(window[len(window)-1].end) >= interval {
+				window, span = nil, interval
+			}
 
-			// Calculate how long to sleep before the next sample.
-			elapsed := time.Since(start)
-			sleep := max(interval-elapsed, minSamplerSleep)
+			if percent, ok := c.sample(ctx, span); ok {
+				window = append(window, cpuSample{end: time.Now(), percent: percent})
+				window, percent = slide(window, interval)
+				c.cached.Store(math.Float64bits(percent))
+			}
 
 			// Safe to Reset: the channel was drained either by the initial
 			// stop+drain above or by the previous <-timer.C in the select.
-			timer.Reset(sleep)
+			timer.Reset(step - time.Since(start))
 			select {
 			case <-ctx.Done():
 				return
@@ -85,35 +104,41 @@ func (c *CPULoadCriteria) startSampler() {
 	}()
 }
 
+// slide drops the samples that are older than interval and returns the others
+// with their average, in which each counts for the time since the one before.
+func slide(window []cpuSample, interval time.Duration) ([]cpuSample, float64) {
+	from := window[len(window)-1].end.Add(-interval)
+	for !window[0].end.After(from) {
+		window = window[1:]
+	}
+
+	var sum float64
+	for _, s := range window {
+		sum += s.percent * float64(s.end.Sub(from))
+		from = s.end
+	}
+	return window, sum / float64(interval)
+}
+
 // sample performs a single CPU measurement with panic recovery.
-// If the getter panics, it recovers and fails open (cached → 0) while
-// recording the underlying error for observability.
-func (c *CPULoadCriteria) sample(ctx context.Context, interval time.Duration) {
+// If the getter fails or panics, it fails open (cached → 0) and returns false.
+func (c *CPULoadCriteria) sample(ctx context.Context, interval time.Duration) (percent float64, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			// Fail open: treat CPU as idle so the middleware never sheds
-			// based on a panicking getter, but record the panic as an error.
+			// based on a panicking getter.
 			c.cached.Store(math.Float64bits(0))
-			c.lastErr.Store(fmt.Errorf("cpu percent getter panicked: %v", r))
 		}
 	}()
 
 	percentages, err := c.Getter.PercentWithContext(ctx, interval, false)
-	if err == nil && len(percentages) > 0 {
-		c.cached.Store(math.Float64bits(percentages[0]))
-	} else {
-		// Fail open on sampling errors or empty results: treat CPU as
-		// idle so the middleware never sheds based on stale high values.
+	if err != nil || len(percentages) == 0 || math.IsNaN(percentages[0]) || math.IsInf(percentages[0], 0) {
+		// Fail open on errors and on results without a usable value: treat
+		// CPU as idle so the middleware never sheds based on stale high values.
 		c.cached.Store(math.Float64bits(0))
-
-		// Persist the underlying error so callers can observe persistent
-		// sampling failures, even though the value fails open.
-		if err != nil {
-			c.lastErr.Store(err)
-		} else {
-			c.lastErr.Store(fmt.Errorf("cpu percent getter returned no samples"))
-		}
+		return 0, false
 	}
+	return percentages[0], true
 }
 
 // Stop terminates the background CPU sampler goroutine.
@@ -131,21 +156,15 @@ func (c *CPULoadCriteria) Stop() {
 	c.cancel()
 }
 
-// Metric returns the most recently sampled CPU usage percentage.
+// Metric returns the CPU usage percentage, averaged over the last Interval.
 // On the first call it starts a background goroutine that continuously
-// samples CPU usage at the configured Interval, so individual requests
-// are never blocked waiting for a CPU measurement.
+// samples CPU usage, so individual requests are never blocked waiting for
+// a CPU measurement.
 // Before the first sample completes, it returns 0 (allowing requests through).
 // On sampling errors the cached value is reset to 0, preserving fail-open
 // behaviour: ShouldShed(0) is always false, so requests are allowed through.
-func (c *CPULoadCriteria) Metric(ctx context.Context) (float64, error) {
-	if err := ctx.Err(); err != nil {
-		// Fail open: return a zero metric so requests are allowed through,
-		// but surface the context error for observability.
-		// Check before starting the sampler so a cancelled context doesn't
-		// needlessly spin up the background goroutine.
-		return 0, err
-	}
+// The context is not used, as no request waits for a measurement.
+func (c *CPULoadCriteria) Metric(_ context.Context) (float64, error) {
 	c.once.Do(c.startSampler)
 	value := math.Float64frombits(c.cached.Load())
 	if math.IsNaN(value) {
@@ -168,6 +187,8 @@ func (c *CPULoadCriteria) ShouldShed(metric float64) bool {
 	return false
 }
 
+// CPUPercentGetter measures the CPU usage over interval, which is only a part
+// of CPULoadCriteria.Interval in most calls.
 type CPUPercentGetter interface {
 	PercentWithContext(ctx context.Context, interval time.Duration, percpu bool) ([]float64, error)
 }
@@ -177,5 +198,9 @@ type CPUPercentGetter interface {
 type DefaultCPUPercentGetter struct{}
 
 func (*DefaultCPUPercentGetter) PercentWithContext(ctx context.Context, interval time.Duration, percpu bool) ([]float64, error) {
+	// macOS may answer reads less than a second apart from a cache, which looks like an idle CPU.
+	if runtime.GOOS == "darwin" && interval > 0 {
+		interval = max(interval, time.Second)
+	}
 	return cpu.PercentWithContext(ctx, interval, percpu)
 }

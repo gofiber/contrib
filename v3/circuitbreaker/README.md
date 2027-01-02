@@ -45,7 +45,10 @@ We only support the latest two versions of Go. Visit [https://go.dev/doc/devel/r
 Client errors are **neutral** in every state: a request that `IsFailure` does not count
 and that ends with a 4xx status (a returned `*fiber.Error` below 500, such as a route miss
 or `fiber.ErrBadRequest`, or a 4xx response status) counts neither as a failure nor as a
-success. In half-open it gives its probe slot back, so the next request probes instead.
+success. In half-open it gives its probe slot back, so the next request probes instead. When
+neutral probes take up every slot, one more request may probe right away, and another at least
+every `Timeout`, so a client whose requests all end this way cannot keep the others out.
+A 501, Fiber's answer to a `Content-Encoding` it cannot decode, is neutral too.
 A `*fiber.BindError` from binding the request (not `RespHeader`), custom binders included, is
 neutral too, although the default error handler answers it with 500. That holds when it is
 returned as is, wrapped with `%w`, or joined (`errors.Join`) with other request bind errors only;
@@ -62,6 +65,20 @@ It is recognised by an error status already set on a request no route handler se
 `static` answers. A middleware placed before this one that sets a 4xx or 5xx status and calls
 `Next` makes such a request neutral whatever a later handler answers, and one that resets the
 status below 400 makes a refused request count, so register the circuit breaker before them.
+
+A request whose handler panicked is a failure, and `IsFailure` is not asked. So is one that timed
+out, whatever it was answered with, because the handler may still be using `c`. Register
+`timeout.New` behind the circuit breaker, on the route: in front of it, time lost before the
+breaker counts as well. A handler that returns a timeout error before the deadline is judged by
+what `OnTimeout` makes of it, so answer with a 5xx there.
+
+A request that comes back while it is being served, through `c.RestartRouting` or because the same
+circuit breaker is registered twice, is admitted and judged once.
+
+Register `cache` and `idempotency` before the circuit breaker. Behind it, a 5xx they answer without
+the handler counts as a failure: `cache`'s 504 for `only-if-cached`, or an answer `idempotency`
+repeats. In front of it, `idempotency` stores what `OnOpen` and `OnHalfOpen` write and repeats it
+after the circuit has closed, so let them return an error instead.
 
 ## Benefits of Using a Circuit Breaker
 
@@ -98,9 +115,9 @@ reclaims it, or `Timeout` has passed since it was taken.
 | FailureThreshold | `int` | Number of failures required to open the circuit: in a row, or within one `Interval` if that is set | `5` |
 | Timeout | `time.Duration` | How long the circuit stays open before a probe is allowed, and the longest a probe keeps its half-open slot | `5 * time.Second` |
 | SuccessThreshold | `int` | Number of successful probes required to close the circuit | `1` |
-| HalfOpenMaxConcurrent | `int` | Max concurrent probes in half-open state | `1` |
+| HalfOpenMaxConcurrent | `int` | Max concurrent probes in half-open state; a few more while neutral ones take up all of them | `1` |
 | Interval | `time.Duration` | Period after which failure counts reset in closed state; successes do not reset them. Zero means that a success resets the count, so the circuit opens after `FailureThreshold` failures in a row. | `0` |
-| IsFailure | `func(c fiber.Ctx, err error) bool` | Decides whether a served request counts as a failure; it is not asked for a request the server refused before routing. An outcome it does not count that ends with a 4xx status or a request `*fiber.BindError` is neutral, unless the bind error carries a 5xx or nil `*fiber.Error`. | `Status >= 500`, taken from a returned `*fiber.Error` or else from the response; any other returned error except a request `*fiber.BindError` |
+| IsFailure | `func(c fiber.Ctx, err error) bool` | Decides whether a served request counts as a failure; it is not asked for a request the server refused before routing, nor for one that timed out or whose handler panicked. An outcome it does not count that ends with a 4xx status, a 501 or a request `*fiber.BindError` is neutral; a bind error that carries a `*fiber.Error` is judged by that one. | `Status >= 500` except 501, taken from a returned `*fiber.Error` or else from the response; any other returned error except a request `*fiber.BindError` |
 | Clock | `func() time.Time` | Reads the current time. Recovery is derived from it, so substituting a clock drives the circuit through every state without waiting. | `time.Now` |
 | OnOpen | `func(fiber.Ctx) error` | Answers a request **refused because the circuit is open** | `503 response` |
 | OnHalfOpen | `func(fiber.Ctx) error` | Answers a request **refused because half-open is already at `HalfOpenMaxConcurrent`** | `429 response` |
@@ -109,7 +126,8 @@ reclaims it, or `Timeout` has passed since it was taken.
 ### About the callbacks
 
 `OnOpen` and `OnHalfOpen` write the response for a request the circuit breaker refused
-itself; `OnClose` writes nothing. None of them is a transition observer, and none fires
+itself; `OnClose` writes nothing. A refused request carries `Cache-Control: no-store` unless
+the handler sets another value. None of them is a transition observer, and none fires
 when the circuit merely changes state:
 
 - `OnOpen` fires for each request *refused while* open — not at the moment the circuit opens.

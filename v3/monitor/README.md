@@ -123,6 +123,12 @@ middleware mounted before monitor, such as `cache`, leaves that response alone;
 an error-handling middleware mounted before it should check `c.IsAbandoned()`
 before it writes a response.
 
+A request is counted once, also when the `ErrorHandler` or a handler after
+monitor calls `c.RestartRouting()`. If the server refuses to read a request, for
+example because its body is over `BodyLimit`, it is counted with the status of
+the refusal. Refusals with a `5xx`, such as a reset connection, are not counted,
+because they say nothing about the service.
+
 ## Config
 
 ```go

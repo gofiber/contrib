@@ -51,7 +51,8 @@ Keep in mind that `*sentry.Hub` should be used instead of the global `sentry.Cap
 
 - **Keep in mind that `*sentry.Hub` won't be available in middleware attached before `sentry`. In this case, `GetHubFromContext()` returns nil, and `MustGetHubFromContext()` will panic.**
 - With `Repanic: false`, a recovered panic is reported and then returned as `fiber.ErrInternalServerError`, so the app's `ErrorHandler` answers it, by default with a 500.
-- The request body attached to events is the body as received, up to sentry-go's 10 KiB capture limit; `Content-Encoding` is not decoded.
+- The event of a recovered panic holds at most 4 KiB of its text, and of each error wrapped in it. `IgnoreErrors` and `BeforeSend` see the shortened text; `hint.RecoveredException` is the original value.
+- The request body attached to events is the body as received, up to sentry-go's 10 KiB capture limit; `Content-Encoding` is not decoded. A streamed body (`StreamRequestBody`) and a multipart form are left to the handler and not attached.
 
 ```go
 package main
