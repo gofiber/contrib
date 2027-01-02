@@ -3,18 +3,21 @@ package uptime
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
 	stdlog "log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	goruntime "runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gofiber/contrib/v3/uptime/internal/storage"
@@ -578,6 +581,26 @@ func TestHandlerPassesThroughUnknownUIPath(t *testing.T) {
 	requireEqual(t, "custom", string(body))
 }
 
+func TestHandlerPassesOnRefusedRequest(t *testing.T) {
+	t.Parallel()
+
+	for _, path := range []string{"/uptime", "/uptime/api/status"} {
+		store := newSnapshotStore()
+		passedOn := false
+		app := fiber.New(fiber.Config{BodyLimit: 1})
+		app.Use(newSnapshotUptime(store).handler(), func(c fiber.Ctx) error {
+			passedOn = c.GetRespHeader(headerCacheControl) == ""
+			return c.Next()
+		})
+
+		// For a request the server could not read, Test returns the read error and no response.
+		_, err := app.Test(httptest.NewRequest(fiber.MethodGet, path, strings.NewReader("too large")))
+		requireError(t, err)
+		requireEqual(t, true, passedOn)
+		requireEqual(t, 0, store.listServicesCalls)
+	}
+}
+
 func TestHandlerNext(t *testing.T) {
 	t.Parallel()
 
@@ -664,6 +687,52 @@ func TestHandlerWorksUnderPrefixMount(t *testing.T) {
 	requireNoError(t, err)
 	t.Cleanup(func() { requireNoError(t, resp.Body.Close()) })
 	requireEqual(t, fiber.StatusOK, resp.StatusCode)
+}
+
+// Middleware that an application registers for the path of the page must not miss
+// it, so no mount point serves the page at a second path.
+func TestHandlerServesOnePathPerMount(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		mount, uiPath     string
+		served, notServed []string
+		caseSensitive     bool
+	}{
+		{"/api", "", []string{"/api/uptime", "/api/uptime/", "/api/uptime/api/status"}, []string{"/api//uptime", "/api//uptime/api/status"}, false},
+		{"/api/", "", []string{"/api/uptime"}, []string{"/api//uptime"}, false},
+		{"/api", "/api/uptime", []string{"/api/uptime", "/api/uptime/api/status"}, []string{"/api/api/uptime", "/api//api/uptime"}, false},
+		{"/Api", "/api/uptime", []string{"/api/uptime"}, []string{"/Api/api/uptime", "/Api//api/uptime"}, false},
+		{"/uptime", "", []string{"/uptime", "/uptime/api/status"}, []string{"/uptime/uptime"}, false},
+		{"/up", "", []string{"/up/uptime"}, []string{"/uptime"}, false},
+		{"/uptime/api/status", "", []string{"/uptime/api/status"}, []string{"/uptime/api/status/uptime"}, false},
+		{"/ops/:region", "/ops/eu/uptime", []string{"/ops/eu/uptime"}, []string{"/ops/:region/ops/eu/uptime"}, false},
+		{"/", "/", []string{"/", "/api/status"}, []string{"//api/status"}, false},
+		{"/api", "/", []string{"/api", "/api/", "/api/api/status"}, []string{"/api/status", "/api//api/status"}, false},
+		{"/api", "/API/uptime", []string{"/api/API/uptime"}, []string{"/API/uptime", "/api/uptime"}, true},
+	} {
+		handler := newSnapshotUptimeWithConfig(newSnapshotStore(), Config{
+			ServiceID:      "api",
+			SampleInterval: time.Second,
+			UI:             UIConfig{Path: tt.uiPath},
+		}).handler()
+		subApp := fiber.New()
+		subApp.Use(handler)
+		for name, mounted := range map[string]any{"prefix": handler, "sub-app": subApp} {
+			app := fiber.New(fiber.Config{CaseSensitive: tt.caseSensitive})
+			app.Use(tt.mount, mounted)
+			for status, paths := range map[int][]string{fiber.StatusOK: tt.served, fiber.StatusNotFound: tt.notServed} {
+				for _, path := range paths {
+					resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "http://example.com"+path, nil))
+					requireNoError(t, err)
+					requireNoError(t, resp.Body.Close())
+					if resp.StatusCode != status {
+						t.Errorf("%s %q with UI.Path %q: GET %s = %d, want %d", name, tt.mount, tt.uiPath, path, resp.StatusCode, status)
+					}
+				}
+			}
+		}
+	}
 }
 
 func TestNewPanicsOnInvalidConfig(t *testing.T) {
@@ -922,9 +991,156 @@ func TestCachedSnapshotDoesNotHoldCallerContextError(t *testing.T) {
 	for range 3 {
 		_, err = u.cachedSnapshot(context.Background())
 		requireError(t, err)
+		requireContains(t, err.Error(), "store failed")
 	}
-	requireEqual(t, 2, store.listServicesCalls)
+	requireEqual(t, 1, store.listServicesCalls)
 	requireEqual(t, 5*time.Second, u.snapshotTTL)
+}
+
+// The snapshot is shared, so a request that has no time left must not fail the
+// refresh for the requests after it.
+func TestHandlerStatusIgnoresDeadlineOfOtherRequest(t *testing.T) {
+	t.Parallel()
+
+	u := newSnapshotUptime(newSnapshotStore())
+	u.store = &contextStore{Store: u.store}
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		if c.Query("late") != "" {
+			ctx, cancel := context.WithTimeout(c.Context(), 0)
+			defer cancel()
+			c.SetContext(ctx)
+		}
+		return c.Next()
+	}, u.handler())
+	get := func(path string) (status Snapshot) {
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, path, nil))
+		requireNoError(t, err)
+		requireEqual(t, fiber.StatusOK, resp.StatusCode)
+		requireNoError(t, json.NewDecoder(resp.Body).Decode(&status))
+		requireNoError(t, resp.Body.Close())
+		requireEqual(t, "ok", status.Storage.Status)
+		return status
+	}
+
+	first := get("/uptime/api/status")
+	u.snapshotCachedAt = time.Time{}
+	get("/uptime/api/status?late=1")
+	next := get("/uptime/api/status")
+	requireEqual(t, true, next.GeneratedAt.After(first.GeneratedAt))
+}
+
+func TestCachedSnapshotLimitsWaitForHangingStore(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(time.Minute) // Lets a refresh end that a failed test leaves behind.
+		u := newSnapshotUptime(newSnapshotStore())
+		store := &contextStore{Store: u.store}
+		u.store = store
+		first, err := u.cachedSnapshot(context.Background())
+		requireNoError(t, err)
+
+		store.hangs.Store(true)
+		time.Sleep(u.snapshotTTL)
+		started := time.Now()
+		ask := func(ctx context.Context, answeredAfter time.Duration, storage string) Snapshot {
+			t.Helper()
+			stale, err := u.cachedSnapshot(ctx)
+			requireNoError(t, err)
+			requireEqual(t, first.GeneratedAt, stale.GeneratedAt)
+			requireEqual(t, answeredAfter, time.Since(started))
+			requireEqual(t, storage, stale.Storage.Status)
+			return stale
+		}
+		short, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		ask(short, time.Second, "ok")
+
+		answers := make(chan time.Duration)
+		for range snapshotMaxWaiting {
+			go func() {
+				_, _ = u.cachedSnapshot(context.Background())
+				answers <- time.Since(started)
+			}()
+		}
+		synctest.Wait()
+		ask(context.Background(), time.Second, "ok") // No more may wait.
+		for range snapshotMaxWaiting {
+			requireEqual(t, snapshotRefreshWait, <-answers)
+		}
+		time.Sleep(time.Second)
+		late := ask(context.Background(), snapshotRefreshWait+time.Second, "degraded")
+		requireEqual(t, snapshotRefreshWait, late.Storage.LastErrorAt.Sub(started))
+
+		// The refresh ends by itself, so a store that works again is used again.
+		store.hangs.Store(false)
+		time.Sleep(snapshotRefreshTimeout)
+		next, err := u.cachedSnapshot(context.Background())
+		requireNoError(t, err)
+		requireEqual(t, true, next.GeneratedAt.After(first.GeneratedAt))
+	})
+}
+
+// The application may close its store as soon as the shutdown is over.
+func TestCloseEndsSnapshotRefresh(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(time.Minute) // Lets a refresh end that a failed test leaves behind.
+		store := &contextStore{Store: newSnapshotStore()}
+		u, err := newWithStore(normalizedTestConfig(t, Config{ServiceID: "worker", SampleInterval: time.Hour}), store, time.Now())
+		requireNoError(t, err)
+		first, err := u.cachedSnapshot(context.Background())
+		requireNoError(t, err)
+
+		store.hangs.Store(true)
+		time.Sleep(u.snapshotTTL)
+		ended, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = u.cachedSnapshot(ended) // Leaves the refresh behind.
+		requireNoError(t, err)
+		synctest.Wait()
+		started := time.Now()
+		requireNoError(t, u.close())
+		requireEqual(t, 2, store.returned.Load())
+		requireEqual(t, true, time.Since(started) < time.Second)
+
+		// Requests that are still open get the last snapshot.
+		last, err := u.cachedSnapshot(context.Background())
+		requireNoError(t, err)
+		requireEqual(t, first.GeneratedAt, last.GeneratedAt)
+		requireEqual(t, "ok", last.Storage.Status)
+		requireEqual(t, 2, store.calls.Load())
+	})
+}
+
+// A store that ignores its context, such as a Redis client without timeouts, must not hold up the shutdown.
+func TestCloseGivesUpOnHangingStore(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(time.Hour) // Lets the refresh end.
+		store := &slowListStore{snapshotStore: newSnapshotStore()}
+		u, err := newWithStore(normalizedTestConfig(t, Config{ServiceID: "worker", SampleInterval: 2 * time.Hour}), store, time.Now())
+		requireNoError(t, err)
+		store.delay = time.Hour
+		ended, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = u.cachedSnapshot(ended) // Leaves the refresh behind.
+		requireError(t, err)
+		started := time.Now()
+		requireError(t, u.close())
+		requireEqual(t, shutdownWait, time.Since(started))
+	})
+}
+
+func TestCachedSnapshotContainsStorePanic(t *testing.T) {
+	t.Parallel()
+
+	u := newSnapshotUptime(nil) // A nil store panics.
+	_, err := u.cachedSnapshot(context.Background())
+	requireError(t, err)
 }
 
 func TestCachedSnapshotLifetimeStartsAfterRefresh(t *testing.T) {
@@ -1658,6 +1874,143 @@ func TestProbeResultTimeoutAndCancellation(t *testing.T) {
 	}
 }
 
+// The target reads nothing after the TLS handshake, so the client waits in a
+// write, which the context of a request does not interrupt.
+func TestEndpointProbeClosesStuckConnection(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewTLSServer(nil)
+	t.Cleanup(server.Close)
+	for _, tt := range []struct {
+		dialFunc string
+		shutdown bool
+	}{{"DialContext", false}, {"DialContext", true}, {"Dial", false}, {"DialTLSContext", false}, {"DialTLS", false}} {
+		t.Run(fmt.Sprintf("%s shutdown %t", tt.dialFunc, tt.shutdown), func(t *testing.T) {
+			t.Parallel()
+
+			connected, closed := make(chan struct{}), make(chan struct{})
+			config := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			config.NextProtos = []string{"h2"}
+			config.ServerName = "example.com"
+			dial := func(string, string) (net.Conn, error) {
+				near, far := net.Pipe() // has no buffer
+				t.Cleanup(func() { _ = far.Close() })
+				go func() {
+					defer close(closed)
+					target := tls.Server(far, &tls.Config{Certificates: server.TLS.Certificates, NextProtos: []string{"h2"}})
+					err := target.Handshake()
+					close(connected)
+					for err == nil {
+						_, err = target.Write([]byte("\x00\x00\x00\x04\x00\x00\x00\x00\x00")) // SETTINGS
+					}
+				}()
+				return near, nil
+			}
+			dialTLS := func(network, address string) (net.Conn, error) {
+				conn, err := dial(network, address)
+				return tls.Client(conn, config), err
+			}
+			transport := &http.Transport{TLSClientConfig: config, ForceAttemptHTTP2: true}
+			switch tt.dialFunc {
+			case "DialContext":
+				transport.DialContext = func(_ context.Context, network, address string) (net.Conn, error) { return dial(network, address) }
+			case "Dial":
+				transport.Dial = dial
+			case "DialTLSContext":
+				transport.DialTLSContext = func(_ context.Context, network, address string) (net.Conn, error) { return dialTLS(network, address) }
+			case "DialTLS":
+				transport.DialTLS = dialTLS
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			timeout := 250 * time.Millisecond
+			if tt.shutdown {
+				timeout = time.Minute
+				go func() {
+					<-connected
+					cancel()
+				}()
+			}
+			u := &runtime{httpClient: &http.Client{Transport: transport}}
+			requireEqual(t, false, u.probeEndpoint(ctx, newEndpointProbe(EndpointConfig{ID: "health", URL: server.URL, Timeout: timeout})))
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the connection outlived the probe")
+			}
+		})
+	}
+}
+
+func TestEndpointProbeLimitsResponseHeaders(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		configured int64
+		size       int
+		up         bool
+	}{
+		{0, 100 << 10, true},
+		{0, probeMaxHeaderBytes, false},
+		{1 << 20, probeMaxHeaderBytes, false},
+		{8 << 10, 100 << 10, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Long", strings.Repeat("a", tt.size))
+		}))
+		t.Cleanup(server.Close)
+		u := &runtime{httpClient: &http.Client{Transport: &http.Transport{MaxResponseHeaderBytes: tt.configured}}}
+		probe := newEndpointProbe(EndpointConfig{ID: "health", URL: server.URL, Timeout: 5 * time.Second})
+		requireEqual(t, tt.up, u.probeEndpoint(context.Background(), probe))
+	}
+}
+
+// A transport that uses HTTP/2 only because it is a plain one must not lose it.
+func TestProbeTransportKeepsHTTP2(t *testing.T) {
+	t.Parallel()
+
+	transport := probeTransport(context.Background(), new(http.Transport)).(*http.Transport)
+	transport.CloseIdleConnections() // sets up HTTP/2
+	requireEqual(t, true, transport.TLSNextProto["h2"] != nil)
+}
+
+// A probe speaks the protocols of the application's transport, but HTTP/2 on a connection of its own.
+func TestEndpointProbeKeepsProtocols(t *testing.T) {
+	t.Parallel()
+
+	for _, protocol := range []string{"h2", "custom"} {
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor != 2 {
+				w.WriteHeader(http.StatusHTTPVersionNotSupported)
+			}
+		}))
+		server.EnableHTTP2, server.TLS = true, &tls.Config{NextProtos: []string{protocol}}
+		server.StartTLS()
+		t.Cleanup(server.Close)
+
+		config := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		config.NextProtos = []string{"custom"}
+		answer := func(status int) func(string, *tls.Conn) http.RoundTripper {
+			return func(string, *tls.Conn) http.RoundTripper {
+				return probeResultTransport(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+				})
+			}
+		}
+		u := &runtime{httpClient: &http.Client{Transport: &http.Transport{
+			TLSClientConfig: config,
+			TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{
+				"h2":     answer(http.StatusInternalServerError),
+				"custom": answer(http.StatusOK),
+			},
+		}}}
+		probe := newEndpointProbe(EndpointConfig{ID: "health", URL: server.URL, Timeout: 5 * time.Second})
+		if !u.probeEndpoint(context.Background(), probe) {
+			t.Errorf("the probe of a target that speaks %s failed", protocol)
+		}
+	}
+}
+
 func TestProbeResultRecordTarget(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1972,6 +2325,7 @@ func newSnapshotUptimeWithConfig(store *snapshotStore, config Config) *runtime {
 	return &runtime{
 		config: cfg,
 		store:  store,
+		ctx:    context.Background(),
 	}
 }
 
@@ -2007,6 +2361,26 @@ type slowListStore struct {
 func (s *slowListStore) ListServices(ctx context.Context) ([]storage.Service, error) {
 	time.Sleep(s.delay)
 	return s.snapshotStore.ListServices(ctx)
+}
+
+// contextStore fails when the context of a call has ended, as a Redis client does.
+type contextStore struct {
+	storage.Store
+	hangs           atomic.Bool
+	calls, returned atomic.Int32
+}
+
+func (s *contextStore) ListServices(ctx context.Context) ([]storage.Service, error) {
+	s.calls.Add(1)
+	defer s.returned.Add(1)
+	if s.hangs.Load() {
+		<-ctx.Done()
+		time.Sleep(time.Millisecond)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.Store.ListServices(ctx)
 }
 
 type blockingInitStore struct {

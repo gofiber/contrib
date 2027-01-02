@@ -106,6 +106,13 @@ Every instance runs its own probes, so N replicas sharing a `StorageKeyPrefix`
 send N times the probe traffic to each target. A slot counts as up when any
 replica saw the endpoint up.
 
+Every probe opens a connection of its own, with the settings of
+`http.DefaultTransport`, and closes it when the probe ends, so the reported
+duration includes connecting. A response with more than 256 KB of headers counts
+as a failed request. If the application has replaced `http.DefaultTransport` with
+something other than an `*http.Transport`, probes use that as it is. A target
+that stops reading can then hold up a probe, and the shutdown, beyond `Timeout`.
+
 The first probe runs when `New` is called, before `app.Listen` has opened the
 port. Endpoints pointing at the app's own routes therefore miss their first
 slot or two on startup.
@@ -300,9 +307,10 @@ app.Use(uptime.New(uptime.Config{
 }))
 ```
 
-Custom stores must be ready before calling `uptime.New` and safe for concurrent
-use. The caller owns their lifecycle and should close underlying resources
-after the Fiber application has shut down; uptime does not close custom stores.
+Custom stores must be ready before calling `uptime.New`, safe for concurrent
+use, and return from a call when its context ends. The caller owns their
+lifecycle and should close underlying resources after the Fiber application has
+shut down; uptime does not close custom stores.
 `Store` and `Storage` are mutually exclusive, and `StorageKeyPrefix` applies
 only to the built-in Redis `Store` path. Redis remains the built-in storage
 integration.
@@ -323,9 +331,13 @@ backing store's own message goes to the log rather than the public payload. A
 failed refresh restarts the interval like a successful one, so an outage cannot
 turn every request into another attempt against the unavailable store. Before
 the first snapshot exists there is nothing to serve: the routes answer `500`
-and the failure is held for one `SampleInterval`, at most 5 seconds. A failure
-that comes back after the request's own context ended, for example under
-`timeout.New`, is not held.
+and the failure is held for one `SampleInterval`, at most 5 seconds.
+
+Up to 256 requests wait for a running refresh, until their own context ends or
+the refresh has taken 5 seconds. Then they get the last snapshot, and so do all
+further requests. It is marked `degraded` once the 5 seconds are over. The
+refresh has a context of its own, without the values of the request's context,
+and is canceled after 30 seconds.
 
 The same snapshot payload is available at `UI.Path + "/api/status"` for custom
 dashboards.
@@ -492,7 +504,7 @@ remote host, so a same-origin URL is preferred for private deployments.
 | Property | Type | Description | Default |
 |:--|:--|:--|:--|
 | App | `*fiber.App` | Fiber app used to register the shutdown hook that closes the uptime runtime. | Required |
-| Next | `func(fiber.Ctx) bool` | Skip the uptime handler when true. | `nil` |
+| Next | `func(fiber.Ctx) bool` | Skip the uptime handler when true. | `ConfigDefault.Next` (`nil`) |
 | ServiceID | `string` | Stable service identifier for the current process. Required only when `Endpoints` is empty. | `""` |
 | ServiceName | `string` | Display name. | `ServiceID` |
 | ServiceDescription | `string` | Display description. | `""` |
@@ -537,8 +549,10 @@ Requests outside `UI.Path`, including unknown uptime subpaths, are passed to the
 next handler.
 
 The handler matches request paths against `UI.Path` (default `/uptime`).
-When mounted under a Fiber group or `Use` prefix, the match is relative to that
-mount point.
+When mounted under a Fiber group, a `Use` prefix, or in a sub-app, the match is
+relative to that mount point. If `UI.Path` already starts with the mount point,
+or the mount point has route parameters, `UI.Path` is the full path. Each mount
+serves the page at this one path only.
 
 The middleware does not read request bodies, capture response bodies, or wrap
 business handlers. Process heartbeats and endpoint probes are run by background
@@ -578,7 +592,9 @@ recorder and Fiber handlers.
 `Config.App` is required so `New` can register a Fiber shutdown hook that stops
 the uptime runtime. The caller owns the Redis storage lifecycle and should close
 it after the app has shut down, for example from `OnPostShutdown` or a signal
-handler that closes Redis after `app.Shutdown` returns.
+handler that closes Redis after `app.Shutdown` returns. A store call or callback that
+ignores its canceled context, such as one of a Redis client without timeouts, holds up
+the shutdown for 10 seconds at most.
 
 ## Security notes
 
